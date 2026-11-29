@@ -1,4 +1,4 @@
-import { useParams, useLocation } from "wouter";
+import { useParams, useLocation, Link } from "wouter";
 import { motion } from "framer-motion";
 import {
   useGetJob,
@@ -11,6 +11,7 @@ import {
   usePublishJob,
   useSelectThumbnail,
   useListChannels,
+  getListChannelsQueryKey,
   getGetJobQueryKey,
   getGetJobStatusQueryKey,
   getGetJobContentQueryKey,
@@ -45,6 +46,8 @@ import {
   RotateCcw,
   Image as ImageIcon,
   Sparkles,
+  Lock,
+  Cloud,
 } from "lucide-react";
 import { parseJobErrorDiagnostic } from "@/lib/ytdlp-errors";
 
@@ -76,11 +79,15 @@ export default function JobDetail() {
   const [, navigate] = useLocation();
   const queryClient = useQueryClient();
 
-  const { data: job, isLoading } = useGetJob(jobId, {
+  const { data: job, isLoading, isError, error } = useGetJob(jobId, {
     query: {
       queryKey: getGetJobQueryKey(jobId),
-      refetchInterval: 3000,
+      refetchInterval: (query: { state: { error: unknown } }) => {
+        const st = (query.state.error as { status?: number } | null)?.status;
+        return st === 401 || st === 404 ? false : 3000;
+      },
       enabled: !!jobId,
+      retry: false,
     },
   });
 
@@ -90,16 +97,16 @@ export default function JobDetail() {
     query: {
       queryKey: getGetJobStatusQueryKey(jobId),
       refetchInterval: isActive ? 1000 : false,
-      enabled: !!jobId && isActive,
+      enabled: !!jobId && !!job && isActive,
     },
   });
 
   const { data: content } = useGetJobContent(jobId, {
-    query: { queryKey: getGetJobContentQueryKey(jobId), enabled: !!jobId },
+    query: { queryKey: getGetJobContentQueryKey(jobId), enabled: !!jobId && !!job },
   });
 
   const { data: thumbnails } = useGetJobThumbnails(jobId, {
-    query: { queryKey: getGetJobThumbnailsQueryKey(jobId), enabled: !!jobId },
+    query: { queryKey: getGetJobThumbnailsQueryKey(jobId), enabled: !!jobId && !!job },
   });
 
   const [title, setTitle] = useState("");
@@ -107,12 +114,15 @@ export default function JobDetail() {
   const [tags, setTags] = useState("");
   const [hashtags, setHashtags] = useState("");
 
-  const { data: channels } = useListChannels();
+  const { data: channels } = useListChannels({
+    query: { queryKey: getListChannelsQueryKey(), enabled: !!job },
+  });
   const ytChannels = (channels ?? []).filter(
-    (c) => c.platform === "youtube" && c.isActive
+    (c: { platform?: string | null; isActive?: boolean | null }) =>
+      c.platform === "youtube" && c.isActive
   );
   const defaultChannel =
-    ytChannels.find((c) => c.isDefault) ?? ytChannels[0] ?? null;
+    ytChannels.find((c: { isDefault?: boolean | null }) => c.isDefault) ?? ytChannels[0] ?? null;
   const [selectedChannelId, setSelectedChannelId] = useState<number | null>(
     null
   );
@@ -276,7 +286,7 @@ export default function JobDetail() {
     return () => window.removeEventListener("keydown", handler);
   }, [job?.status, jobId]);
 
-  const selectedThumb = thumbnails?.find((t) => t.isSelected);
+  const selectedThumb = thumbnails?.find((t: { isSelected?: boolean | null }) => t.isSelected);
   const previewThumbUrl =
     selectedThumb?.imageUrl ??
     (() => {
@@ -310,6 +320,35 @@ export default function JobDetail() {
       <Layout>
         <div className="flex items-center justify-center h-64">
           <Loader2 className="w-8 h-8 animate-spin text-primary" />
+        </div>
+      </Layout>
+    );
+  }
+
+  const jobErrStatus = (error as { status?: number } | null)?.status;
+  if (isError && jobErrStatus === 401) {
+    return (
+      <Layout>
+        <div className="flex items-center justify-center min-h-[55vh]">
+          <Card className="max-w-sm w-full p-6 border-border bg-card text-center space-y-4">
+            <div className="w-11 h-11 rounded-xl bg-primary/12 border border-primary/25 flex items-center justify-center mx-auto">
+              <Lock className="w-5 h-5 text-primary" />
+            </div>
+            <div className="space-y-1">
+              <h2 className="text-base font-display font-semibold text-foreground">
+                Workspace Locked
+              </h2>
+              <p className="text-xs text-muted-foreground">
+                Unlock Settings to inspect or manage Mission #{jobId}.
+              </p>
+            </div>
+            <Link href="/settings">
+              <Button className="w-full min-h-[42px] text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90 gap-1.5">
+                <SettingsIcon className="w-3.5 h-3.5" />
+                Go to Settings
+              </Button>
+            </Link>
+          </Card>
         </div>
       </Layout>
     );
@@ -364,12 +403,22 @@ export default function JobDetail() {
                   const extJob = job as typeof job & {
                     aspectMode?: string | null;
                     clipMaxSecs?: number | null;
+                    cloudStorageProvider?: string | null;
+                    cloudStorageUrl?: string | null;
                   };
                   const aspectLabel =
                     extJob.aspectMode === "vertical_blur"
                       ? "9:16 Blur"
                       : extJob.aspectMode === "vertical_crop"
                       ? "9:16 Crop"
+                      : null;
+                  const cloudLabel =
+                    extJob.cloudStorageProvider === "r2"
+                      ? "Cloudflare R2"
+                      : extJob.cloudStorageProvider === "s3"
+                      ? "S3 Bucket"
+                      : extJob.cloudStorageProvider === "gdrive"
+                      ? "Google Drive"
                       : null;
                   return (
                     <>
@@ -383,6 +432,15 @@ export default function JobDetail() {
                         <>
                           <span aria-hidden="true">·</span>
                           <span className="tabular-nums">Max {extJob.clipMaxSecs}s</span>
+                        </>
+                      )}
+                      {cloudLabel && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1 text-emerald-400">
+                            <Cloud className="w-3 h-3" />
+                            {cloudLabel}
+                          </span>
                         </>
                       )}
                     </>
@@ -453,7 +511,7 @@ export default function JobDetail() {
                       }
                       className="min-h-[44px] rounded-md border border-border bg-card px-3 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
                     >
-                      {ytChannels.map((ch) => (
+                      {ytChannels.map((ch: { id: number; channelName: string; isDefault?: boolean | null }) => (
                         <option key={ch.id} value={ch.id}>
                           {ch.channelName}
                           {ch.isDefault ? " (Default)" : ""}
@@ -837,8 +895,8 @@ export default function JobDetail() {
                 </div>
               ) : (
                 <div className="grid grid-cols-2 gap-3">
-                  {thumbnails.map((thumb) => {
-                    const isBroken = !!failedThumbs[thumb.id];
+                  {thumbnails.map((thumb: { id: number; isSelected?: boolean | null; imageUrl?: string | null; label?: string | null; variantIndex?: number | null }) => {
+                    const isBroken = !!failedThumbs[thumb.id] || !thumb.imageUrl;
                     return (
                       <button
                         type="button"
@@ -855,12 +913,12 @@ export default function JobDetail() {
                             : "border-border hover:border-muted-foreground/60"
                         }`}
                       >
-                        {!isBroken ? (
+                        {!isBroken && thumb.imageUrl ? (
                           <img
                             src={thumb.imageUrl}
                             alt={
                               thumb.label ||
-                              `Variant ${thumb.variantIndex + 1}`
+                              `Variant ${(thumb.variantIndex ?? 0) + 1}`
                             }
                             className="w-full aspect-video object-cover"
                             onError={() =>
@@ -874,7 +932,7 @@ export default function JobDetail() {
                           <div className="w-full aspect-video flex flex-col items-center justify-center gap-1 text-muted-foreground bg-muted/60">
                             <ImageIcon className="w-5 h-5" />
                             <span className="text-[11px]">
-                              Variant {thumb.variantIndex + 1}
+                              Variant {(thumb.variantIndex ?? 0) + 1}
                             </span>
                           </div>
                         )}
@@ -884,7 +942,7 @@ export default function JobDetail() {
                           </div>
                         )}
                         <div className="px-2.5 py-1.5 text-xs font-medium text-foreground truncate bg-card/90 border-t border-border/60">
-                          {thumb.label || `Variant ${thumb.variantIndex + 1}`}
+                          {thumb.label || `Variant ${(thumb.variantIndex ?? 0) + 1}`}
                         </div>
                       </button>
                     );
@@ -899,7 +957,7 @@ export default function JobDetail() {
                 Target Destinations
               </h3>
               <div className="flex flex-wrap gap-3">
-                {platforms.map((p) => (
+                {platforms.map((p: string) => (
                   <div
                     key={p}
                     className="inline-flex items-center gap-2 text-sm font-medium text-foreground"

@@ -13,10 +13,15 @@ import {
   ApproveJobParams,
 } from "@workspace/api-zod";
 import { generateAiContent } from "../lib/ai-content";
-import { startVideoProcessing, downloadVideoForJob, cleanupJobVideoFile } from "../lib/video-processor";
+import { startVideoProcessing, downloadVideoForJob, cleanupJobVideoFile, runPublishPipeline } from "../lib/video-processor";
 import { publishToYouTube, updatePublishLog } from "../lib/youtube-publisher";
 import { publishToFacebook } from "../lib/facebook-publisher";
 import { registerJobAbort, clearJobAbort, abortActiveJob } from "../lib/job-registry";
+import { extractPlaylistEntries } from "../lib/ytdlp-downloader";
+import { getDiskSpaceInfo, getVideoStoreDir } from "../lib/ytdlp-config";
+import { getProcessingQueueInfo, isLowRamMode } from "../lib/resource-guard";
+import { findDueScheduledJobs } from "../lib/publish-scheduler";
+import { getActiveCloudOffloadSummary } from "../lib/cloud-storage";
 import { existsSync } from "fs";
 
 const router: IRouter = Router();
@@ -40,11 +45,120 @@ router.get("/jobs", async (req, res): Promise<void> => {
   res.json(jobs);
 });
 
+router.get("/jobs/runtime", async (_req, res): Promise<void> => {
+  const queue = getProcessingQueueInfo();
+  const storeDir = getVideoStoreDir();
+  const disk = getDiskSpaceInfo(storeDir);
+
+  const [scheduledRows, cloud] = await Promise.all([
+    db
+      .select({
+        id: videoJobsTable.id,
+        status: videoJobsTable.status,
+        publishMode: videoJobsTable.publishMode,
+        scheduledAt: videoJobsTable.scheduledAt,
+        platforms: videoJobsTable.platforms,
+      })
+      .from(videoJobsTable)
+      .where(eq(videoJobsTable.publishMode, "scheduled")),
+    getActiveCloudOffloadSummary(),
+  ]);
+
+  const activeScheduled = scheduledRows.filter((j) =>
+    ["pending", "downloading", "processing", "generating", "ready", "approved"].includes(j.status)
+  );
+  const dueNow = findDueScheduledJobs(activeScheduled, Date.now());
+
+  res.json({
+    activeJobId: queue.activeJobId,
+    queuedJobIds: queue.queuedJobIds,
+    freeDiskMB: disk.availableMB,
+    persistentConfigured: disk.persistentConfigured,
+    lowRamMode: isLowRamMode(),
+    scheduledCount: activeScheduled.length,
+    scheduledDueCount: dueNow.length,
+    cloudStorageProvider: cloud.provider,
+    cloudStorageLabel: cloud.label,
+    cloudStorageOffload: cloud.offloadAfterProcess,
+  });
+});
+
+router.post("/jobs/extract-playlist", async (req, res): Promise<void> => {
+  const body = zod
+    .object({
+      url: zod.string().url(),
+      maxItems: zod.number().int().min(1).max(50).optional(),
+    })
+    .safeParse(req.body);
+
+  if (!body.success) {
+    res.status(400).json({ error: "Please provide a valid playlist or channel URL." });
+    return;
+  }
+
+  try {
+    const result = await extractPlaylistEntries(body.data.url, body.data.maxItems ?? 25);
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Failed to extract playlist";
+    req.log.warn({ err, url: body.data.url }, "Playlist extraction failed");
+    res.status(502).json({ error: msg });
+  }
+});
+
+router.post("/jobs/bulk-retry", async (req, res): Promise<void> => {
+  const body = zod.object({ ids: zod.array(zod.number().int().positive()).min(1).max(50) }).safeParse(req.body);
+  if (!body.success) {
+    res.status(400).json({ error: "Provide 1 to 50 job IDs." });
+    return;
+  }
+
+  let retried = 0;
+  for (const id of body.data.ids) {
+    const [job] = await db.select().from(videoJobsTable).where(eq(videoJobsTable.id, id)).limit(1);
+    if (!job || job.status !== "failed") continue;
+
+    await db
+      .update(videoJobsTable)
+      .set({ status: "pending", progress: 2, errorMessage: null })
+      .where(eq(videoJobsTable.id, id));
+
+    startVideoProcessing(job.id, job.youtubeUrl || "").catch((err) => {
+      req.log.error({ err, jobId: job.id }, "Bulk retry processing failed");
+    });
+    retried++;
+  }
+
+  res.json({ ok: true, retried });
+});
+
+router.post("/jobs/bulk-publish", async (req, res): Promise<void> => {
+  const body = zod.object({ ids: zod.array(zod.number().int().positive()).min(1).max(50) }).safeParse(req.body);
+  if (!body.success) {
+    res.status(400).json({ error: "Provide 1 to 50 job IDs." });
+    return;
+  }
+
+  let started = 0;
+  for (const id of body.data.ids) {
+    const [job] = await db.select().from(videoJobsTable).where(eq(videoJobsTable.id, id)).limit(1);
+    if (!job || !["ready", "approved"].includes(job.status)) continue;
+
+    void runPublishPipeline(job.id, job.platforms || "youtube").catch((err) => {
+      req.log.error({ err, jobId: job.id }, "Bulk publish failed");
+    });
+    started++;
+  }
+
+  res.json({ ok: true, started });
+});
+
 const ExtendedCreateJobBody = CreateJobBody.extend({
   aspectMode: zod.enum(["source", "vertical_blur", "vertical_crop"]).optional(),
   clipStartSecs: zod.number().int().min(0).max(36000).nullish(),
   clipMaxSecs: zod.number().int().min(5).max(300).nullish(),
   audioNormalize: zod.boolean().optional(),
+  metadataMode: zod.enum(["smart", "ai", "original"]).optional(),
 });
 
 router.post("/jobs", async (req, res): Promise<void> => {
@@ -66,7 +180,10 @@ router.post("/jobs", async (req, res): Promise<void> => {
     clipStartSecs,
     clipMaxSecs,
     audioNormalize,
+    metadataMode,
   } = parsed.data;
+
+  const isFourKMission = missionType === "4k";
 
   const [job] = await db
     .insert(videoJobsTable)
@@ -78,10 +195,11 @@ router.post("/jobs", async (req, res): Promise<void> => {
       quality: quality ?? null,
       codec: codec ?? null,
       missionType: missionType ?? "normal",
-      aspectMode: aspectMode ?? "source",
-      clipStartSecs: clipStartSecs ?? null,
-      clipMaxSecs: clipMaxSecs ?? null,
-      audioNormalize: audioNormalize ? "loudnorm" : null,
+      aspectMode: isFourKMission ? (aspectMode ?? "source") : "source",
+      clipStartSecs: isFourKMission ? (clipStartSecs ?? null) : null,
+      clipMaxSecs: isFourKMission ? (clipMaxSecs ?? null) : null,
+      audioNormalize: isFourKMission && audioNormalize ? "loudnorm" : null,
+      metadataMode: metadataMode ?? "smart",
       status: "pending",
       progress: 0,
     })
@@ -124,7 +242,7 @@ router.delete("/jobs/:id", async (req, res): Promise<void> => {
 
   const id = params.data.id;
   abortActiveJob(id, "Deleted by user");
-  await cleanupJobVideoFile(id);
+  await cleanupJobVideoFile(id, null, { forceDeleteCloud: true });
   await db.delete(videoJobsTable).where(eq(videoJobsTable.id, id));
   res.sendStatus(204);
 });
@@ -151,9 +269,11 @@ router.get("/jobs/:id/status", async (req, res): Promise<void> => {
     downloading: job.progress != null && job.progress < 43
       ? `Downloading video… ${job.progress ?? 0}%`
       : "Download complete",
-    processing: job.progress != null
-      ? `FFmpeg encoding… ${Math.max(0, Math.round(((job.progress - 45) / 0.27)))}%`
-      : "FFmpeg encoding…",
+    processing: job.missionType === "4k"
+      ? (job.progress != null && job.progress >= 45
+          ? `FFmpeg encoding… ${Math.max(0, Math.round(((job.progress - 45) / 0.27)))}%`
+          : "FFmpeg encoding…")
+      : "Preparing metadata…",
     generating: "Preparing content…",
     ready: "Content ready for review",
     approved: "Approved — ready to publish",
@@ -341,7 +461,9 @@ router.post("/jobs/:id/publish", async (req, res): Promise<void> => {
       if (platforms.includes("facebook") && platforms.length > 1) {
         const [cur] = await db.select().from(videoJobsTable).where(eq(videoJobsTable.id, id));
         const videoUrl = cur?.youtubeUrl?.trim() ?? "";
-        if (videoUrl && (!cur?.videoPath || !existsSync(cur.videoPath))) {
+        const hasLocal = Boolean(cur?.videoPath && existsSync(cur.videoPath));
+        const hasCloud = Boolean(cur?.cloudStorageProvider && cur?.cloudStorageKey);
+        if (videoUrl && !hasLocal && !hasCloud) {
           await downloadVideoForJob(id, videoUrl, cur?.quality ?? "720p", pubAbort.signal);
         }
       }
@@ -385,11 +507,12 @@ router.post("/jobs/:id/publish", async (req, res): Promise<void> => {
               .limit(1);
 
             if (fbToken) {
-              // Auto-download the video at 720p if this was a metadata-only job
               const [currentJob] = await db.select().from(videoJobsTable).where(eq(videoJobsTable.id, id));
               const videoUrl = currentJob?.youtubeUrl?.trim() ?? "";
-              if (!videoUrl) throw new Error("Cannot publish to Facebook: job has no source video URL.");
-              if (!currentJob?.videoPath || !existsSync(currentJob.videoPath)) {
+              const hasLocal = Boolean(currentJob?.videoPath && existsSync(currentJob.videoPath));
+              const hasCloud = Boolean(currentJob?.cloudStorageProvider && currentJob?.cloudStorageKey);
+              if (!hasLocal && !hasCloud) {
+                if (!videoUrl) throw new Error("Cannot publish to Facebook: job has no source video URL.");
                 req.log.info({ jobId: id }, "No video file found — downloading before Facebook publish");
                 await downloadVideoForJob(id, videoUrl, currentJob?.quality ?? "720p", pubAbort.signal);
               }

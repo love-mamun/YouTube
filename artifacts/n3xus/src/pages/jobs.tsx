@@ -5,7 +5,7 @@ import {
   useDeleteJob,
   getListJobsQueryKey,
 } from "@workspace/api-client-react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Layout } from "@/components/layout";
 import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
@@ -32,8 +32,16 @@ import {
   CheckSquare,
   X,
   ListVideo,
+  RotateCw,
+  Send,
+  HardDrive,
+  Clock,
+  Cpu,
 } from "lucide-react";
-import { formatDistanceToNow } from "date-fns";
+import { format, formatDistanceToNow } from "date-fns";
+import { formatFreeDiskMB, type RuntimeStatusResponse } from "@/lib/mission-utils";
+
+const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
 function detectPlatformLabel(url?: string | null): string {
   if (!url) return "Direct";
@@ -51,15 +59,35 @@ export default function Jobs() {
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [bulkRetrying, setBulkRetrying] = useState(false);
+  const [bulkPublishing, setBulkPublishing] = useState(false);
 
-  const { data: jobsRaw, isLoading } = useListJobs(
+  const { data: runtime } = useQuery<RuntimeStatusResponse>({
+    queryKey: ["jobs-runtime"],
+    queryFn: async () => {
+      const res = await fetch(`${BASE}/api/jobs/runtime`, { credentials: "include" });
+      if (!res.ok) {
+        const err = new Error("Failed to load runtime") as Error & { status?: number };
+        err.status = res.status;
+        throw err;
+      }
+      return (await res.json()) as RuntimeStatusResponse;
+    },
+    refetchInterval: (query: { state: { error: unknown } }) =>
+      (query.state.error as { status?: number } | null)?.status === 401 ? false : 5000,
+    retry: false,
+  });
+
+  const { data: jobsRaw, isLoading, isError: jobsError } = useListJobs(
     { status: statusFilter === "all" ? undefined : statusFilter },
     {
       query: {
         queryKey: getListJobsQueryKey({
           status: statusFilter === "all" ? undefined : statusFilter,
         }),
-        refetchInterval: 4000,
+        refetchInterval: (query: { state: { error: unknown } }) =>
+          (query.state.error as { status?: number } | null)?.status === 401 ? false : 4000,
+        retry: false,
       },
     }
   );
@@ -144,6 +172,46 @@ export default function Jobs() {
     queryClient.invalidateQueries({ queryKey: getListJobsQueryKey() });
   };
 
+  const selectedJobs = sorted.filter((j) => selected.has(j.id));
+  const failedSelectedIds = selectedJobs.filter((j) => j.status === "failed").map((j) => j.id);
+  const publishableSelectedIds = selectedJobs
+    .filter((j) => j.status === "ready" || j.status === "approved")
+    .map((j) => j.id);
+
+  const handleBulkRetry = async () => {
+    if (failedSelectedIds.length === 0) return;
+    setBulkRetrying(true);
+    try {
+      await fetch(`${BASE}/api/jobs/bulk-retry`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ ids: failedSelectedIds }),
+      });
+      setSelected(new Set());
+      await queryClient.invalidateQueries({ queryKey: getListJobsQueryKey() });
+    } finally {
+      setBulkRetrying(false);
+    }
+  };
+
+  const handleBulkPublish = async () => {
+    if (publishableSelectedIds.length === 0) return;
+    setBulkPublishing(true);
+    try {
+      await fetch(`${BASE}/api/jobs/bulk-publish`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ ids: publishableSelectedIds }),
+      });
+      setSelected(new Set());
+      await queryClient.invalidateQueries({ queryKey: getListJobsQueryKey() });
+    } finally {
+      setBulkPublishing(false);
+    }
+  };
+
   const SortIcon = ({ col }: { col: "created" | "status" }) => {
     if (sortCol !== col) return <ArrowUpDown className="w-3.5 h-3.5 opacity-45" />;
     return sortDir === "asc" ? (
@@ -192,6 +260,63 @@ export default function Jobs() {
           </Link>
         </div>
 
+        {/* Live Queue, Storage & Schedule Strip */}
+        {runtime && (
+          <Card className="px-4 py-2.5 border-border bg-card flex flex-wrap items-center justify-between gap-x-5 gap-y-1.5 text-xs font-mono tabular-nums text-muted-foreground">
+            <div className="flex items-center gap-2">
+              <Cpu className="w-3.5 h-3.5 text-primary shrink-0" />
+              <span>
+                Queue:{" "}
+                <span className="text-foreground">
+                  {runtime.activeJobId != null
+                    ? `Active #${runtime.activeJobId}${
+                        runtime.queuedJobIds.length > 0
+                          ? ` · ${runtime.queuedJobIds.length} waiting`
+                          : ""
+                      }`
+                    : "Idle"}
+                </span>
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              <span className="inline-flex items-center gap-1.5">
+                <HardDrive className="w-3.5 h-3.5 text-primary shrink-0" />
+                <span>
+                  Storage:{" "}
+                  <span className="text-foreground">
+                    {formatFreeDiskMB(runtime.freeDiskMB)} free
+                  </span>
+                  {runtime.persistentConfigured ? " · Persistent" : ""}
+                  {runtime.cloudStorageLabel
+                    ? ` · Cloud: ${runtime.cloudStorageLabel}`
+                    : ""}
+                </span>
+              </span>
+
+              <span aria-hidden="true" className="hidden sm:inline">
+                ·
+              </span>
+
+              <span className="inline-flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 text-primary shrink-0" />
+                <span>
+                  Scheduled:{" "}
+                  <span className="text-foreground">
+                    {runtime.scheduledCount} waiting
+                  </span>
+                  {runtime.scheduledDueCount > 0 && (
+                    <span className="text-amber-400">
+                      {" "}
+                      ({runtime.scheduledDueCount} due)
+                    </span>
+                  )}
+                </span>
+              </span>
+            </div>
+          </Card>
+        )}
+
         {/* Search & Filter Bar */}
         <div className="flex flex-col sm:flex-row gap-2.5 sm:gap-3">
           <div className="relative flex-1">
@@ -219,25 +344,57 @@ export default function Jobs() {
 
         {/* Bulk Action Bar */}
         {selected.size > 0 && (
-          <div className="flex items-center justify-between gap-3 px-4 py-2 bg-primary/10 border border-primary/25 rounded-lg">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 px-4 py-2.5 bg-primary/10 border border-primary/25 rounded-lg">
             <div className="flex items-center gap-2 text-sm font-medium text-primary tabular-nums">
               <CheckSquare className="w-4 h-4" />
               <span>{selected.size} selected</span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {failedSelectedIds.length > 0 && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={handleBulkRetry}
+                  disabled={bulkRetrying || bulkPublishing || bulkDeleting}
+                  className="text-xs min-h-[40px] border-border bg-card hover:bg-muted gap-1.5 whitespace-nowrap"
+                >
+                  {bulkRetrying ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RotateCw className="w-3.5 h-3.5 text-primary" />
+                  )}
+                  Retry Failed ({failedSelectedIds.length})
+                </Button>
+              )}
+              {publishableSelectedIds.length > 0 && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={handleBulkPublish}
+                  disabled={bulkRetrying || bulkPublishing || bulkDeleting}
+                  className="text-xs min-h-[40px] border-border bg-card hover:bg-muted gap-1.5 whitespace-nowrap"
+                >
+                  {bulkPublishing ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5 text-emerald-400" />
+                  )}
+                  Publish Ready ({publishableSelectedIds.length})
+                </Button>
+              )}
               <Button
                 size="sm"
                 variant="ghost"
                 onClick={() => setSelected(new Set())}
-                className="text-xs min-h-[36px] text-muted-foreground hover:text-foreground gap-1"
+                className="text-xs min-h-[40px] text-muted-foreground hover:text-foreground gap-1 whitespace-nowrap"
               >
                 <X className="w-3.5 h-3.5" /> Clear
               </Button>
               <Button
                 size="sm"
                 onClick={handleBulkDelete}
-                disabled={bulkDeleting}
-                className="text-xs min-h-[36px] bg-destructive text-white hover:bg-destructive/90 gap-1.5"
+                disabled={bulkDeleting || bulkRetrying || bulkPublishing}
+                className="text-xs min-h-[40px] bg-destructive text-white hover:bg-destructive/90 gap-1.5 whitespace-nowrap"
               >
                 {bulkDeleting ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -289,6 +446,18 @@ export default function Jobs() {
             <div className="flex items-center justify-center h-48">
               <Loader2 className="w-6 h-6 animate-spin text-primary" />
             </div>
+          ) : jobsError ? (
+            <div className="flex flex-col items-center justify-center h-48 text-center px-4 gap-2">
+              <ListVideo className="w-7 h-7 text-muted-foreground/70" />
+              <p className="text-sm text-muted-foreground">
+                Unlock Settings to view and manage workspace missions.
+              </p>
+              <Link href="/settings">
+                <Button variant="outline" size="sm" className="min-h-[38px] text-xs">
+                  Go to Settings
+                </Button>
+              </Link>
+            </div>
           ) : sorted.length === 0 ? (
             <div className="flex flex-col items-center justify-center h-48 text-center px-4">
               <ListVideo className="w-7 h-7 text-muted-foreground/70 mb-2" />
@@ -329,9 +498,19 @@ export default function Jobs() {
                       <p className="text-sm font-medium text-foreground truncate">
                         {job.title || job.originalTitle || `Mission #${job.id}`}
                       </p>
-                      <p className="text-xs text-muted-foreground font-mono truncate mt-0.5">
-                        {detectPlatformLabel(job.youtubeUrl)}
-                        {job.youtubeUrl ? ` · ${job.youtubeUrl}` : ""}
+                      <p className="text-xs text-muted-foreground font-mono truncate mt-0.5 tabular-nums">
+                        {(job as { missionType?: string }).missionType === "4k"
+                          ? "4K Studio"
+                          : "Normal"}
+                        {(job as { quality?: string | null }).quality
+                          ? ` · ${(job as { quality?: string | null }).quality}`
+                          : ""}
+                        {` · ${detectPlatformLabel(job.youtubeUrl)}`}
+                        {job.publishMode === "scheduled" && job.scheduledAt
+                          ? ` · Scheduled ${format(new Date(job.scheduledAt), "MMM d, h:mm a")}`
+                          : job.youtubeUrl
+                          ? ` · ${job.youtubeUrl}`
+                          : ""}
                       </p>
                     </div>
                   </Link>
@@ -386,6 +565,10 @@ export default function Jobs() {
             <div className="flex items-center justify-center h-36">
               <Loader2 className="w-6 h-6 animate-spin text-primary" />
             </div>
+          ) : jobsError ? (
+            <div className="p-8 text-center text-muted-foreground text-sm">
+              Unlock Settings to view missions.
+            </div>
           ) : sorted.length === 0 ? (
             <div className="p-8 text-center text-muted-foreground text-sm">
               {search || statusFilter !== "all"
@@ -404,7 +587,13 @@ export default function Jobs() {
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                         <StatusBadge status={job.status} />
                         <span className="text-xs text-muted-foreground font-mono tabular-nums">
-                          {detectPlatformLabel(job.youtubeUrl)}
+                          {(job as { missionType?: string }).missionType === "4k"
+                            ? "4K Studio"
+                            : "Normal"}
+                          {(job as { quality?: string | null }).quality
+                            ? ` · ${(job as { quality?: string | null }).quality}`
+                            : ""}
+                          {` · ${detectPlatformLabel(job.youtubeUrl)}`}
                           {job.createdAt
                             ? ` · ${formatDistanceToNow(new Date(job.createdAt), { addSuffix: true })}`
                             : ""}

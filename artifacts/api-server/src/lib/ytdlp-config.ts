@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, writeFileSync, unlinkSync, statfsSync } from "fs";
+import {
+  existsSync,
+  mkdirSync,
+  writeFileSync,
+  unlinkSync,
+  statfsSync,
+  accessSync,
+  constants as fsConstants,
+} from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as net from "net";
@@ -9,51 +17,293 @@ import { logger } from "./logger";
 export const YT_COOKIES_DB_KEY = "yt_cookies";
 export const YT_PROXY_DB_KEY = "YTDLP_PROXY_URL";
 export const YT_PROXY_AUTOPRUNE_DB_KEY = "yt_proxy_autoprune";
+export const VIDEO_STORE_DIR_DB_KEY = "VIDEO_STORE_DIR";
 export const YT_COOKIES_PATH = "/tmp/n3xus-yt-cookies.txt";
 export const POT_HTTP_URL = process.env.BGUTIL_POT_URL || "http://127.0.0.1:4416";
 
-export function getVideoStoreDir(): string {
-  const custom = process.env.VIDEO_STORE_DIR?.trim();
-  const dir = custom || path.join(os.tmpdir(), "n3xus-video-store");
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true });
+let runtimeVideoStoreDirOverride: string | null = null;
+
+const FORBIDDEN_SYSTEM_PREFIXES = [
+  "/bin",
+  "/boot",
+  "/dev",
+  "/etc",
+  "/lib",
+  "/lib64",
+  "/proc",
+  "/root",
+  "/run",
+  "/sbin",
+  "/sys",
+  "/usr",
+];
+
+export function validateAndNormalizeVideoStorePath(
+  rawPath: string
+): { ok: true; path: string } | { ok: false; error: string } {
+  const trimmed = rawPath.trim();
+  if (!trimmed) {
+    return { ok: false, error: "Storage path cannot be empty." };
   }
-  return dir;
+  if (trimmed.includes("\0")) {
+    return { ok: false, error: "Storage path contains invalid characters." };
+  }
+  if (!path.isAbsolute(trimmed)) {
+    return {
+      ok: false,
+      error: "Storage path must be an absolute path starting with / (e.g. /var/data/n3xus-video-store).",
+    };
+  }
+  const resolved = path.resolve(trimmed);
+  if (resolved === "/") {
+    return { ok: false, error: "Cannot use the root directory (/) directly." };
+  }
+  for (const prefix of FORBIDDEN_SYSTEM_PREFIXES) {
+    if (resolved === prefix || resolved.startsWith(`${prefix}/`)) {
+      return {
+        ok: false,
+        error: `Cannot use protected system directory (${prefix}). Pick a data mount like /var/data or /tmp.`,
+      };
+    }
+  }
+  return { ok: true, path: resolved };
+}
+
+export function getDefaultVideoStoreDir(): string {
+  return path.join(os.tmpdir(), "n3xus-video-store");
+}
+
+export function getVideoStoreDir(): string {
+  const configured =
+    runtimeVideoStoreDirOverride || process.env.VIDEO_STORE_DIR?.trim() || null;
+  const target = configured || getDefaultVideoStoreDir();
+  try {
+    if (!existsSync(target)) {
+      mkdirSync(target, { recursive: true });
+    }
+    return target;
+  } catch (err) {
+    if (configured) {
+      logger.warn(
+        { err, configured },
+        "Configured VIDEO_STORE_DIR unavailable; falling back to default tmp store"
+      );
+      const fallback = getDefaultVideoStoreDir();
+      if (!existsSync(fallback)) mkdirSync(fallback, { recursive: true });
+      return fallback;
+    }
+    throw err;
+  }
 }
 
 export interface DiskSpaceInfo {
   path: string;
   persistentConfigured: boolean;
+  source: "custom_db" | "env" | "default_tmp";
   totalMB: number | null;
   availableMB: number | null;
   usedMB: number | null;
 }
 
-export function getDiskSpaceInfo(targetDir?: string): DiskSpaceInfo {
-  const dir = targetDir || getVideoStoreDir();
-  const persistentConfigured = Boolean(process.env.VIDEO_STORE_DIR?.trim());
+function getStorageSource(): "custom_db" | "env" | "default_tmp" {
+  if (runtimeVideoStoreDirOverride) return "custom_db";
+  if (process.env.VIDEO_STORE_DIR?.trim()) return "env";
+  return "default_tmp";
+}
+
+function findNearestExistingDir(targetDir: string): string | null {
+  let cur = path.resolve(targetDir);
+  while (true) {
+    if (existsSync(cur)) return cur;
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+function inspectDirStats(targetDir: string): {
+  exists: boolean;
+  writable: boolean;
+  totalMB: number | null;
+  availableMB: number | null;
+  usedMB: number | null;
+} {
+  const dirExists = existsSync(targetDir);
+  const probeTarget = dirExists ? targetDir : findNearestExistingDir(targetDir);
+  if (!probeTarget) {
+    return { exists: dirExists, writable: false, totalMB: null, availableMB: null, usedMB: null };
+  }
+
+  let writable = false;
   try {
-    const stats = statfsSync(dir);
+    accessSync(probeTarget, fsConstants.W_OK);
+    writable = true;
+  } catch {
+    writable = false;
+  }
+
+  try {
+    const stats = statfsSync(probeTarget);
     const bsize = Number(stats.bsize || 4096);
     const totalBytes = Number(stats.blocks) * bsize;
     const availBytes = Number(stats.bavail) * bsize;
     const usedBytes = Math.max(0, totalBytes - availBytes);
     return {
-      path: dir,
-      persistentConfigured,
+      exists: dirExists,
+      writable,
       totalMB: Math.round(totalBytes / (1024 * 1024)),
       availableMB: Math.round(availBytes / (1024 * 1024)),
       usedMB: Math.round(usedBytes / (1024 * 1024)),
     };
   } catch {
+    return { exists: dirExists, writable, totalMB: null, availableMB: null, usedMB: null };
+  }
+}
+
+export function getDiskSpaceInfo(targetDir?: string): DiskSpaceInfo {
+  const dir = targetDir || getVideoStoreDir();
+  const source = getStorageSource();
+  const persistentConfigured = source !== "default_tmp";
+  const stats = inspectDirStats(dir);
+  return {
+    path: dir,
+    persistentConfigured,
+    source,
+    totalMB: stats.totalMB,
+    availableMB: stats.availableMB,
+    usedMB: stats.usedMB,
+  };
+}
+
+export async function syncVideoStoreDirFromDb(): Promise<string | null> {
+  try {
+    const [row] = await db
+      .select({ value: appConfigTable.value })
+      .from(appConfigTable)
+      .where(eq(appConfigTable.key, VIDEO_STORE_DIR_DB_KEY))
+      .limit(1);
+    const raw = row?.value?.trim();
+    if (!raw) {
+      runtimeVideoStoreDirOverride = null;
+      return null;
+    }
+    const check = validateAndNormalizeVideoStorePath(raw);
+    if (!check.ok) {
+      runtimeVideoStoreDirOverride = null;
+      return null;
+    }
+    mkdirSync(check.path, { recursive: true });
+    runtimeVideoStoreDirOverride = check.path;
+    return check.path;
+  } catch (err) {
+    logger.warn({ err }, "Failed to restore custom VIDEO_STORE_DIR from DB");
+    return null;
+  }
+}
+
+export async function setCustomVideoStoreDir(
+  rawPath: string | null
+): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
+  const trimmed = rawPath?.trim() ?? "";
+  if (!trimmed) {
+    await db.delete(appConfigTable).where(eq(appConfigTable.key, VIDEO_STORE_DIR_DB_KEY));
+    runtimeVideoStoreDirOverride = null;
+    return { ok: true, path: getVideoStoreDir() };
+  }
+
+  const check = validateAndNormalizeVideoStorePath(trimmed);
+  if (!check.ok) {
+    return check;
+  }
+
+  const target = check.path;
+  const testFile = path.join(target, `.n3xus-write-probe-${Date.now()}`);
+  try {
+    mkdirSync(target, { recursive: true });
+    writeFileSync(testFile, "ok", "utf-8");
+    unlinkSync(testFile);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Directory is not writable";
     return {
-      path: dir,
-      persistentConfigured,
-      totalMB: null,
-      availableMB: null,
-      usedMB: null,
+      ok: false,
+      error: `Cannot write to "${target}": ${msg}. Make sure the disk/folder is mounted and writable.`,
     };
   }
+
+  await db
+    .insert(appConfigTable)
+    .values({ key: VIDEO_STORE_DIR_DB_KEY, value: target })
+    .onConflictDoUpdate({
+      target: appConfigTable.key,
+      set: { value: target, updatedAt: new Date() },
+    });
+
+  runtimeVideoStoreDirOverride = target;
+  return { ok: true, path: target };
+}
+
+export interface StorageCandidateInfo {
+  label: string;
+  path: string;
+  writable: boolean;
+  exists: boolean;
+  totalMB: number | null;
+  availableMB: number | null;
+  active: boolean;
+}
+
+export function getStorageCandidatesAndStatus(): {
+  active: DiskSpaceInfo;
+  envDir: string | null;
+  customDbDir: string | null;
+  candidates: StorageCandidateInfo[];
+} {
+  const active = getDiskSpaceInfo();
+  const envDir = process.env.VIDEO_STORE_DIR?.trim() || null;
+
+  const rawCandidates: Array<{ label: string; path: string }> = [
+    { label: "Default Temp (/tmp)", path: getDefaultVideoStoreDir() },
+    { label: "Home Folder", path: path.join(os.homedir(), "n3xus-video-store") },
+    { label: "Workspace Cache", path: path.resolve(process.cwd(), ".n3xus-video-store") },
+    { label: "Render / Persistent Disk (/var/data)", path: "/var/data/n3xus-video-store" },
+    { label: "Mounted Volume (/data)", path: "/data/n3xus-video-store" },
+    { label: "Mounted Disk (/mnt/data)", path: "/mnt/data/n3xus-video-store" },
+  ];
+
+  if (envDir) {
+    rawCandidates.unshift({ label: "ENV (VIDEO_STORE_DIR)", path: path.resolve(envDir) });
+  }
+  if (
+    runtimeVideoStoreDirOverride &&
+    !rawCandidates.some((c) => path.resolve(c.path) === path.resolve(runtimeVideoStoreDirOverride!))
+  ) {
+    rawCandidates.unshift({ label: "Custom Saved Path", path: runtimeVideoStoreDirOverride });
+  }
+
+  const seen = new Set<string>();
+  const candidates: StorageCandidateInfo[] = [];
+  for (const item of rawCandidates) {
+    const resolved = path.resolve(item.path);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    const stats = inspectDirStats(resolved);
+    candidates.push({
+      label: item.label,
+      path: resolved,
+      writable: stats.writable,
+      exists: stats.exists,
+      totalMB: stats.totalMB,
+      availableMB: stats.availableMB,
+      active: path.resolve(active.path) === resolved,
+    });
+  }
+
+  return {
+    active,
+    envDir,
+    customDbDir: runtimeVideoStoreDirOverride,
+    candidates,
+  };
 }
 
 const YTDLP_PYTHONPATH = "/home/runner/workspace/.pythonlibs/lib/python3.12/site-packages";

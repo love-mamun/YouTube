@@ -7,7 +7,7 @@ import {
   getGetStatsQueryKey,
   getListJobsQueryKey,
 } from "@workspace/api-client-react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Layout } from "@/components/layout";
 import { StatusBadge } from "@/components/status-badge";
 import { Input } from "@/components/ui/input";
@@ -28,8 +28,13 @@ import {
   ChevronRight,
   Video,
   SlidersHorizontal,
+  HardDrive,
+  Cpu,
 } from "lucide-react";
-import { formatDistanceToNow } from "date-fns";
+import { format, formatDistanceToNow } from "date-fns";
+import { formatFreeDiskMB, type RuntimeStatusResponse } from "@/lib/mission-utils";
+
+const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
 interface UrlPreview {
   thumbnail: string;
@@ -75,12 +80,38 @@ export default function Dashboard() {
     totalPublished: number;
   } | null>(null);
 
+  const { data: runtime } = useQuery<RuntimeStatusResponse>({
+    queryKey: ["jobs-runtime"],
+    queryFn: async () => {
+      const res = await fetch(`${BASE}/api/jobs/runtime`, { credentials: "include" });
+      if (!res.ok) {
+        const err = new Error("Failed to load runtime") as Error & { status?: number };
+        err.status = res.status;
+        throw err;
+      }
+      return (await res.json()) as RuntimeStatusResponse;
+    },
+    refetchInterval: (query: { state: { error: unknown } }) =>
+      (query.state.error as { status?: number } | null)?.status === 401 ? false : 5000,
+    retry: false,
+  });
+
   const { data: stats, isLoading: statsLoading } = useGetStats({
-    query: { queryKey: getGetStatsQueryKey(), refetchInterval: 5000 },
+    query: {
+      queryKey: getGetStatsQueryKey(),
+      refetchInterval: (query: { state: { error: unknown } }) =>
+        (query.state.error as { status?: number } | null)?.status === 401 ? false : 5000,
+    },
   });
   const { data: jobsRaw } = useListJobs(
     { limit: 8 },
-    { query: { queryKey: getListJobsQueryKey({ limit: 8 }), refetchInterval: 3000 } }
+    {
+      query: {
+        queryKey: getListJobsQueryKey({ limit: 8 }),
+        refetchInterval: (query: { state: { error: unknown } }) =>
+          (query.state.error as { status?: number } | null)?.status === 401 ? false : 3000,
+      },
+    }
   );
   const jobs = Array.isArray(jobsRaw) ? jobsRaw : [];
 
@@ -347,6 +378,45 @@ export default function Dashboard() {
               );
             })}
           </div>
+          {runtime && (
+            <div className="border-t border-border px-4 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-xs font-mono tabular-nums text-muted-foreground bg-muted/20">
+              <span className="inline-flex items-center gap-1.5">
+                <Cpu className="w-3.5 h-3.5 text-primary shrink-0" />
+                Queue:{" "}
+                <span className="text-foreground">
+                  {runtime.activeJobId != null
+                    ? `Active #${runtime.activeJobId}${
+                        runtime.queuedJobIds.length > 0
+                          ? ` · ${runtime.queuedJobIds.length} waiting`
+                          : ""
+                      }`
+                    : "Idle"}
+                </span>
+              </span>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                <span className="inline-flex items-center gap-1.5">
+                  <HardDrive className="w-3.5 h-3.5 text-primary shrink-0" />
+                  Storage:{" "}
+                  <span className="text-foreground">
+                    {formatFreeDiskMB(runtime.freeDiskMB)} free
+                  </span>
+                  {runtime.cloudStorageLabel
+                    ? ` · Cloud: ${runtime.cloudStorageLabel}`
+                    : ""}
+                </span>
+                <span aria-hidden="true" className="hidden sm:inline">
+                  ·
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-primary shrink-0" />
+                  Scheduled:{" "}
+                  <span className="text-foreground">
+                    {runtime.scheduledCount} waiting
+                  </span>
+                </span>
+              </div>
+            </div>
+          )}
         </Card>
 
         {/* Recent Missions List */}
@@ -389,14 +459,24 @@ export default function Dashboard() {
                           <p className="text-sm font-medium text-foreground truncate">
                             {job.title || job.originalTitle || job.youtubeUrl || `Mission #${job.id}`}
                           </p>
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground font-mono">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground font-mono tabular-nums">
+                            <span>
+                              {(job as { missionType?: string }).missionType === "4k"
+                                ? "4K Studio"
+                                : "Normal"}
+                            </span>
+                            <span aria-hidden="true">·</span>
                             <span>{platformLabel}</span>
                             <span aria-hidden="true">·</span>
-                            <span>{formatPublishMode(job.publishMode)}</span>
+                            <span>
+                              {job.publishMode === "scheduled" && job.scheduledAt
+                                ? `Scheduled ${format(new Date(job.scheduledAt), "MMM d, h:mm a")}`
+                                : formatPublishMode(job.publishMode)}
+                            </span>
                             {relTime && (
                               <>
                                 <span aria-hidden="true">·</span>
-                                <span className="tabular-nums">{relTime}</span>
+                                <span>{relTime}</span>
                               </>
                             )}
                           </div>

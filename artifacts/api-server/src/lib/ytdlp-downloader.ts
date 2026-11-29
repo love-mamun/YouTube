@@ -1315,3 +1315,183 @@ export async function runYtDlpDiagnostics(opts: {
 
   return report;
 }
+
+export interface PlaylistEntry {
+  id: string;
+  title: string;
+  url: string;
+  duration: number | null;
+  channel: string | null;
+  thumbnail: string | null;
+}
+
+export interface ExtractedPlaylist {
+  title: string | null;
+  entries: PlaylistEntry[];
+}
+
+export function normalizeVideoUrlKey(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const u = new URL(trimmed);
+    const host = u.hostname.toLowerCase().replace(/^www\./, "");
+    if (host === "youtu.be") {
+      const id = u.pathname.replace(/^\/+/, "").split("/")[0];
+      if (id) return `yt:${id}`;
+    }
+    if (host === "youtube.com" || host === "m.youtube.com" || host === "music.youtube.com") {
+      const v = u.searchParams.get("v");
+      if (v) return `yt:${v}`;
+      const shortsMatch = u.pathname.match(/^\/(?:shorts|embed|live)\/([^/?#]+)/);
+      if (shortsMatch?.[1]) return `yt:${shortsMatch[1]}`;
+    }
+    u.searchParams.delete("si");
+    u.searchParams.delete("feature");
+    u.searchParams.delete("pp");
+    const cleanPath = u.pathname.replace(/\/+$/, "") || "/";
+    const search = u.searchParams.toString();
+    return `${host}${cleanPath}${search ? `?${search}` : ""}`.toLowerCase();
+  } catch {
+    return trimmed.toLowerCase();
+  }
+}
+
+export function parsePlaylistJson(rawJson: string, maxItems = 25): ExtractedPlaylist {
+  const cap = Math.max(1, Math.min(50, maxItems));
+  const parsed = JSON.parse(rawJson) as {
+    title?: string;
+    uploader?: string;
+    channel?: string;
+    webpage_url?: string;
+    id?: string;
+    duration?: number | null;
+    entries?: Array<{
+      id?: string;
+      url?: string;
+      webpage_url?: string;
+      title?: string;
+      duration?: number | null;
+      channel?: string;
+      uploader?: string;
+      thumbnail?: string;
+      thumbnails?: Array<{ url?: string }>;
+    }>;
+  };
+
+  // Single video fallback if user pasted a single-video URL
+  if (!Array.isArray(parsed.entries)) {
+    const singleUrl = parsed.webpage_url || (parsed.id ? `https://www.youtube.com/watch?v=${parsed.id}` : "");
+    if (!singleUrl) return { title: parsed.title ?? null, entries: [] };
+    return {
+      title: parsed.title ?? null,
+      entries: [
+        {
+          id: parsed.id || singleUrl,
+          title: parsed.title || "Untitled Video",
+          url: singleUrl,
+          duration: typeof parsed.duration === "number" ? Math.round(parsed.duration) : null,
+          channel: parsed.channel || parsed.uploader || null,
+          thumbnail: parsed.id ? `https://img.youtube.com/vi/${parsed.id}/hqdefault.jpg` : null,
+        },
+      ],
+    };
+  }
+
+  const entries: PlaylistEntry[] = [];
+  const seen = new Set<string>();
+
+  for (const item of parsed.entries) {
+    if (entries.length >= cap) break;
+    if (!item) continue;
+    const title = (item.title || "").trim();
+    if (/^\[(private|deleted) video\]$/i.test(title)) continue;
+
+    let itemUrl = (item.webpage_url || item.url || "").trim();
+    const rawId = (item.id || "").trim();
+    if (!itemUrl && rawId) {
+      itemUrl = `https://www.youtube.com/watch?v=${rawId}`;
+    } else if (itemUrl && !/^https?:\/\//i.test(itemUrl) && rawId) {
+      itemUrl = `https://www.youtube.com/watch?v=${rawId}`;
+    }
+    if (!itemUrl || !/^https?:\/\//i.test(itemUrl)) continue;
+
+    const dedupeKey = normalizeVideoUrlKey(itemUrl) ?? itemUrl;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    const thumb =
+      item.thumbnail ||
+      item.thumbnails?.[item.thumbnails.length - 1]?.url ||
+      (rawId && /^[a-zA-Z0-9_-]{11}$/.test(rawId)
+        ? `https://img.youtube.com/vi/${rawId}/hqdefault.jpg`
+        : null);
+
+    entries.push({
+      id: rawId || dedupeKey,
+      title: title || `Video ${entries.length + 1}`,
+      url: itemUrl,
+      duration: typeof item.duration === "number" && item.duration > 0 ? Math.round(item.duration) : null,
+      channel: item.channel || item.uploader || parsed.channel || parsed.uploader || null,
+      thumbnail: thumb,
+    });
+  }
+
+  return {
+    title: parsed.title ?? null,
+    entries,
+  };
+}
+
+export async function extractPlaylistEntries(
+  playlistUrl: string,
+  maxItems = 25
+): Promise<ExtractedPlaylist> {
+  const cap = Math.max(1, Math.min(50, maxItems));
+  const cookieCopy = await acquireJobCookieCopy("playlist");
+  const proxyList = await getStoredProxyList();
+  const pot = await detectPotProvider();
+  const strategies = buildStrategies(cookieCopy.hasCookies, pot.mode !== "none").slice(0, 3);
+  const proxyCandidates: Array<string | null> = proxyList.length > 0 ? [proxyList[0], null] : [null];
+
+  let lastErr = "Could not extract playlist items";
+  try {
+    for (const activeProxy of proxyCandidates) {
+      for (const strat of strategies) {
+        const extractorArgs = buildExtractorArgsForStrategy(strat);
+        try {
+          const { stdout } = await spawnYtDlpRaw(
+            [
+              "--flat-playlist",
+              "--dump-single-json",
+              "--playlist-end", String(cap),
+              "--ignore-errors",
+              "--socket-timeout", "25",
+              ...JS_RUNTIME_ARGS,
+              ...(strat.usePot ? pot.extractorArgs : []),
+              ...extractorArgs,
+              ...(strat.useCookies && cookieCopy.path
+                ? strat.client === "web"
+                  ? ["--cookies", cookieCopy.path, "--user-agent", CHROME_UA]
+                  : ["--cookies", cookieCopy.path]
+                : []),
+              ...(activeProxy ? ["--proxy", activeProxy] : []),
+              playlistUrl,
+            ],
+            { timeoutMs: 45_000, stallTimeoutMs: 35_000 }
+          );
+          const trimmed = stdout.trim();
+          if (trimmed) {
+            return parsePlaylistJson(trimmed, cap);
+          }
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : String(err);
+        }
+      }
+    }
+    throw new Error(lastErr);
+  } finally {
+    cookieCopy.cleanup();
+  }
+}
+

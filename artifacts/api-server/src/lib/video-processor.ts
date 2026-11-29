@@ -23,6 +23,11 @@ import {
   isLowRamMode,
   planQualityForDiskSpace,
 } from "./resource-guard";
+import {
+  deleteCloudVideoObject,
+  getCloudStorageConfig,
+  uploadLocalFileToCloudStorage,
+} from "./cloud-storage";
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -226,6 +231,25 @@ export interface ShortFormPipelineOptions {
   applyCopyrightSuite?: boolean;
 }
 
+export type MetadataMode = "smart" | "ai" | "original";
+
+export function resolveMetadataStrategy(opts: {
+  metadataMode?: string | null;
+  platforms?: string[];
+  aspectMode?: string | null;
+}): "ai_short" | "ai_long" | "original" {
+  const mode = opts.metadataMode ?? "smart";
+  const platforms = opts.platforms ?? [];
+  const isShortTarget =
+    platforms.includes("youtube-shorts") ||
+    opts.aspectMode === "vertical_blur" ||
+    opts.aspectMode === "vertical_crop";
+
+  if (mode === "original") return "original";
+  if (mode === "ai") return isShortTarget ? "ai_short" : "ai_long";
+  return isShortTarget ? "ai_short" : "original";
+}
+
 export function jobNeedsFfmpegPipeline(job: {
   quality?: string | null;
   missionType?: string | null;
@@ -235,12 +259,8 @@ export function jobNeedsFfmpegPipeline(job: {
   audioNormalize?: string | null;
 }): boolean {
   if (!job.quality) return false;
-  if (job.missionType === "4k") return true;
-  if (job.aspectMode === "vertical_blur" || job.aspectMode === "vertical_crop") return true;
-  if (job.clipStartSecs != null && job.clipStartSecs > 0) return true;
-  if (job.clipMaxSecs != null && job.clipMaxSecs > 0) return true;
-  if (job.audioNormalize === "loudnorm") return true;
-  return false;
+  // Normal downloads strictly skip FFmpeg and cuts; all FFmpeg transforms live in 4K missions.
+  return job.missionType === "4k";
 }
 
 export function buildShortFormVideoFilter(options: {
@@ -638,24 +658,93 @@ function cleanupJobArtifacts(jobId: number) {
   }
 }
 
-export async function cleanupJobVideoFile(jobId: number, explicitPath?: string | null): Promise<void> {
+export async function offloadProcessedFileIfConfigured(
+  jobId: number,
+  filePath: string | null | undefined,
+  signal?: AbortSignal
+): Promise<boolean> {
+  if (!filePath || !existsSync(filePath)) return false;
   try {
-    let targetPath = explicitPath ?? null;
-    if (!targetPath) {
-      const [row] = await db
-        .select({ videoPath: videoJobsTable.videoPath })
-        .from(videoJobsTable)
-        .where(eq(videoJobsTable.id, jobId))
-        .limit(1);
-      targetPath = row?.videoPath ?? null;
-    }
+    const cfg = await getCloudStorageConfig();
+    if (cfg.provider === "none" || !cfg.offloadAfterProcess) return false;
+
+    const uploaded = await uploadLocalFileToCloudStorage(jobId, filePath, { signal });
+    await db
+      .update(videoJobsTable)
+      .set({
+        cloudStorageProvider: uploaded.provider,
+        cloudStorageKey: uploaded.key,
+        cloudStorageUrl: uploaded.url,
+        videoPath: null,
+      })
+      .where(eq(videoJobsTable.id, jobId));
+
+    tryUnlink(filePath);
+    logger.info(
+      { jobId, provider: uploaded.provider, key: uploaded.key, bytes: uploaded.bytes },
+      "Offloaded staged video to cloud storage and reclaimed local temp space"
+    );
+    return true;
+  } catch (err) {
+    logger.warn(
+      { err, jobId },
+      "Cloud storage offload failed — keeping local video file on disk so job can continue"
+    );
+    return false;
+  }
+}
+
+export async function cleanupJobVideoFile(
+  jobId: number,
+  explicitPath?: string | null,
+  options?: { forceDeleteCloud?: boolean }
+): Promise<void> {
+  try {
+    const [row] = await db
+      .select({
+        videoPath: videoJobsTable.videoPath,
+        cloudStorageProvider: videoJobsTable.cloudStorageProvider,
+        cloudStorageKey: videoJobsTable.cloudStorageKey,
+      })
+      .from(videoJobsTable)
+      .where(eq(videoJobsTable.id, jobId))
+      .limit(1);
+
+    const targetPath = explicitPath ?? row?.videoPath ?? null;
     if (targetPath && existsSync(targetPath)) {
       tryUnlink(targetPath);
     }
     cleanupJobArtifacts(jobId);
+
+    const cloudProvider = row?.cloudStorageProvider ?? null;
+    const cloudKey = row?.cloudStorageKey ?? null;
+    let cloudDeleted = false;
+
+    if (cloudProvider && cloudKey) {
+      let shouldDeleteCloud = Boolean(options?.forceDeleteCloud);
+      if (!shouldDeleteCloud) {
+        const cfg = await getCloudStorageConfig().catch(() => null);
+        shouldDeleteCloud = cfg?.deleteAfterPublish ?? false;
+      }
+      if (shouldDeleteCloud) {
+        try {
+          await deleteCloudVideoObject(cloudProvider, cloudKey);
+          cloudDeleted = true;
+          logger.info({ jobId, provider: cloudProvider, key: cloudKey }, "Deleted cloud storage object after cleanup");
+        } catch (cloudErr) {
+          logger.warn({ err: cloudErr, jobId, provider: cloudProvider, key: cloudKey }, "Failed to delete cloud object");
+        }
+      }
+    }
+
     await db
       .update(videoJobsTable)
-      .set({ videoPath: null })
+      .set({
+        videoPath: null,
+        ...(cloudDeleted
+          ? { cloudStorageProvider: null, cloudStorageKey: null, cloudStorageUrl: null }
+          : {}),
+      })
       .where(eq(videoJobsTable.id, jobId))
       .catch(() => {});
   } catch (err) {
@@ -676,7 +765,7 @@ async function getWatermarkText(): Promise<string> {
   }
 }
 
-async function runPublishPipeline(jobId: number, platformsStr: string): Promise<void> {
+export async function runPublishPipeline(jobId: number, platformsStr: string): Promise<void> {
   const platforms = platformsStr.split(",").map((p) => p.trim()).filter(Boolean);
   const pubAbort = registerJobAbort(jobId);
 
@@ -725,7 +814,9 @@ async function runPublishPipeline(jobId: number, platformsStr: string): Promise<
         if (fbToken) {
           const [currentJob] = await db.select().from(videoJobsTable).where(eq(videoJobsTable.id, jobId)).limit(1);
           const videoUrl = currentJob?.youtubeUrl?.trim() ?? "";
-          if (!currentJob?.videoPath || !existsSync(currentJob.videoPath)) {
+          const hasLocalFile = Boolean(currentJob?.videoPath && existsSync(currentJob.videoPath));
+          const hasCloudFile = Boolean(currentJob?.cloudStorageProvider && currentJob?.cloudStorageKey);
+          if (!hasLocalFile && !hasCloudFile) {
             if (!videoUrl) throw new Error("Cannot publish to Facebook: job has no source video URL.");
             await downloadVideoForJob(idOrFallback(jobId), videoUrl, currentJob?.quality ?? "720p", pubAbort.signal);
           }
@@ -995,14 +1086,21 @@ export async function startVideoProcessing(
         logger.info({ jobId, rawPath, quality: effectiveQuality }, "FFmpeg skipped — using raw download for publish");
       }
 
+      if (processedVideoPath) {
+        await updateJob(jobId, { progress: 76 });
+        const offloaded = await offloadProcessedFileIfConfigured(
+          jobId,
+          processedVideoPath,
+          jobAbort.signal
+        );
+        if (offloaded) {
+          processedVideoPath = null;
+        }
+      }
+
     } else {
-      // Metadata-only job (no quality set — standard New Mission flow)
-      await updateJob(jobId, { status: "processing", progress: 40 });
-      const ffmpegOk = await verifyFfmpeg();
-      logger.info({ ffmpegOk }, "ffmpeg availability check");
-      await sleep(1500);
-      await updateJob(jobId, { progress: 60 });
-      await sleep(1000);
+      // Metadata-only normal job (no video download, no FFmpeg)
+      await updateJob(jobId, { status: "generating", progress: 65 });
     }
 
     // Release heavy processing queue slot before AI metadata / upload stages so next queued job can start
@@ -1020,17 +1118,19 @@ export async function startVideoProcessing(
       .split(",")
       .map((p: string) => p.trim())
       .filter(Boolean);
-    const isShortFormJob =
-      jobPlatforms.includes("youtube-shorts") ||
-      jobRow0?.aspectMode === "vertical_blur" ||
-      jobRow0?.aspectMode === "vertical_crop";
+    const strategy = resolveMetadataStrategy({
+      metadataMode: (jobRow0 as { metadataMode?: string | null } | undefined)?.metadataMode,
+      platforms: jobPlatforms,
+      aspectMode: jobRow0?.aspectMode,
+    });
 
     let finalTitle = originalTitle;
     let finalDescription = originalDescription;
     let finalTags = originalTags;
     let finalHashtags: string | null = null;
 
-    if (isShortFormJob) {
+    if (strategy !== "original") {
+      const copyStyle = strategy === "ai_short" ? "short" : "long";
       await updateJob(jobId, { status: "generating", progress: 82 });
       try {
         const aiCopy = await generateAiContent(
@@ -1038,14 +1138,14 @@ export async function startVideoProcessing(
           originalDescription ?? undefined,
           undefined,
           originalTags ?? undefined,
-          { copyStyle: "short", platforms: jobPlatforms }
+          { copyStyle, platforms: jobPlatforms }
         );
         finalTitle = aiCopy.title || originalTitle;
         finalDescription = aiCopy.description || originalDescription;
         finalTags = aiCopy.tags || originalTags;
         finalHashtags = aiCopy.hashtags || null;
       } catch (aiErr) {
-        logger.warn({ err: aiErr, jobId }, "Short-form AI generation fell back to original metadata");
+        logger.warn({ err: aiErr, jobId, copyStyle }, "AI metadata generation fell back to original metadata");
       }
     }
 
@@ -1146,6 +1246,7 @@ export async function resumeStuckJobs(): Promise<void> {
             });
             tryUnlink(rawPath);
             await updateJob(jobId, { videoPath: processedPath, progress: 73 });
+            await offloadProcessedFileIfConfigured(jobId, processedPath);
             // Continue with content generation + thumbnails
             await startVideoProcessing(jobId, videoUrl, { skipToContentStage: true });
           } catch (err) {
@@ -1161,6 +1262,7 @@ export async function resumeStuckJobs(): Promise<void> {
     if (needsFFmpeg && existsSync(processedPath) && statSync(processedPath).size > 100_000) {
       logger.info({ jobId, processedPath }, "Processed file exists — resuming from content stage");
       await updateJob(jobId, { videoPath: processedPath });
+      await offloadProcessedFileIfConfigured(jobId, processedPath);
       startVideoProcessing(jobId, videoUrl, { skipToContentStage: true }).catch((err) =>
         logger.error({ err, jobId }, "Resume (processed exists) failed")
       );

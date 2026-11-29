@@ -34,16 +34,16 @@ export default function Logs() {
     return true;
   });
 
-  const statusIcon = (s: string) => {
+  const statusIcon = (s?: string) => {
     if (s === "success") return <CheckCircle2 className="w-4 h-4 text-green-400 shrink-0" />;
     if (s === "failed")  return <XCircle className="w-4 h-4 text-destructive shrink-0" />;
     return <Clock className="w-4 h-4 text-amber-400 shrink-0" />;
   };
 
-  const statusColor = (s: string) =>
+  const statusColor = (s?: string) =>
     s === "success" ? "text-green-400" : s === "failed" ? "text-destructive" : "text-yellow-400";
 
-  const platformIcon = (p: string) =>
+  const platformIcon = (p?: string) =>
     p === "youtube" || p === "youtube-shorts" ? (
       <Youtube className="w-3.5 h-3.5 text-red-500 shrink-0" />
     ) : (

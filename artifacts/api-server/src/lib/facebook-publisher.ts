@@ -2,7 +2,10 @@ import { eq, and } from "drizzle-orm";
 import { db, apiTokensTable, channelsTable, videoJobsTable } from "@workspace/db";
 import { logger } from "./logger";
 import { existsSync, statSync } from "fs";
-import { createReadStream } from "fs";
+import { unlink } from "fs/promises";
+import * as path from "path";
+import { getVideoStoreDir } from "./ytdlp-config";
+import { downloadCloudVideoToTempFile } from "./cloud-storage";
 
 const FB_VIDEO_API = "https://graph-video.facebook.com/v19.0";
 const FB_API = "https://graph.facebook.com/v19.0";
@@ -178,29 +181,45 @@ export async function publishToFacebook(jobId: number): Promise<{ videoId: strin
   const tagsLine = job.tags ? `\n\nTags: ${job.tags}` : "";
   const description = `${job.description ?? ""}${hashtagsBlock}${tagsLine}`.slice(0, 10000);
 
-  // Decide which file to upload
-  let filePath: string | null = null;
-  if (job.videoPath && existsSync(job.videoPath)) {
-    filePath = job.videoPath;
-    logger.info({ jobId, filePath }, "Using existing video file for Facebook upload");
-  } else {
-    throw new Error("No downloaded video file found for this job. Download the video first before publishing to Facebook.");
+  // Decide which file to upload (local disk first, then cloud storage)
+  let tempCloudPath: string | null = null;
+  try {
+    let resolvedPath: string;
+    if (job.videoPath && existsSync(job.videoPath)) {
+      resolvedPath = job.videoPath;
+      logger.info({ jobId, filePath: resolvedPath }, "Using existing video file for Facebook upload");
+    } else if (job.cloudStorageProvider && job.cloudStorageKey) {
+      const dest = path.join(getVideoStoreDir(), `fb-cloud-${jobId}-${Date.now()}.mp4`);
+      logger.info(
+        { jobId, provider: job.cloudStorageProvider, key: job.cloudStorageKey },
+        "Pulling cloud-staged video to temp file for Facebook upload"
+      );
+      await downloadCloudVideoToTempFile(job.cloudStorageProvider, job.cloudStorageKey, dest);
+      resolvedPath = dest;
+      tempCloudPath = dest;
+    } else {
+      throw new Error("No downloaded video file found for this job. Download the video first before publishing to Facebook.");
+    }
+
+    const fileSize = statSync(resolvedPath).size;
+    // Facebook's non-resumable endpoint rejects payloads over ~100 MB.
+    // Use chunked resumable upload for anything over 25 MB to stay safe.
+    const RESUMABLE_THRESHOLD = 25 * 1024 * 1024; // 25 MB
+
+    let videoId: string;
+    if (fileSize < RESUMABLE_THRESHOLD) {
+      videoId = await uploadSmall(pageId, pageToken, resolvedPath, title, description);
+    } else {
+      videoId = await uploadResumable(pageId, pageToken, resolvedPath, fileSize, title, description);
+    }
+
+    const url = `https://www.facebook.com/${pageId}/videos/${videoId}`;
+    logger.info({ jobId, videoId, url, pageName }, "Facebook video upload complete");
+
+    return { videoId, url };
+  } finally {
+    if (tempCloudPath && existsSync(tempCloudPath)) {
+      await unlink(tempCloudPath).catch(() => {});
+    }
   }
-
-  const fileSize = statSync(filePath).size;
-  // Facebook's non-resumable endpoint rejects payloads over ~100 MB.
-  // Use chunked resumable upload for anything over 25 MB to stay safe.
-  const RESUMABLE_THRESHOLD = 25 * 1024 * 1024; // 25 MB
-
-  let videoId: string;
-  if (fileSize < RESUMABLE_THRESHOLD) {
-    videoId = await uploadSmall(pageId, pageToken, filePath, title, description);
-  } else {
-    videoId = await uploadResumable(pageId, pageToken, filePath, fileSize, title, description);
-  }
-
-  const url = `https://www.facebook.com/${pageId}/videos/${videoId}`;
-  logger.info({ jobId, videoId, url, pageName }, "Facebook video upload complete");
-
-  return { videoId, url };
 }

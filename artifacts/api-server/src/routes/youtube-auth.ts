@@ -4,6 +4,11 @@ import { eq, and } from "drizzle-orm";
 import { db, apiTokensTable, channelsTable } from "@workspace/db";
 import { logger } from "../lib/logger";
 import { getConfig } from "../lib/app-config";
+import {
+  clearGDriveOAuthTokens,
+  getGDriveOAuthUrl,
+  handleGDriveOAuthCallback,
+} from "../lib/cloud-storage";
 
 const router: IRouter = Router();
 
@@ -318,6 +323,46 @@ router.get("/auth/youtube/status", async (_req, res): Promise<void> => {
 router.delete("/auth/youtube", async (_req, res): Promise<void> => {
   await db.update(apiTokensTable).set({ isActive: false }).where(eq(apiTokensTable.platform, "youtube"));
   await db.update(channelsTable).set({ isActive: false }).where(eq(channelsTable.platform, "youtube"));
+  res.sendStatus(204);
+});
+
+// ── Google Drive Cloud Storage OAuth ─────────────────────────────────────────
+router.get("/auth/gdrive", async (req, res): Promise<void> => {
+  try {
+    const url = await getGDriveOAuthUrl(req);
+    res.redirect(url);
+  } catch (err) {
+    logger.error({ err }, "Google Drive OAuth init failed");
+    res.status(500).json({ error: err instanceof Error ? err.message : "Google Drive OAuth init failed" });
+  }
+});
+
+router.get("/auth/gdrive/callback", async (req, res): Promise<void> => {
+  const oauthError = req.query.error as string | undefined;
+  if (oauthError) {
+    const reason = String(req.query.error_description || oauthError);
+    res.redirect(`/settings?oauth=gdrive_error&reason=${encodeURIComponent(reason)}`);
+    return;
+  }
+  const code = req.query.code as string;
+  if (!code) {
+    res.redirect(
+      `/settings?oauth=gdrive_error&reason=${encodeURIComponent("Missing Google Drive authorization code.")}`
+    );
+    return;
+  }
+  try {
+    await handleGDriveOAuthCallback(code, req);
+    res.redirect("/settings?oauth=gdrive_connected");
+  } catch (err) {
+    const reason = extractOAuthErrorReason(err);
+    logger.error({ err, reason }, "Google Drive OAuth callback failed");
+    res.redirect(`/settings?oauth=gdrive_error&reason=${encodeURIComponent(reason)}`);
+  }
+});
+
+router.delete("/auth/gdrive", async (_req, res): Promise<void> => {
+  await clearGDriveOAuthTokens();
   res.sendStatus(204);
 });
 

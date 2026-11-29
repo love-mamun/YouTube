@@ -28,6 +28,10 @@ export const videoJobsTable = pgTable("video_jobs", {
   clipStartSecs: integer("clip_start_secs"),
   clipMaxSecs: integer("clip_max_secs"),
   audioNormalize: text("audio_normalize"),
+  metadataMode: text("metadata_mode").default("smart"),
+  cloudStorageProvider: text("cloud_storage_provider"),
+  cloudStorageKey: text("cloud_storage_key"),
+  cloudStorageUrl: text("cloud_storage_url"),
   createdAt: timestamp("created_at").defaultNow().notNull(),
   updatedAt: timestamp("updated_at"),
 });

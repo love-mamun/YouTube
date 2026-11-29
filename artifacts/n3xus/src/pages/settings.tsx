@@ -45,6 +45,9 @@ import {
   Check,
   Terminal,
   GitBranch,
+  HardDrive,
+  RotateCcw,
+  Cloud,
 } from "lucide-react";
 import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
@@ -412,6 +415,87 @@ export default function Settings() {
   const [scraperTokenBusy, setScraperTokenBusy] = useState(false);
   const [scraperError, setScraperError] = useState<string | null>(null);
   const [showScraperSources, setShowScraperSources] = useState(false);
+
+  // Downloader storage state
+  interface StorageCandidate {
+    label: string;
+    path: string;
+    writable: boolean;
+    exists: boolean;
+    totalMB: number | null;
+    availableMB: number | null;
+    active: boolean;
+  }
+  interface StorageStatusData {
+    active: {
+      path: string;
+      persistentConfigured: boolean;
+      source: "custom_db" | "env" | "default_tmp";
+      totalMB: number | null;
+      availableMB: number | null;
+      usedMB: number | null;
+    };
+    envDir: string | null;
+    customDbDir: string | null;
+    candidates: StorageCandidate[];
+  }
+  const [storageInfo, setStorageInfo] = useState<StorageStatusData | null>(null);
+  const [storageInput, setStorageInput] = useState("");
+  const [storageSaving, setStorageSaving] = useState(false);
+  const [storageSavedOk, setStorageSavedOk] = useState(false);
+  const [storageError, setStorageError] = useState<string | null>(null);
+
+  // Cloud storage offload state (Cloudflare R2 · S3 · Google Drive)
+  type CloudProviderType = "none" | "r2" | "s3" | "gdrive";
+  interface CloudStorageStatusData {
+    provider: CloudProviderType;
+    label: string;
+    configured: boolean;
+    offloadAfterProcess: boolean;
+    deleteAfterPublish: boolean;
+    accountId: string;
+    endpoint: string;
+    region: string;
+    bucket: string;
+    prefix: string;
+    maskedAccessKeyId: string | null;
+    hasSecretAccessKey: boolean;
+    forcePathStyle: boolean;
+    gdriveAuthMode: "oauth" | "service_account";
+    gdriveFolderId: string;
+    hasServiceAccountJson: boolean;
+    serviceAccountEmail: string | null;
+    gdriveConnected: boolean;
+    gdriveEmail: string | null;
+    gdriveOAuthReady: boolean;
+    hasCustomGDriveClient: boolean;
+    updatedAt: string | null;
+  }
+  const [cloudStatus, setCloudStatus] = useState<CloudStorageStatusData | null>(null);
+  const [cloudProvider, setCloudProvider] = useState<CloudProviderType>("none");
+  const [cloudOffloadAfterProcess, setCloudOffloadAfterProcess] = useState(true);
+  const [cloudDeleteAfterPublish, setCloudDeleteAfterPublish] = useState(true);
+  const [cloudAccountId, setCloudAccountId] = useState("");
+  const [cloudEndpoint, setCloudEndpoint] = useState("");
+  const [cloudRegion, setCloudRegion] = useState("auto");
+  const [cloudBucket, setCloudBucket] = useState("");
+  const [cloudPrefix, setCloudPrefix] = useState("n3xus-videos");
+  const [cloudAccessKeyId, setCloudAccessKeyId] = useState("");
+  const [cloudSecretAccessKey, setCloudSecretAccessKey] = useState("");
+  const [showCloudSecret, setShowCloudSecret] = useState(false);
+  const [cloudForcePathStyle, setCloudForcePathStyle] = useState(false);
+  const [gdriveAuthMode, setGdriveAuthMode] = useState<"oauth" | "service_account">("oauth");
+  const [gdriveFolderId, setGdriveFolderId] = useState("");
+  const [gdriveServiceAccountJson, setGdriveServiceAccountJson] = useState("");
+  const [cloudSaving, setCloudSaving] = useState(false);
+  const [cloudSavedOk, setCloudSavedOk] = useState(false);
+  const [cloudTesting, setCloudTesting] = useState(false);
+  const [cloudTestResult, setCloudTestResult] = useState<{
+    ok: boolean;
+    message: string;
+    details?: string;
+  } | null>(null);
+  const [cloudError, setCloudError] = useState<string | null>(null);
 
   // Diagnostics probe state
   const [diagRunning, setDiagRunning] = useState(false);
@@ -1026,6 +1110,223 @@ export default function Settings() {
     }
   };
 
+  const fetchStorageStatus = async () => {
+    try {
+      const res = await fetch(`${BASE}/api/settings/storage`, {
+        credentials: "include",
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as StorageStatusData;
+      setStorageInfo(data);
+      setStorageInput(data.active.path);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const handleSaveStorage = async (overridePath?: string) => {
+    const target = (overridePath ?? storageInput).trim();
+    if (!target) return;
+    setStorageSaving(true);
+    setStorageError(null);
+    setStorageSavedOk(false);
+    try {
+      const res = await fetch(`${BASE}/api/settings/storage`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dir: target }),
+      });
+      const data = (await res.json().catch(() => ({}))) as StorageStatusData & {
+        error?: string;
+      };
+      if (!res.ok) {
+        setStorageError(data.error ?? `Failed to save storage path (${res.status})`);
+        return;
+      }
+      setStorageInfo(data);
+      setStorageInput(data.active.path);
+      setStorageSavedOk(true);
+      setTimeout(() => setStorageSavedOk(false), 3500);
+    } catch {
+      setStorageError("Network error updating storage directory.");
+    } finally {
+      setStorageSaving(false);
+    }
+  };
+
+  const handleResetStorage = async () => {
+    setStorageSaving(true);
+    setStorageError(null);
+    setStorageSavedOk(false);
+    try {
+      const res = await fetch(`${BASE}/api/settings/storage`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      if (res.ok) {
+        const data = (await res.json()) as StorageStatusData;
+        setStorageInfo(data);
+        setStorageInput(data.active.path);
+        setStorageSavedOk(true);
+        setTimeout(() => setStorageSavedOk(false), 3500);
+      }
+    } catch {
+      setStorageError("Network error resetting storage directory.");
+    } finally {
+      setStorageSaving(false);
+    }
+  };
+
+  const fetchCloudStorageStatus = async () => {
+    try {
+      const res = await fetch(`${BASE}/api/settings/cloud-storage`, {
+        credentials: "include",
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as CloudStorageStatusData;
+      setCloudStatus(data);
+      setCloudProvider(data.provider);
+      setCloudOffloadAfterProcess(data.offloadAfterProcess);
+      setCloudDeleteAfterPublish(data.deleteAfterPublish);
+      setCloudAccountId(data.accountId || "");
+      setCloudEndpoint(data.endpoint || "");
+      setCloudRegion(data.region || (data.provider === "r2" ? "auto" : "us-east-1"));
+      setCloudBucket(data.bucket || "");
+      setCloudPrefix(data.prefix || "n3xus-videos");
+      setCloudForcePathStyle(Boolean(data.forcePathStyle));
+      setGdriveAuthMode(data.gdriveAuthMode || "oauth");
+      setGdriveFolderId(data.gdriveFolderId || "");
+      setCloudAccessKeyId("");
+      setCloudSecretAccessKey("");
+      setGdriveServiceAccountJson("");
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const buildCloudPayload = () => ({
+    provider: cloudProvider,
+    offloadAfterProcess: cloudOffloadAfterProcess,
+    deleteAfterPublish: cloudDeleteAfterPublish,
+    accountId: cloudAccountId,
+    endpoint: cloudEndpoint,
+    region: cloudRegion,
+    bucket: cloudBucket,
+    prefix: cloudPrefix,
+    ...(cloudAccessKeyId.trim() ? { accessKeyId: cloudAccessKeyId.trim() } : {}),
+    ...(cloudSecretAccessKey.trim() ? { secretAccessKey: cloudSecretAccessKey.trim() } : {}),
+    forcePathStyle: cloudForcePathStyle,
+    gdriveAuthMode,
+    gdriveFolderId,
+    ...(gdriveServiceAccountJson.trim()
+      ? { gdriveServiceAccountJson: gdriveServiceAccountJson.trim() }
+      : {}),
+  });
+
+  const handleSaveCloudStorage = async () => {
+    setCloudSaving(true);
+    setCloudError(null);
+    setCloudSavedOk(false);
+    setCloudTestResult(null);
+    try {
+      const res = await fetch(`${BASE}/api/settings/cloud-storage`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(buildCloudPayload()),
+      });
+      const data = (await res.json().catch(() => ({}))) as CloudStorageStatusData & {
+        error?: string;
+      };
+      if (!res.ok) {
+        setCloudError(data.error ?? `Failed to save cloud storage (${res.status})`);
+        return;
+      }
+      setCloudStatus(data);
+      setCloudAccessKeyId("");
+      setCloudSecretAccessKey("");
+      setGdriveServiceAccountJson("");
+      setCloudSavedOk(true);
+      setTimeout(() => setCloudSavedOk(false), 4000);
+    } catch {
+      setCloudError("Network error saving cloud storage.");
+    } finally {
+      setCloudSaving(false);
+    }
+  };
+
+  const handleTestCloudStorage = async () => {
+    setCloudTesting(true);
+    setCloudError(null);
+    setCloudTestResult(null);
+    try {
+      const res = await fetch(`${BASE}/api/settings/cloud-storage/test`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(buildCloudPayload()),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        message?: string;
+        details?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setCloudTestResult({
+          ok: false,
+          message: data.error ?? `Cloud storage test failed (${res.status})`,
+        });
+        return;
+      }
+      setCloudTestResult({
+        ok: true,
+        message: data.message ?? "Connection successful.",
+        details: data.details,
+      });
+    } catch {
+      setCloudTestResult({ ok: false, message: "Network error testing cloud storage." });
+    } finally {
+      setCloudTesting(false);
+    }
+  };
+
+  const handleDisableCloudStorage = async () => {
+    setCloudSaving(true);
+    setCloudError(null);
+    setCloudTestResult(null);
+    try {
+      const res = await fetch(`${BASE}/api/settings/cloud-storage`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      if (res.ok) {
+        await fetchCloudStorageStatus();
+      }
+    } catch {
+      setCloudError("Network error disabling cloud storage.");
+    } finally {
+      setCloudSaving(false);
+    }
+  };
+
+  const handleDisconnectGDrive = async () => {
+    setCloudSaving(true);
+    setCloudError(null);
+    try {
+      await fetch(`${BASE}/api/auth/gdrive`, {
+        method: "DELETE",
+        credentials: "include",
+      });
+      await fetchCloudStorageStatus();
+    } catch {
+      setCloudError("Failed to disconnect Google Drive.");
+    } finally {
+      setCloudSaving(false);
+    }
+  };
+
   useEffect(() => {
     if (!authed) return;
     fetchYtChannels();
@@ -1034,6 +1335,8 @@ export default function Settings() {
     fetchCookiesStatus();
     fetchProxyStatus();
     fetchScraperConfig();
+    fetchStorageStatus();
+    fetchCloudStorageStatus();
     fetchLogoStatus();
   }, [authed]);
 
@@ -1052,6 +1355,21 @@ export default function Settings() {
         reason
           ? `YouTube connection failed: ${reason}`
           : "YouTube connection failed. Check your Client ID and Secret are correct and the redirect URI is configured in Google Cloud Console."
+      );
+    } else if (oauth === "gdrive_connected") {
+      window.history.replaceState({}, "", window.location.pathname);
+      setCloudTestResult({
+        ok: true,
+        message: "Google Drive connected via OAuth. Videos can now offload directly to your 15 GB Drive.",
+      });
+      if (authed) fetchCloudStorageStatus();
+    } else if (oauth === "gdrive_error") {
+      const reason = params.get("reason");
+      window.history.replaceState({}, "", window.location.pathname);
+      setCloudError(
+        reason
+          ? `Google Drive connection failed: ${reason}`
+          : "Google Drive connection failed. Make sure Drive redirect URI is added to Google Cloud Console."
       );
     } else if (oauth === "facebook_connected") {
       const pages = params.get("pages");
@@ -1361,6 +1679,8 @@ export default function Settings() {
         <div className="flex items-center gap-2 overflow-x-auto pb-1">
           {[
             { id: "section-cookies", label: "Diagnostics & Cookies" },
+            { id: "section-storage", label: "Storage" },
+            { id: "section-cloud-storage", label: "Cloud Offload" },
             { id: "section-proxy", label: "Proxy" },
             { id: "section-channels", label: "Channels & Pages" },
             { id: "section-credentials", label: "API Keys & Brand" },
@@ -1794,6 +2114,625 @@ export default function Settings() {
               )}
             </AnimatePresence>
           </div>
+        </Card>
+
+        {/* ── Downloader Storage Location ─────────────────────────────────── */}
+        <Card
+          id="section-storage"
+          className="p-4 sm:p-6 border-border bg-card space-y-4 scroll-mt-20"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-lg bg-primary/12 flex items-center justify-center shrink-0 mt-0.5">
+                <HardDrive className="w-4 h-4 text-primary" />
+              </div>
+              <div>
+                <h2 className="text-base font-display font-semibold text-foreground">
+                  Downloader Storage Directory
+                </h2>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  Choose where yt-dlp downloads and FFmpeg temporary renders are stored. Point this to a mounted volume or larger partition (e.g. <span className="font-mono text-foreground">/var/data/n3xus-video-store</span>) for 4K / multi-GB videos.
+                </p>
+              </div>
+            </div>
+
+            {storageInfo && (
+              <span
+                className={`text-xs font-mono tabular-nums shrink-0 ${
+                  storageInfo.active.availableMB !== null &&
+                  storageInfo.active.availableMB >= 4096
+                    ? "text-emerald-400"
+                    : "text-amber-400"
+                }`}
+              >
+                {storageInfo.active.availableMB !== null
+                  ? `${(storageInfo.active.availableMB / 1024).toFixed(2)} GB free`
+                  : "Unknown"}
+              </span>
+            )}
+          </div>
+
+          {storageInfo && (
+            <div className="divide-y divide-border border-t border-b border-border text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                <span className="text-muted-foreground">Active Directory</span>
+                <span className="font-mono text-foreground break-all">
+                  {storageInfo.active.path}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                <span className="text-muted-foreground">Source &amp; Capacity</span>
+                <span className="font-mono tabular-nums text-foreground">
+                  {storageInfo.active.source === "custom_db"
+                    ? "Custom Settings Path"
+                    : storageInfo.active.source === "env"
+                    ? "ENV (VIDEO_STORE_DIR)"
+                    : "Default Temp (/tmp)"}
+                  {typeof storageInfo.active.totalMB === "number" &&
+                  typeof storageInfo.active.availableMB === "number"
+                    ? ` · ${(storageInfo.active.availableMB / 1024).toFixed(2)} / ${(storageInfo.active.totalMB / 1024).toFixed(1)} GB free`
+                    : ""}
+                </span>
+              </div>
+            </div>
+          )}
+
+          {storageInfo && storageInfo.candidates.length > 0 && (
+            <div className="space-y-2">
+              <Label className="text-xs font-medium text-muted-foreground">
+                Detected Locations (click to select)
+              </Label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {storageInfo.candidates.map((cand) => {
+                  const freeLabel =
+                    cand.availableMB !== null
+                      ? `${(cand.availableMB / 1024).toFixed(2)} GB free`
+                      : "Unavailable";
+                  return (
+                    <button
+                      type="button"
+                      key={cand.path}
+                      onClick={() => setStorageInput(cand.path)}
+                      disabled={!cand.writable}
+                      className={`text-left p-3 rounded-lg border transition-colors min-h-[56px] ${
+                        cand.active
+                          ? "border-primary bg-primary/10"
+                          : cand.writable
+                          ? "border-border bg-muted/20 hover:border-muted-foreground/40 hover:bg-muted/40"
+                          : "border-border/60 bg-muted/10 opacity-50 cursor-not-allowed"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-foreground truncate">
+                          {cand.label}
+                        </span>
+                        <span
+                          className={`text-[11px] font-mono tabular-nums shrink-0 ${
+                            cand.writable ? "text-emerald-400" : "text-muted-foreground"
+                          }`}
+                        >
+                          {cand.writable ? freeLabel : "Read-only"}
+                        </span>
+                      </div>
+                      <p className="text-[11px] font-mono text-muted-foreground truncate mt-0.5">
+                        {cand.path}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="space-y-2">
+            <Label className="text-xs font-medium text-muted-foreground">
+              Custom Storage Path (absolute path)
+            </Label>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <Input
+                value={storageInput}
+                onChange={(e) => setStorageInput(e.target.value)}
+                placeholder="/var/data/n3xus-video-store"
+                className="flex-1 font-mono text-xs bg-muted/50 border-border focus:border-primary min-h-[44px] h-11"
+              />
+              <Button
+                type="button"
+                onClick={() => handleSaveStorage()}
+                disabled={storageSaving || !storageInput.trim()}
+                className="font-medium text-xs gap-1.5 min-h-[44px] h-11 bg-primary text-primary-foreground hover:bg-primary/90 whitespace-nowrap shrink-0"
+              >
+                {storageSaving ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : storageSavedOk ? (
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Save className="w-3.5 h-3.5" />
+                )}
+                {storageSavedOk ? "Storage Saved" : "Save Storage Path"}
+              </Button>
+              {storageInfo?.customDbDir && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={handleResetStorage}
+                  disabled={storageSaving}
+                  className="font-medium text-xs gap-1.5 min-h-[44px] h-11 border-border bg-muted/40 hover:bg-muted whitespace-nowrap shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Reset Default
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {storageError && (
+            <div className="flex items-center gap-2 text-xs text-red-300 bg-red-500/10 border border-red-500/25 rounded-lg p-3">
+              <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+              <span>{storageError}</span>
+            </div>
+          )}
+
+          {storageSavedOk && (
+            <div className="flex items-center gap-2 text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg p-3">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>
+                Downloader storage updated to <span className="font-mono">{storageInfo?.active.path}</span>. All new downloads will write here.
+              </span>
+            </div>
+          )}
+        </Card>
+
+        {/* ── External Cloud Storage Offload (R2 · S3 · Google Drive) ────── */}
+        <Card
+          id="section-cloud-storage"
+          className="p-4 sm:p-6 border-border bg-card space-y-5 scroll-mt-20"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-lg bg-primary/12 flex items-center justify-center shrink-0 mt-0.5">
+                <Cloud className="w-4 h-4 text-primary" />
+              </div>
+              <div>
+                <h2 className="text-base font-display font-semibold text-foreground">
+                  Cloud Storage Offload{" "}
+                  <span className="text-xs font-normal text-muted-foreground">
+                    · R2 · S3 · Google Drive
+                  </span>
+                </h2>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  Automatically upload finished videos to external cloud storage (e.g. Cloudflare R2 10 GB free or Google Drive 15 GB free), wipe local <span className="font-mono text-foreground">/tmp</span> right away, and stream directly to YouTube on publish.
+                </p>
+              </div>
+            </div>
+
+            {cloudStatus?.configured && (
+              <span className="text-xs font-mono text-emerald-400 flex items-center gap-1 shrink-0">
+                <CheckCircle2 className="w-3.5 h-3.5" /> {cloudStatus.label}
+              </span>
+            )}
+          </div>
+
+          {/* Provider Selector */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {(
+              [
+                { id: "none", label: "Local Only", sub: "Use /tmp or disk" },
+                { id: "r2", label: "Cloudflare R2", sub: "10 GB Free · $0 Egress" },
+                { id: "s3", label: "S3 / Backblaze", sub: "S3-Compatible Bucket" },
+                { id: "gdrive", label: "Google Drive", sub: "15 GB Free Drive" },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => {
+                  setCloudProvider(opt.id);
+                  if (opt.id === "r2" && (!cloudRegion || cloudRegion === "us-east-1")) {
+                    setCloudRegion("auto");
+                  } else if (opt.id === "s3" && cloudRegion === "auto") {
+                    setCloudRegion("us-east-1");
+                  }
+                  setCloudTestResult(null);
+                  setCloudError(null);
+                }}
+                className={`text-left p-3 rounded-lg border transition-colors min-h-[60px] ${
+                  cloudProvider === opt.id
+                    ? "border-primary bg-primary/10"
+                    : "border-border bg-muted/20 hover:border-muted-foreground/40 hover:bg-muted/40"
+                }`}
+              >
+                <p className="text-xs font-semibold text-foreground">{opt.label}</p>
+                <p className="text-[11px] text-muted-foreground mt-0.5">{opt.sub}</p>
+              </button>
+            ))}
+          </div>
+
+          {/* Cloudflare R2 / S3 Fields */}
+          {(cloudProvider === "r2" || cloudProvider === "s3") && (
+            <div className="space-y-4 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                {cloudProvider === "r2" ? (
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-medium text-muted-foreground">
+                      Cloudflare Account ID
+                    </Label>
+                    <Input
+                      value={cloudAccountId}
+                      onChange={(e) => setCloudAccountId(e.target.value)}
+                      placeholder="32-char Cloudflare Account ID"
+                      className="font-mono text-xs bg-muted/50 border-border focus:border-primary min-h-[44px] h-11"
+                    />
+                    <p className="text-[11px] text-muted-foreground">
+                      Auto-builds <span className="font-mono">https://&lt;id&gt;.r2.cloudflarestorage.com</span>
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-medium text-muted-foreground">
+                      S3 Endpoint URL
+                    </Label>
+                    <Input
+                      value={cloudEndpoint}
+                      onChange={(e) => setCloudEndpoint(e.target.value)}
+                      placeholder="https://s3.us-west-004.backblazeb2.com"
+                      className="font-mono text-xs bg-muted/50 border-border focus:border-primary min-h-[44px] h-11"
+                    />
+                  </div>
+                )}
+
+                <div className="space-y-1.5">
+                  <Label className="text-xs font-medium text-muted-foreground">
+                    Bucket Name
+                  </Label>
+                  <Input
+                    value={cloudBucket}
+                    onChange={(e) => setCloudBucket(e.target.value)}
+                    placeholder="n3xus-videos"
+                    className="font-mono text-xs bg-muted/50 border-border focus:border-primary min-h-[44px] h-11"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label className="text-xs font-medium text-muted-foreground">
+                      Access Key ID
+                    </Label>
+                    {cloudStatus?.maskedAccessKeyId && (
+                      <span className="text-[11px] font-mono text-emerald-400">
+                        Saved: {cloudStatus.maskedAccessKeyId}
+                      </span>
+                    )}
+                  </div>
+                  <Input
+                    value={cloudAccessKeyId}
+                    onChange={(e) => setCloudAccessKeyId(e.target.value)}
+                    placeholder={
+                      cloudStatus?.maskedAccessKeyId
+                        ? "Leave blank to keep existing key"
+                        : "Enter Access Key ID"
+                    }
+                    className="font-mono text-xs bg-muted/50 border-border focus:border-primary min-h-[44px] h-11"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label className="text-xs font-medium text-muted-foreground">
+                      Secret Access Key
+                    </Label>
+                    {cloudStatus?.hasSecretAccessKey && (
+                      <span className="text-[11px] font-mono text-emerald-400">
+                        Saved
+                      </span>
+                    )}
+                  </div>
+                  <div className="relative">
+                    <Input
+                      type={showCloudSecret ? "text" : "password"}
+                      value={cloudSecretAccessKey}
+                      onChange={(e) => setCloudSecretAccessKey(e.target.value)}
+                      placeholder={
+                        cloudStatus?.hasSecretAccessKey
+                          ? "•••••••••••••••• (keep existing)"
+                          : "Enter Secret Access Key"
+                      }
+                      className="font-mono text-xs pr-10 bg-muted/50 border-border focus:border-primary min-h-[44px] h-11"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowCloudSecret((s) => !s)}
+                      aria-label={showCloudSecret ? "Hide secret" : "Show secret"}
+                      className="absolute right-1 top-1/2 -translate-y-1/2 min-w-[38px] min-h-[38px] flex items-center justify-center text-muted-foreground hover:text-foreground transition-colors"
+                    >
+                      {showCloudSecret ? (
+                        <EyeOff className="w-4 h-4" />
+                      ) : (
+                        <Eye className="w-4 h-4" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label className="text-xs font-medium text-muted-foreground">
+                    Region
+                  </Label>
+                  <Input
+                    value={cloudRegion}
+                    onChange={(e) => setCloudRegion(e.target.value)}
+                    placeholder={cloudProvider === "r2" ? "auto" : "us-east-1"}
+                    className="font-mono text-xs bg-muted/50 border-border focus:border-primary min-h-[44px] h-11"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label className="text-xs font-medium text-muted-foreground">
+                    Folder Prefix (optional)
+                  </Label>
+                  <Input
+                    value={cloudPrefix}
+                    onChange={(e) => setCloudPrefix(e.target.value)}
+                    placeholder="n3xus-videos"
+                    className="font-mono text-xs bg-muted/50 border-border focus:border-primary min-h-[44px] h-11"
+                  />
+                </div>
+              </div>
+
+              {cloudProvider === "s3" && (
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/20 px-3.5 py-2.5">
+                  <div>
+                    <p className="text-xs font-medium text-foreground">
+                      Force Path-Style S3 URLs
+                    </p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Enable for MinIO, Wasabi custom hosts, or older S3-compatible gateways.
+                    </p>
+                  </div>
+                  <Switch
+                    checked={cloudForcePathStyle}
+                    onCheckedChange={setCloudForcePathStyle}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Google Drive Fields */}
+          {cloudProvider === "gdrive" && (
+            <div className="space-y-4 pt-1">
+              <div className="inline-flex rounded-lg border border-border bg-muted/35 p-0.5">
+                {(
+                  [
+                    { id: "oauth", label: "Google OAuth (15 GB Personal Drive)" },
+                    { id: "service_account", label: "Service Account JSON (Shared Drive)" },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setGdriveAuthMode(m.id)}
+                    className={`px-3 min-h-[36px] rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                      gdriveAuthMode === m.id
+                        ? "bg-card text-foreground shadow-sm border border-border/80"
+                        : "text-muted-foreground hover:text-foreground"
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+
+              {gdriveAuthMode === "oauth" ? (
+                <div className="rounded-lg border border-border bg-muted/25 p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <p className="text-xs font-medium text-foreground">
+                        {cloudStatus?.gdriveConnected
+                          ? `Connected: ${cloudStatus.gdriveEmail ?? "Google Drive"}`
+                          : "Connect your Google Account for 15 GB Free Storage"}
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        Uses your Google Cloud OAuth credentials. Add{" "}
+                        <span className="font-mono text-foreground">
+                          {typeof window !== "undefined"
+                            ? `${window.location.origin}${BASE}/api/auth/gdrive/callback`
+                            : "/api/auth/gdrive/callback"}
+                        </span>{" "}
+                        as an authorized redirect URI in Google Cloud Console.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => {
+                          window.location.href = `${BASE}/api/auth/gdrive`;
+                        }}
+                        disabled={!cloudStatus?.gdriveOAuthReady}
+                        className="text-xs font-medium min-h-[38px] bg-primary text-primary-foreground hover:bg-primary/90 gap-1.5"
+                      >
+                        <Cloud className="w-3.5 h-3.5" />
+                        {cloudStatus?.gdriveConnected
+                          ? "Reconnect Drive"
+                          : "Connect Google Drive"}
+                      </Button>
+                      {cloudStatus?.gdriveConnected && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="ghost"
+                          onClick={handleDisconnectGDrive}
+                          disabled={cloudSaving}
+                          className="text-xs min-h-[38px] text-destructive hover:text-destructive hover:bg-destructive/10"
+                        >
+                          Disconnect
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  {!cloudStatus?.gdriveOAuthReady && (
+                    <p className="text-[11px] text-amber-300 font-mono">
+                      Save your Google Client ID &amp; Client Secret in API Keys below first.
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label className="text-xs font-medium text-muted-foreground">
+                      Google Service Account Key (.json)
+                    </Label>
+                    {cloudStatus?.hasServiceAccountJson && (
+                      <span className="text-[11px] font-mono text-emerald-400">
+                        Saved: {cloudStatus.serviceAccountEmail ?? "Service Account"}
+                      </span>
+                    )}
+                  </div>
+                  <Textarea
+                    rows={4}
+                    value={gdriveServiceAccountJson}
+                    onChange={(e) => setGdriveServiceAccountJson(e.target.value)}
+                    placeholder={
+                      cloudStatus?.hasServiceAccountJson
+                        ? "Paste new JSON only if replacing existing Service Account key..."
+                        : '{"type":"service_account","project_id":"...","private_key":"...","client_email":"..."}'
+                    }
+                    spellCheck={false}
+                    className="font-mono text-xs bg-muted/50 border-border focus:border-primary resize-y"
+                  />
+                  <p className="text-[11px] text-muted-foreground">
+                    Note: Service Accounts require a Google Workspace Shared Drive folder (personal Gmail drives only grant quota to OAuth).
+                  </p>
+                </div>
+              )}
+
+              <div className="space-y-1.5">
+                <Label className="text-xs font-medium text-muted-foreground">
+                  Target Drive Folder ID or URL (optional)
+                </Label>
+                <Input
+                  value={gdriveFolderId}
+                  onChange={(e) => setGdriveFolderId(e.target.value)}
+                  placeholder="https://drive.google.com/drive/folders/... or folder ID"
+                  className="font-mono text-xs bg-muted/50 border-border focus:border-primary min-h-[44px] h-11"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Behavior Toggles */}
+          {cloudProvider !== "none" && (
+            <div className="divide-y divide-border border border-border rounded-lg overflow-hidden bg-muted/15">
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                <div>
+                  <p className="text-xs font-medium text-foreground">
+                    Offload videos to cloud right after download / FFmpeg
+                  </p>
+                  <p className="text-[11px] text-muted-foreground">
+                    Streams to cloud in 10 MB chunks and immediately frees local <span className="font-mono">/tmp</span> disk space.
+                  </p>
+                </div>
+                <Switch
+                  checked={cloudOffloadAfterProcess}
+                  onCheckedChange={setCloudOffloadAfterProcess}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+                <div>
+                  <p className="text-xs font-medium text-foreground">
+                    Auto-delete cloud file after publish completes
+                  </p>
+                  <p className="text-[11px] text-muted-foreground">
+                    Keeps your 10 GB R2 / 15 GB Google Drive free tier clean automatically.
+                  </p>
+                </div>
+                <Switch
+                  checked={cloudDeleteAfterPublish}
+                  onCheckedChange={setCloudDeleteAfterPublish}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Action Buttons */}
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            {cloudProvider !== "none" && (
+              <Button
+                type="button"
+                variant="outline"
+                onClick={handleTestCloudStorage}
+                disabled={cloudTesting || cloudSaving}
+                className="font-medium text-xs gap-1.5 min-h-[44px] h-11 border-border bg-muted/40 hover:bg-muted whitespace-nowrap"
+              >
+                {cloudTesting ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-primary" />
+                ) : (
+                  <Activity className="w-3.5 h-3.5 text-primary" />
+                )}
+                {cloudTesting ? "Testing…" : "Test Connection"}
+              </Button>
+            )}
+
+            <Button
+              type="button"
+              onClick={handleSaveCloudStorage}
+              disabled={cloudSaving || cloudTesting}
+              className="font-medium text-xs gap-1.5 min-h-[44px] h-11 bg-primary text-primary-foreground hover:bg-primary/90 whitespace-nowrap"
+            >
+              {cloudSaving ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : cloudSavedOk ? (
+                <CheckCircle2 className="w-3.5 h-3.5" />
+              ) : (
+                <Save className="w-3.5 h-3.5" />
+              )}
+              {cloudSavedOk ? "Cloud Storage Saved" : "Save Cloud Storage"}
+            </Button>
+
+            {cloudStatus && cloudStatus.provider !== "none" && (
+              <Button
+                type="button"
+                variant="ghost"
+                onClick={handleDisableCloudStorage}
+                disabled={cloudSaving}
+                className="font-medium text-xs gap-1.5 min-h-[44px] h-11 text-destructive hover:text-destructive hover:bg-destructive/10 whitespace-nowrap"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Disable Offload
+              </Button>
+            )}
+          </div>
+
+          {cloudError && (
+            <div className="flex items-center gap-2 text-xs text-red-300 bg-red-500/10 border border-red-500/25 rounded-lg p-3">
+              <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+              <span>{cloudError}</span>
+            </div>
+          )}
+
+          {cloudTestResult && (
+            <div
+              className={`flex items-start gap-2 text-xs rounded-lg p-3 border ${
+                cloudTestResult.ok
+                  ? "text-emerald-300 bg-emerald-500/10 border-emerald-500/25"
+                  : "text-red-300 bg-red-500/10 border-red-500/25"
+              }`}
+            >
+              {cloudTestResult.ok ? (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+              )}
+              <div className="space-y-0.5 min-w-0">
+                <p>{cloudTestResult.message}</p>
+                {cloudTestResult.details && (
+                  <p className="text-[11px] font-mono opacity-80 break-all">
+                    {cloudTestResult.details}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
         </Card>
 
         {/* ── Download Multi-Proxy Pool ──────────────────────────────────── */}

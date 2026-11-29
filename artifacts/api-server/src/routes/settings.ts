@@ -15,6 +15,8 @@ import {
   saveStoredProxyList,
   removeProxyFromStoredPool,
   setProxyAutoPruneEnabled,
+  getStorageCandidatesAndStatus,
+  setCustomVideoStoreDir,
 } from "../lib/ytdlp-config";
 import { runYtDlpDiagnostics, pruneAndRankProxyPool } from "../lib/ytdlp-downloader";
 import {
@@ -28,6 +30,15 @@ import {
   saveStoredScraperConfig,
   validateScraperConfigInput,
 } from "../lib/proxy-scraper";
+import {
+  clearCloudStorageConfig,
+  getCloudStorageConfig,
+  getCloudStorageMaskedStatus,
+  saveCloudStorageConfig,
+  testCloudStorageConnection,
+  validateAndMergeCloudStorageConfig,
+  type CloudStorageInputPayload,
+} from "../lib/cloud-storage";
 
 const ASSETS_DIR     = path.resolve(process.cwd(), "artifacts/api-server/assets");
 const LOGO_FILE_PATH = path.join(ASSETS_DIR, "watermark-logo.png");
@@ -337,6 +348,70 @@ router.post("/settings/proxy-scraper/token/rotate", requireSettingsAuth, async (
 router.delete("/settings/proxy-scraper/token", requireSettingsAuth, async (_req, res): Promise<void> => {
   await revokeScraperTriggerToken();
   res.sendStatus(204);
+});
+
+// ── Downloader Storage Directory ─────────────────────────────────────────────
+
+router.get("/settings/storage", requireSettingsAuth, (_req, res): void => {
+  res.json(getStorageCandidatesAndStatus());
+});
+
+router.post("/settings/storage", requireSettingsAuth, async (req, res): Promise<void> => {
+  const body = (req.body ?? {}) as { dir?: string | null };
+  const result = await setCustomVideoStoreDir(typeof body.dir === "string" ? body.dir : null);
+  if (!result.ok) {
+    res.status(400).json({ error: result.error });
+    return;
+  }
+  res.json({
+    ok: true,
+    ...getStorageCandidatesAndStatus(),
+  });
+});
+
+router.delete("/settings/storage", requireSettingsAuth, async (_req, res): Promise<void> => {
+  await setCustomVideoStoreDir(null);
+  res.json({
+    ok: true,
+    ...getStorageCandidatesAndStatus(),
+  });
+});
+
+// ── External Cloud Storage Offload (Cloudflare R2 · S3 · Google Drive) ───────
+
+router.get("/settings/cloud-storage", requireSettingsAuth, async (_req, res): Promise<void> => {
+  const status = await getCloudStorageMaskedStatus();
+  res.json(status);
+});
+
+router.post("/settings/cloud-storage", requireSettingsAuth, async (req, res): Promise<void> => {
+  const body = (req.body ?? {}) as CloudStorageInputPayload;
+  const existing = await getCloudStorageConfig();
+  const check = validateAndMergeCloudStorageConfig(body, existing);
+  if (!check.ok) {
+    res.status(400).json({ error: check.error });
+    return;
+  }
+  await saveCloudStorageConfig(check.config);
+  const status = await getCloudStorageMaskedStatus();
+  res.json({ ok: true, ...status });
+});
+
+router.post("/settings/cloud-storage/test", requireSettingsAuth, async (req, res): Promise<void> => {
+  const body = req.body && typeof req.body === "object" ? (req.body as CloudStorageInputPayload) : undefined;
+  try {
+    const result = await testCloudStorageConnection(body);
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Cloud storage connection test failed";
+    res.status(400).json({ ok: false, error: msg });
+  }
+});
+
+router.delete("/settings/cloud-storage", requireSettingsAuth, async (_req, res): Promise<void> => {
+  await clearCloudStorageConfig();
+  const status = await getCloudStorageMaskedStatus();
+  res.json({ ok: true, ...status });
 });
 
 // ── YouTube / yt-dlp Diagnostics Probe ───────────────────────────────────────

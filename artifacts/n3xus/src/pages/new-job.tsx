@@ -1,6 +1,6 @@
-import { useLocation } from "wouter";
+import { useLocation, Link } from "wouter";
 import { motion, AnimatePresence } from "framer-motion";
-import { useCreateJob, getListJobsQueryKey } from "@workspace/api-client-react";
+import { useCreateJob, useListJobs, getListJobsQueryKey } from "@workspace/api-client-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Layout } from "@/components/layout";
 import { Button } from "@/components/ui/button";
@@ -9,8 +9,7 @@ import { Card } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { Switch } from "@/components/ui/switch";
-import { useState, useCallback, useRef } from "react";
+import { useState, useCallback, useRef, useMemo } from "react";
 import {
   Play,
   Youtube,
@@ -25,9 +24,28 @@ import {
   X,
   CheckCircle2,
   Video,
-  Scissors,
-  Volume2,
+  ListPlus,
+  BookmarkPlus,
+  Sparkles,
 } from "lucide-react";
+import {
+  BUILTIN_NORMAL_PRESETS,
+  METADATA_MODE_OPTIONS,
+  formatDurationCompact,
+  loadCustomNormalPresets,
+  normalizeClientVideoUrlKey,
+  saveCustomNormalPresets,
+  type MetadataMode,
+  type NormalPreset,
+} from "@/lib/mission-utils";
+
+const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
+
+interface PlaylistEntry {
+  url: string;
+  title: string;
+  durationSecs: number | null;
+}
 
 const QUALITY_OPTIONS = [
   { value: "none", label: "No Download", desc: "Metadata & AI copy only", tag: "Fastest" },
@@ -165,94 +183,173 @@ function loadSavedMode(): string {
   return localStorage.getItem(LS_MODE) || "manual";
 }
 
-type AspectMode = "source" | "vertical_blur" | "vertical_crop";
-
-const ASPECT_OPTIONS: Array<{
-  value: AspectMode;
-  label: string;
-  desc: string;
-  preview: "source" | "blur" | "crop";
-}> = [
-  {
-    value: "source",
-    label: "Keep Source",
-    desc: "Original aspect ratio",
-    preview: "source",
-  },
-  {
-    value: "vertical_blur",
-    label: "9:16 Blurred",
-    desc: "Sharp center + blurred backdrop",
-    preview: "blur",
-  },
-  {
-    value: "vertical_crop",
-    label: "9:16 Center Crop",
-    desc: "Full-bleed vertical punch-in",
-    preview: "crop",
-  },
-];
-
-const CLIP_MAX_PRESETS: Array<{ value: number | null; label: string }> = [
-  { value: null, label: "Full" },
-  { value: 30, label: "30s" },
-  { value: 45, label: "45s" },
-  { value: 59, label: "59s" },
-];
-
-function parseTimecodeToSecs(raw: string): { valid: boolean; secs: number | null } {
-  const trimmed = raw.trim();
-  if (!trimmed) return { valid: true, secs: null };
-  if (/^\d+$/.test(trimmed)) {
-    const n = parseInt(trimmed, 10);
-    return n >= 0 && n <= 36000 ? { valid: true, secs: n } : { valid: false, secs: null };
-  }
-  const parts = trimmed.split(":");
-  if (parts.length === 2 && /^\d{1,3}$/.test(parts[0]) && /^\d{1,2}$/.test(parts[1])) {
-    const m = parseInt(parts[0], 10);
-    const s = parseInt(parts[1], 10);
-    if (s < 60) {
-      const total = m * 60 + s;
-      return total <= 36000 ? { valid: true, secs: total } : { valid: false, secs: null };
-    }
-  }
-  if (
-    parts.length === 3 &&
-    /^\d{1,2}$/.test(parts[0]) &&
-    /^\d{1,2}$/.test(parts[1]) &&
-    /^\d{1,2}$/.test(parts[2])
-  ) {
-    const h = parseInt(parts[0], 10);
-    const m = parseInt(parts[1], 10);
-    const s = parseInt(parts[2], 10);
-    if (m < 60 && s < 60) {
-      const total = h * 3600 + m * 60 + s;
-      return total <= 36000 ? { valid: true, secs: total } : { valid: false, secs: null };
-    }
-  }
-  return { valid: false, secs: null };
-}
-
 export default function NewJob() {
   const [, navigate] = useLocation();
   const [urls, setUrls] = useState<UrlEntry[]>([
     { id: nextId++, value: "", status: "idle" },
   ]);
-  const [quality, setQuality] = useState<string>("none");
+  const [quality, setQuality] = useState<string>("720p");
   const [codec, setCodec] = useState<string>("any");
-  const [aspectMode, setAspectMode] = useState<AspectMode>("source");
-  const [clipStartText, setClipStartText] = useState("");
-  const [clipMaxSecs, setClipMaxSecs] = useState<number | null>(null);
-  const [audioNormalize, setAudioNormalize] = useState(false);
+  const [metadataMode, setMetadataMode] = useState<MetadataMode>("smart");
   const [publishMode, setPublishMode] = useState<string>(loadSavedMode);
   const [platforms, setPlatforms] = useState<string[]>(loadSavedPlatforms);
   const [scheduledAt, setScheduledAt] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
 
+  // Quick Presets state
+  const [customPresets, setCustomPresets] = useState<NormalPreset[]>(loadCustomNormalPresets);
+  const [activePresetId, setActivePresetId] = useState<string | null>(null);
+  const [savingPreset, setSavingPreset] = useState(false);
+  const [presetName, setPresetName] = useState("");
+
+  // Playlist Importer state
+  const [playlistOpen, setPlaylistOpen] = useState(false);
+  const [playlistUrl, setPlaylistUrl] = useState("");
+  const [playlistLoading, setPlaylistLoading] = useState(false);
+  const [playlistError, setPlaylistError] = useState<string | null>(null);
+  const [playlistTitle, setPlaylistTitle] = useState<string | null>(null);
+  const [playlistEntries, setPlaylistEntries] = useState<PlaylistEntry[]>([]);
+  const [selectedPlaylistUrls, setSelectedPlaylistUrls] = useState<Set<string>>(new Set());
+
   const previewTimers = useRef<Record<number, ReturnType<typeof setTimeout>>>({});
   const queryClient = useQueryClient();
   const createJob = useCreateJob();
+
+  const { data: existingJobsRaw } = useListJobs({ limit: 100 });
+  const existingJobsByUrl = useMemo(() => {
+    const map = new Map<string, { id: number; status: string }>();
+    if (!Array.isArray(existingJobsRaw)) return map;
+    for (const j of existingJobsRaw) {
+      if (j.youtubeUrl) {
+        const key = normalizeClientVideoUrlKey(j.youtubeUrl);
+        if (key && !map.has(key)) {
+          map.set(key, { id: j.id, status: j.status });
+        }
+      }
+    }
+    return map;
+  }, [existingJobsRaw]);
+
+  const allPresets = useMemo(
+    () => [...BUILTIN_NORMAL_PRESETS, ...customPresets],
+    [customPresets]
+  );
+
+  const applyPreset = (preset: NormalPreset) => {
+    setQuality(preset.quality);
+    setCodec(preset.codec);
+    setMetadataMode(preset.metadataMode);
+    setPublishMode(preset.publishMode);
+    setPlatforms(preset.platforms);
+    localStorage.setItem(LS_PLATFORMS, JSON.stringify(preset.platforms));
+    localStorage.setItem(LS_MODE, preset.publishMode);
+    setActivePresetId(preset.id);
+  };
+
+  const handleSavePreset = () => {
+    const trimmed = presetName.trim();
+    if (!trimmed) return;
+    const nextPreset: NormalPreset = {
+      id: `custom-${Date.now()}`,
+      name: trimmed,
+      quality,
+      codec,
+      metadataMode,
+      publishMode: publishMode as "auto" | "scheduled" | "manual",
+      platforms: platforms.length > 0 ? platforms : ["youtube"],
+    };
+    const nextList = [...customPresets, nextPreset];
+    setCustomPresets(nextList);
+    saveCustomNormalPresets(nextList);
+    setActivePresetId(nextPreset.id);
+    setPresetName("");
+    setSavingPreset(false);
+  };
+
+  const handleDeletePreset = (id: string) => {
+    const nextList = customPresets.filter((p) => p.id !== id);
+    setCustomPresets(nextList);
+    saveCustomNormalPresets(nextList);
+    if (activePresetId === id) setActivePresetId(null);
+  };
+
+  const handleExtractPlaylist = async () => {
+    const trimmed = playlistUrl.trim();
+    if (!trimmed) return;
+    setPlaylistLoading(true);
+    setPlaylistError(null);
+    setPlaylistEntries([]);
+    setPlaylistTitle(null);
+    setSelectedPlaylistUrls(new Set());
+    try {
+      const res = await fetch(`${BASE}/api/jobs/extract-playlist`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ url: trimmed, maxItems: 25 }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        playlistTitle?: string | null;
+        entries?: PlaylistEntry[];
+      };
+      if (!res.ok) {
+        setPlaylistError(data.error || "Failed to extract playlist");
+      } else {
+        const list = Array.isArray(data.entries) ? data.entries : [];
+        if (list.length === 0) {
+          setPlaylistError("No videos found in that playlist or channel URL.");
+        } else {
+          setPlaylistTitle(data.playlistTitle ?? null);
+          setPlaylistEntries(list);
+          setSelectedPlaylistUrls(new Set(list.map((e) => e.url)));
+        }
+      }
+    } catch {
+      setPlaylistError("Network error while extracting playlist.");
+    } finally {
+      setPlaylistLoading(false);
+    }
+  };
+
+  const togglePlaylistItem = (itemUrl: string) => {
+    setSelectedPlaylistUrls((prev) => {
+      const next = new Set(prev);
+      if (next.has(itemUrl)) next.delete(itemUrl);
+      else next.add(itemUrl);
+      return next;
+    });
+  };
+
+  const handleAddSelectedPlaylist = () => {
+    const picked = playlistEntries.filter((e) => selectedPlaylistUrls.has(e.url));
+    if (picked.length === 0) return;
+    setUrls((prev) => {
+      const existingKeys = new Set(
+        prev.map((u) => normalizeClientVideoUrlKey(u.value)).filter(Boolean)
+      );
+      const nonEmpty = prev.filter((u) => u.value.trim().length > 0);
+      const additions: UrlEntry[] = [];
+      for (const item of picked) {
+        const key = normalizeClientVideoUrlKey(item.url);
+        if (key && existingKeys.has(key)) continue;
+        if (key) existingKeys.add(key);
+        additions.push({
+          id: nextId++,
+          value: item.url,
+          status: "idle",
+          preview: {
+            thumbnail: "",
+            title: item.title,
+          },
+        });
+      }
+      const merged = [...nonEmpty, ...additions];
+      return merged.length > 0 ? merged : prev;
+    });
+    setPlaylistOpen(false);
+  };
 
   const addUrl = () =>
     setUrls((prev) => [...prev, { id: nextId++, value: "", status: "idle" }]);
@@ -347,21 +444,8 @@ export default function NewJob() {
     localStorage.setItem(LS_MODE, mode);
   };
 
-  const parsedStart = parseTimecodeToSecs(clipStartText);
-  const hasShortFormTransforms =
-    aspectMode !== "source" ||
-    (parsedStart.secs !== null && parsedStart.secs > 0) ||
-    clipMaxSecs !== null ||
-    audioNormalize;
-  const needsDownloadForTransforms = hasShortFormTransforms && quality === "none";
-
   const validUrls = urls.filter((u) => u.value.trim());
-  const canSubmit =
-    !isSubmitting &&
-    validUrls.length > 0 &&
-    platforms.length > 0 &&
-    parsedStart.valid &&
-    !needsDownloadForTransforms;
+  const canSubmit = !isSubmitting && validUrls.length > 0 && platforms.length > 0;
 
   const handleSubmit = useCallback(
     async (e: React.FormEvent) => {
@@ -380,11 +464,18 @@ export default function NewJob() {
           )
         );
         try {
+          const scheduledIso =
+            publishMode === "scheduled" && scheduledAt
+              ? (() => {
+                  const ms = new Date(scheduledAt).getTime();
+                  return Number.isNaN(ms) ? scheduledAt : new Date(ms).toISOString();
+                })()
+              : null;
           const payload = {
             youtubeUrl: entry.value.trim(),
             publishMode: publishMode as "auto" | "scheduled" | "manual",
             platforms: platforms.join(","),
-            scheduledAt: scheduledAt || null,
+            scheduledAt: scheduledIso,
             ...(quality !== "none"
               ? { quality: quality as "360p" | "480p" | "720p" | "1080p" | "1440p" | "4k" }
               : {}),
@@ -392,10 +483,7 @@ export default function NewJob() {
               ? { codec: codec as "av1" | "vp9" | "h264" }
               : {}),
             missionType: "normal" as const,
-            aspectMode,
-            clipStartSecs: parsedStart.secs,
-            clipMaxSecs,
-            audioNormalize,
+            metadataMode,
           };
           const job = await createJob.mutateAsync({
             data: payload as Parameters<typeof createJob.mutateAsync>[0]["data"],
@@ -429,10 +517,7 @@ export default function NewJob() {
       validUrls,
       quality,
       codec,
-      aspectMode,
-      parsedStart.secs,
-      clipMaxSecs,
-      audioNormalize,
+      metadataMode,
       publishMode,
       platforms,
       scheduledAt,
@@ -445,13 +530,13 @@ export default function NewJob() {
   const completedCount = urls.filter((u) => u.status === "done").length;
   const errorCount = urls.filter((u) => u.status === "error").length;
   const selectedQualityObj =
-    QUALITY_OPTIONS.find((q) => q.value === quality) ?? QUALITY_OPTIONS[0];
+    QUALITY_OPTIONS.find((q) => q.value === quality) ?? QUALITY_OPTIONS[3];
   const selectedCodecObj =
     CODEC_OPTIONS.find((c) => c.value === codec) ?? CODEC_OPTIONS[0];
+  const selectedMetadataObj =
+    METADATA_MODE_OPTIONS.find((m) => m.value === metadataMode) ?? METADATA_MODE_OPTIONS[0];
   const selectedModeObj =
     PUBLISH_MODES.find((m) => m.value === publishMode) ?? PUBLISH_MODES[2];
-  const selectedAspectObj =
-    ASPECT_OPTIONS.find((a) => a.value === aspectMode) ?? ASPECT_OPTIONS[0];
 
   return (
     <Layout>
@@ -466,8 +551,99 @@ export default function NewJob() {
             New Mission
           </h1>
           <p className="text-sm text-muted-foreground mt-1">
-            Queue one or more video URLs, choose download parameters, and configure publishing targets.
+            Download at your selected resolution without FFmpeg or cuts, populate metadata, and publish directly. Use 4K Studio for FFmpeg editing or trimming.
           </p>
+        </div>
+
+        {/* Quick Presets Bar */}
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-medium text-muted-foreground mr-1 whitespace-nowrap">
+            Presets:
+          </span>
+          {allPresets.map((preset) => {
+            const active = activePresetId === preset.id;
+            return (
+              <div key={preset.id} className="inline-flex items-center">
+                <button
+                  type="button"
+                  onClick={() => applyPreset(preset)}
+                  className={`min-h-[40px] px-3 text-xs font-medium border transition-colors whitespace-nowrap ${
+                    preset.builtIn ? "rounded-lg" : "rounded-l-lg border-r-0"
+                  } ${
+                    active
+                      ? "border-primary bg-primary/10 text-primary"
+                      : "border-border bg-card text-foreground hover:bg-muted/60"
+                  }`}
+                >
+                  {preset.name}
+                </button>
+                {!preset.builtIn && (
+                  <button
+                    type="button"
+                    onClick={() => handleDeletePreset(preset.id)}
+                    aria-label={`Remove preset ${preset.name}`}
+                    className={`min-h-[40px] px-2 rounded-r-lg border transition-colors text-muted-foreground hover:text-destructive ${
+                      active
+                        ? "border-primary bg-primary/10"
+                        : "border-border bg-card hover:bg-muted/60"
+                    }`}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+
+          {!savingPreset ? (
+            <button
+              type="button"
+              onClick={() => setSavingPreset(true)}
+              className="min-h-[40px] px-3 rounded-lg border border-dashed border-border text-xs font-medium text-muted-foreground hover:text-foreground hover:border-muted-foreground/60 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+            >
+              <BookmarkPlus className="w-3.5 h-3.5" /> Save Preset
+            </button>
+          ) : (
+            <div className="flex items-center gap-1.5">
+              <Input
+                value={presetName}
+                onChange={(e) => setPresetName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleSavePreset();
+                  } else if (e.key === "Escape") {
+                    setSavingPreset(false);
+                    setPresetName("");
+                  }
+                }}
+                placeholder="Preset name..."
+                className="h-10 w-40 text-xs bg-card border-border"
+                autoFocus
+              />
+              <Button
+                type="button"
+                size="sm"
+                onClick={handleSavePreset}
+                disabled={!presetName.trim()}
+                className="min-h-[40px] px-3 text-xs whitespace-nowrap"
+              >
+                Save
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  setSavingPreset(false);
+                  setPresetName("");
+                }}
+                className="min-h-[40px] px-2.5 text-xs"
+              >
+                Cancel
+              </Button>
+            </div>
+          )}
         </div>
 
         <form
@@ -478,7 +654,7 @@ export default function NewJob() {
           <div className="space-y-5 min-w-0">
             {/* Source Video URLs */}
             <Card className="p-4 sm:p-6 border-border bg-card space-y-4">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-base font-display font-semibold text-foreground">
                     Source Video URLs
@@ -487,12 +663,122 @@ export default function NewJob() {
                     Supports YouTube videos, YouTube Shorts, and Facebook videos.
                   </p>
                 </div>
-                {urls.length > 1 && (
-                  <span className="text-xs font-mono tabular-nums text-muted-foreground">
-                    {urls.length} links
-                  </span>
-                )}
+                <div className="flex items-center gap-3">
+                  {urls.length > 1 && (
+                    <span className="text-xs font-mono tabular-nums text-muted-foreground">
+                      {urls.length} links
+                    </span>
+                  )}
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setPlaylistOpen((v) => !v)}
+                    className="gap-1.5 min-h-[40px] text-xs border-border bg-muted/30 hover:bg-muted whitespace-nowrap"
+                  >
+                    <ListPlus className="w-3.5 h-3.5 text-primary" />
+                    Import Playlist
+                  </Button>
+                </div>
               </div>
+
+              {playlistOpen && (
+                <div className="pt-3.5 border-t border-border space-y-3">
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <Input
+                      value={playlistUrl}
+                      onChange={(e) => setPlaylistUrl(e.target.value)}
+                      placeholder="Paste YouTube playlist or channel /videos URL..."
+                      className="flex-1 font-mono text-xs bg-card border-border min-h-[40px]"
+                    />
+                    <Button
+                      type="button"
+                      onClick={handleExtractPlaylist}
+                      disabled={playlistLoading || !playlistUrl.trim()}
+                      className="min-h-[40px] px-4 text-xs gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      {playlistLoading ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          Extracting…
+                        </>
+                      ) : (
+                        "Extract Videos"
+                      )}
+                    </Button>
+                  </div>
+
+                  {playlistError && (
+                    <p className="text-xs text-red-400 font-mono">{playlistError}</p>
+                  )}
+
+                  {playlistEntries.length > 0 && (
+                    <div className="space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-foreground truncate">
+                          {playlistTitle || "Extracted Playlist"} ·{" "}
+                          <span className="font-mono tabular-nums text-muted-foreground">
+                            {playlistEntries.length} videos
+                          </span>
+                        </span>
+                        <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSelectedPlaylistUrls(
+                                selectedPlaylistUrls.size === playlistEntries.length
+                                  ? new Set()
+                                  : new Set(playlistEntries.map((e) => e.url))
+                              )
+                            }
+                            className="text-primary hover:underline font-medium whitespace-nowrap"
+                          >
+                            {selectedPlaylistUrls.size === playlistEntries.length
+                              ? "Deselect All"
+                              : "Select All"}
+                          </button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            onClick={handleAddSelectedPlaylist}
+                            disabled={selectedPlaylistUrls.size === 0}
+                            className="min-h-[36px] text-xs px-3 whitespace-nowrap"
+                          >
+                            Add Selected ({selectedPlaylistUrls.size})
+                          </Button>
+                        </div>
+                      </div>
+
+                      <div className="max-h-56 overflow-y-auto divide-y divide-border rounded-md border border-border bg-card">
+                        {playlistEntries.map((item) => {
+                          const checked = selectedPlaylistUrls.has(item.url);
+                          const dur = formatDurationCompact(item.durationSecs);
+                          return (
+                            <label
+                              key={item.url}
+                              className="flex items-center gap-2.5 px-3 py-2 cursor-pointer hover:bg-muted/30 text-xs"
+                            >
+                              <Checkbox
+                                checked={checked}
+                                onCheckedChange={() => togglePlaylistItem(item.url)}
+                                className="border-border shrink-0"
+                              />
+                              <span className="flex-1 min-w-0 truncate text-foreground">
+                                {item.title}
+                              </span>
+                              {dur && (
+                                <span className="font-mono tabular-nums text-muted-foreground shrink-0">
+                                  {dur}
+                                </span>
+                              )}
+                            </label>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div className="space-y-3">
                 <AnimatePresence initial={false}>
@@ -586,6 +872,27 @@ export default function NewJob() {
                           {entry.error}
                         </p>
                       )}
+
+                      {(() => {
+                        const key = normalizeClientVideoUrlKey(entry.value);
+                        const match = key ? existingJobsByUrl.get(key) : undefined;
+                        if (!match || entry.status === "done") return null;
+                        return (
+                          <div className="ml-7 flex items-center gap-1.5 text-xs text-amber-400 font-mono">
+                            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                            <span>
+                              Already in{" "}
+                              <Link
+                                href={`/jobs/${match.id}`}
+                                className="underline hover:text-amber-300"
+                              >
+                                Mission #{match.id}
+                              </Link>{" "}
+                              · {match.status}
+                            </span>
+                          </div>
+                        );
+                      })()}
                     </motion.div>
                   ))}
                 </AnimatePresence>
@@ -690,169 +997,46 @@ export default function NewJob() {
                   </div>
                 </div>
               )}
-            </Card>
 
-            {/* Short-Form 9:16 Studio */}
-            <Card className="p-4 sm:p-6 border-border bg-card space-y-5">
-              <div className="flex items-start justify-between gap-2">
+              <div className="pt-4 border-t border-border space-y-3">
                 <div>
-                  <h2 className="text-base font-display font-semibold text-foreground">
-                    Short-Form 9:16 Studio{" "}
-                    <span className="text-xs font-normal text-muted-foreground">
-                      · Shorts &amp; Reels
-                    </span>
-                  </h2>
+                  <h3 className="text-sm font-medium text-foreground flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5 text-primary" /> Metadata Mode
+                  </h3>
                   <p className="text-xs text-muted-foreground mt-0.5">
-                    Reframe landscape clips into 9:16 vertical video, trim highlight windows, and normalize loudness.
+                    Choose how titles, descriptions, and tags are prepared before publishing.
                   </p>
                 </div>
-              </div>
 
-              {/* Aspect Ratio Selector */}
-              <div className="space-y-2">
-                <Label className="text-xs font-medium text-muted-foreground">
-                  Output Framing
-                </Label>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                  {ASPECT_OPTIONS.map((opt) => {
-                    const selected = aspectMode === opt.value;
+                  {METADATA_MODE_OPTIONS.map((opt) => {
+                    const selected = metadataMode === opt.value;
                     return (
                       <button
                         type="button"
                         key={opt.value}
-                        onClick={() => setAspectMode(opt.value)}
-                        className={`text-left p-3.5 rounded-lg border transition-colors min-h-[68px] flex items-center gap-3 ${
+                        onClick={() => setMetadataMode(opt.value)}
+                        className={`text-left p-3 rounded-lg border transition-colors min-h-[68px] ${
                           selected
                             ? "border-primary bg-primary/10"
                             : "border-border bg-muted/25 hover:border-muted-foreground/40 hover:bg-muted/40"
                         }`}
                       >
-                        <div
-                          className={`shrink-0 flex items-center justify-center rounded border ${
-                            opt.preview === "source"
-                              ? "w-8 h-5"
-                              : "w-5 h-8"
-                          } ${
-                            selected
-                              ? "border-primary bg-primary/20"
-                              : "border-muted-foreground/40 bg-muted/50"
+                        <span
+                          className={`text-sm font-medium block ${
+                            selected ? "text-primary" : "text-foreground"
                           }`}
-                          aria-hidden="true"
                         >
-                          {opt.preview === "blur" && (
-                            <div className="w-full h-2.5 bg-primary/60" />
-                          )}
-                          {opt.preview === "crop" && (
-                            <div className="w-full h-full bg-primary/35" />
-                          )}
-                        </div>
-                        <div className="min-w-0">
-                          <span
-                            className={`text-sm font-medium block ${
-                              selected ? "text-primary" : "text-foreground"
-                            }`}
-                          >
-                            {opt.label}
-                          </span>
-                          <span className="text-xs text-muted-foreground block mt-0.5 leading-snug">
-                            {opt.desc}
-                          </span>
-                        </div>
+                          {opt.label}
+                        </span>
+                        <span className="text-xs text-muted-foreground mt-0.5 block leading-snug">
+                          {opt.desc}
+                        </span>
                       </button>
                     );
                   })}
                 </div>
               </div>
-
-              {/* Clip Trim Controls */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-border">
-                <div className="space-y-1.5">
-                  <Label
-                    htmlFor="clip-start-time"
-                    className="text-xs font-medium text-muted-foreground flex items-center gap-1.5"
-                  >
-                    <Scissors className="w-3.5 h-3.5 text-primary" /> Start Time (optional)
-                  </Label>
-                  <Input
-                    id="clip-start-time"
-                    value={clipStartText}
-                    onChange={(e) => setClipStartText(e.target.value)}
-                    placeholder="0:00 or seconds (e.g. 1:15)"
-                    className={`font-mono text-sm bg-muted/60 border-border focus:border-primary min-h-[44px] h-11 ${
-                      !parsedStart.valid ? "border-red-500/60" : ""
-                    }`}
-                  />
-                  {!parsedStart.valid && (
-                    <p className="text-xs text-red-400 font-mono">
-                      Use MM:SS, HH:MM:SS, or seconds.
-                    </p>
-                  )}
-                </div>
-
-                <div className="space-y-1.5">
-                  <Label className="text-xs font-medium text-muted-foreground">
-                    Max Clip Length
-                  </Label>
-                  <div className="grid grid-cols-4 gap-2">
-                    {CLIP_MAX_PRESETS.map((preset) => {
-                      const selected = clipMaxSecs === preset.value;
-                      return (
-                        <button
-                          type="button"
-                          key={preset.label}
-                          onClick={() => setClipMaxSecs(preset.value)}
-                          className={`min-h-[44px] h-11 rounded-lg border font-mono text-xs font-medium transition-colors whitespace-nowrap ${
-                            selected
-                              ? "border-primary bg-primary/10 text-primary"
-                              : "border-border bg-muted/25 text-foreground hover:border-muted-foreground/40"
-                          }`}
-                        >
-                          {preset.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-              </div>
-
-              {/* Loudness Normalization Switch */}
-              <div className="flex items-center justify-between gap-4 pt-3 border-t border-border">
-                <div className="flex items-start gap-2.5 min-w-0">
-                  <Volume2 className="w-4 h-4 text-primary shrink-0 mt-0.5" />
-                  <div className="min-w-0">
-                    <p className="text-xs font-medium text-foreground">
-                      Normalize audio to -14 LUFS
-                    </p>
-                    <p className="text-xs text-muted-foreground mt-0.5">
-                      Balances speech and music volume to YouTube Shorts &amp; Reels standards.
-                    </p>
-                  </div>
-                </div>
-                <Switch
-                  checked={audioNormalize}
-                  onCheckedChange={setAudioNormalize}
-                  aria-label="Normalize audio loudness"
-                />
-              </div>
-
-              {needsDownloadForTransforms && (
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
-                  <div className="flex items-start gap-2">
-                    <AlertCircle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                    <span>
-                      9:16 vertical framing and clip trim require downloading the video stream.
-                    </span>
-                  </div>
-                  <Button
-                    type="button"
-                    size="sm"
-                    onClick={() => setQuality("720p")}
-                    className="min-h-[38px] bg-primary text-primary-foreground hover:bg-primary/90 text-xs font-medium whitespace-nowrap shrink-0"
-                  >
-                    Use 720p HD
-                  </Button>
-                </div>
-              )}
             </Card>
 
             {/* Target Platforms & Publish Mode */}
@@ -994,28 +1178,17 @@ export default function NewJob() {
                 </div>
               )}
               <div className="py-2.5 flex items-center justify-between gap-2">
-                <span className="text-muted-foreground">Framing</span>
-                <span className="font-mono font-medium text-foreground">
-                  {selectedAspectObj.label}
+                <span className="text-muted-foreground">Pipeline</span>
+                <span className="font-mono text-xs font-medium text-foreground">
+                  Direct · No FFmpeg / Cut
                 </span>
               </div>
-              {(clipMaxSecs !== null || (parsedStart.secs !== null && parsedStart.secs > 0)) && (
-                <div className="py-2.5 flex items-center justify-between gap-2">
-                  <span className="text-muted-foreground">Clip Window</span>
-                  <span className="font-mono tabular-nums font-medium text-foreground">
-                    {parsedStart.secs ? `From ${clipStartText.trim()}` : "From 0:00"}
-                    {clipMaxSecs ? ` · Max ${clipMaxSecs}s` : ""}
-                  </span>
-                </div>
-              )}
-              {audioNormalize && (
-                <div className="py-2.5 flex items-center justify-between gap-2">
-                  <span className="text-muted-foreground">Audio</span>
-                  <span className="font-mono font-medium text-foreground">
-                    -14 LUFS
-                  </span>
-                </div>
-              )}
+              <div className="py-2.5 flex items-center justify-between gap-2">
+                <span className="text-muted-foreground">Metadata</span>
+                <span className="font-mono text-xs font-medium text-foreground">
+                  {selectedMetadataObj.shortLabel}
+                </span>
+              </div>
               <div className="py-2.5 flex items-center justify-between gap-2">
                 <span className="text-muted-foreground">Targets</span>
                 <span className="font-medium text-foreground text-right">
@@ -1024,6 +1197,8 @@ export default function NewJob() {
                         .map((p) =>
                           p === "youtube-shorts"
                             ? "Shorts"
+                            : p === "youtube"
+                            ? "YouTube"
                             : p.charAt(0).toUpperCase() + p.slice(1)
                         )
                         .join(", ")

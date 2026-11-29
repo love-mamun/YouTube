@@ -13,6 +13,10 @@ import * as path from "path";
 import { Readable } from "stream";
 
 import { getLowRamFfmpegOptions } from "./resource-guard";
+import {
+  downloadCloudVideoToTempFile,
+  openCloudVideoReadableStream,
+} from "./cloud-storage";
 
 const execFileAsync = promisify(execFile);
 /** Crop a horizontal video to 9:16 vertical for YouTube Shorts (1080×1920). */
@@ -300,17 +304,61 @@ export async function publishToYouTube(
 
   let localPath: string | null = null;
   let downloadedTempPath: string | null = null;
+  let cloudTempPath: string | null = null;
+  let cloudStream: Readable | null = null;
+  let cloudStreamBytes: number | null = null;
   let usedExistingFile = false;
   // Declared here (outside try) so the finally block can reference it safely.
   let shortsPath: string | null = null;
   try {
-    // Prefer the already-downloaded file stored during processing — avoids a
-    // duplicate download and ensures the quality the user selected is used.
+    // Priority 1: Use local file already staged on disk
     if (job.videoPath && existsSync(job.videoPath)) {
       localPath = job.videoPath;
       usedExistingFile = true;
-      logger.info({ jobId, localPath, quality: job.quality }, "Using existing video file for upload (skipping re-download)");
-    } else {
+      logger.info({ jobId, localPath, quality: job.quality }, "Using existing local video file for upload");
+    } else if (job.cloudStorageProvider && job.cloudStorageKey) {
+      // Priority 2: Video offloaded to Cloudflare R2 / S3 / Google Drive
+      const needsLocalCrop = Boolean(options.isShorts && job.missionType === "4k");
+      try {
+        if (needsLocalCrop) {
+          const storeDir = getVideoStoreDir();
+          const dest = path.join(storeDir, `pub-cloud-${jobId}-${Date.now()}.mp4`);
+          logger.info(
+            { jobId, provider: job.cloudStorageProvider, key: job.cloudStorageKey },
+            "Pulling cloud video to temp file for 4K Shorts crop"
+          );
+          await downloadCloudVideoToTempFile(
+            job.cloudStorageProvider,
+            job.cloudStorageKey,
+            dest,
+            options.signal
+          );
+          localPath = dest;
+          cloudTempPath = dest;
+        } else {
+          logger.info(
+            { jobId, provider: job.cloudStorageProvider, key: job.cloudStorageKey },
+            "Streaming video directly from cloud storage to YouTube (0 MB local disk)"
+          );
+          const opened = await openCloudVideoReadableStream(
+            job.cloudStorageProvider,
+            job.cloudStorageKey,
+            options.signal
+          );
+          cloudStream = opened.stream;
+          cloudStreamBytes = opened.contentLength;
+        }
+      } catch (cloudErr) {
+        logger.warn(
+          { err: cloudErr, jobId, provider: job.cloudStorageProvider },
+          "Cloud storage read failed — falling back to yt-dlp re-download"
+        );
+        cloudStream?.destroy();
+        cloudStream = null;
+      }
+    }
+
+    if (!localPath && !cloudStream) {
       if (job.videoPath) {
         logger.warn({ jobId, videoPath: job.videoPath }, "Stored video file missing — falling back to re-download");
       }
@@ -320,13 +368,10 @@ export async function publishToYouTube(
       });
       downloadedTempPath = localPath;
     }
-    if (!localPath) {
-      throw new Error("Video file path missing before YouTube upload");
-    }
-    // ── Shorts: auto-crop horizontal video to 9:16 vertical ─────────────────
-    // If the file is wider than tall (e.g. 16:9 from a 4K mission), FFmpeg crops
-    // the center to portrait format so YouTube Shorts plays correctly.
-    if (options.isShorts && localPath) {
+
+    // ── Shorts: auto-crop horizontal video to 9:16 vertical (4K Studio only) ──
+    // Normal downloads skip FFmpeg completely and upload the downloaded file as-is.
+    if (options.isShorts && localPath && job.missionType === "4k") {
       try {
         const { stdout: probeOut } = await execFileAsync(
           "ffprobe",
@@ -350,7 +395,10 @@ export async function publishToYouTube(
       }
     }
 
-    logger.info({ jobId, localPath, isShorts: options.isShorts, usedExistingFile }, "Video ready, starting YouTube upload");
+    logger.info(
+      { jobId, localPath, cloudStream: Boolean(cloudStream), isShorts: options.isShorts, usedExistingFile },
+      "Video ready, starting YouTube upload"
+    );
 
     const tagsArr = (job.tags ?? "")
       .split(",")
@@ -394,7 +442,10 @@ export async function publishToYouTube(
       tagsArr.push("Shorts");
     }
 
-    const totalBytes = Math.max(1, statSync(localPath).size);
+    const totalBytes = Math.max(
+      1,
+      localPath ? statSync(localPath).size : (cloudStreamBytes ?? 1)
+    );
     let uploadedBytes = 0;
     const uploadProgState = { lastPct: 90, lastAt: 0 };
     await updateJobProgressThrottled(jobId, 90, { lastPct: 0, lastAt: 0 });
@@ -420,7 +471,7 @@ export async function publishToYouTube(
     // IMPORTANT: Do NOT attach mediaStream.on("data", ...) here! Attaching a data
     // listener switches ReadStream to flowing mode and drains the file before
     // yt.videos.insert finishes OAuth/resumable setup. Use googleapis onUploadProgress.
-    const mediaStream = createReadStream(localPath);
+    const mediaStream = localPath ? createReadStream(localPath) : cloudStream!;
 
     let response;
     try {
@@ -430,11 +481,14 @@ export async function publishToYouTube(
           lastByteAt = Date.now();
           if (typeof evt?.bytesRead === "number") {
             uploadedBytes = evt.bytesRead;
-            const pct = Math.min(100, (uploadedBytes / totalBytes) * 100);
+            const pct =
+              totalBytes > 1
+                ? Math.min(100, (uploadedBytes / totalBytes) * 100)
+                : 50;
             void updateJobProgressThrottled(jobId, 90 + (pct / 100) * 9, uploadProgState);
           }
         },
-      } as Parameters<typeof yt.videos.insert>[1];
+      };
 
       response = await yt.videos.insert(
         {
@@ -539,8 +593,11 @@ export async function publishToYouTube(
     if (shortsPath && existsSync(shortsPath)) {
       await unlink(shortsPath).catch(() => {});
     }
+    if (cloudTempPath && existsSync(cloudTempPath)) {
+      await unlink(cloudTempPath).catch(() => {});
+    }
     // Clean up any temporary publish-time download (including when Shorts cropped it)
-    const tempToDelete = downloadedTempPath || (!usedExistingFile && localPath !== shortsPath ? localPath : null);
+    const tempToDelete = downloadedTempPath || (!usedExistingFile && localPath !== shortsPath && localPath !== cloudTempPath ? localPath : null);
     if (tempToDelete && existsSync(tempToDelete)) {
       await unlink(tempToDelete).catch(() => {});
     }

@@ -6,25 +6,6 @@ import { Component, type ErrorInfo, type ReactNode, Suspense, lazy, useEffect } 
 import { Loader2, RefreshCw } from "lucide-react";
 import NotFound from "@/pages/not-found";
 
-const Dashboard = lazy(() => import("@/pages/dashboard"));
-const Jobs = lazy(() => import("@/pages/jobs"));
-const JobDetail = lazy(() => import("@/pages/job-detail"));
-const NewJob = lazy(() => import("@/pages/new-job"));
-const Settings = lazy(() => import("@/pages/settings"));
-const Logs = lazy(() => import("@/pages/logs"));
-const Channel = lazy(() => import("@/pages/channel"));
-const Discover = lazy(() => import("@/pages/discover"));
-const FourKMission = lazy(() => import("@/pages/4k-mission"));
-
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      retry: 1,
-      staleTime: 10_000,
-    },
-  },
-});
-
 const CHUNK_RELOAD_KEY = "n3xus:chunk-reload-ts";
 
 function triggerSingleChunkReload(): boolean {
@@ -40,6 +21,50 @@ function triggerSingleChunkReload(): boolean {
   }
   return false;
 }
+
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  factory: () => Promise<{ default: T }>
+) {
+  return lazy(async () => {
+    try {
+      return await factory();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        /Failed to fetch dynamically imported module|Importing a module script failed|Loading chunk|text\/plain|MIME type/i.test(
+          msg
+        ) &&
+        triggerSingleChunkReload()
+      ) {
+        return new Promise<{ default: T }>(() => {});
+      }
+      throw err;
+    }
+  });
+}
+
+const Dashboard = lazyWithRetry(() => import("@/pages/dashboard"));
+const Jobs = lazyWithRetry(() => import("@/pages/jobs"));
+const JobDetail = lazyWithRetry(() => import("@/pages/job-detail"));
+const NewJob = lazyWithRetry(() => import("@/pages/new-job"));
+const Settings = lazyWithRetry(() => import("@/pages/settings"));
+const Logs = lazyWithRetry(() => import("@/pages/logs"));
+const Channel = lazyWithRetry(() => import("@/pages/channel"));
+const Discover = lazyWithRetry(() => import("@/pages/discover"));
+const FourKMission = lazyWithRetry(() => import("@/pages/4k-mission"));
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      retry: (failureCount, error) => {
+        const status = (error as { status?: number } | null)?.status;
+        if (status === 401 || status === 403 || status === 404) return false;
+        return failureCount < 1;
+      },
+      staleTime: 10_000,
+    },
+  },
+});
 
 interface ErrorBoundaryState {
   hasError: boolean;

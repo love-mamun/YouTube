@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import {
   buildDownloadFormatPlan,
   buildExtractorArgsForStrategy,
+  normalizeVideoUrlKey,
+  parsePlaylistJson,
   rankAndFilterHealthyProxies,
   type ProxyHealthEntry,
 } from "./ytdlp-downloader";
@@ -11,11 +13,14 @@ import {
   getPublicTemplateEntry,
   parseAndValidateProxyList,
   validateAndNormalizeProxyUrl,
+  validateAndNormalizeVideoStorePath,
 } from "./ytdlp-config";
 import {
   buildShortFormVideoFilter,
   jobNeedsFfmpegPipeline,
+  resolveMetadataStrategy,
 } from "./video-processor";
+import { findDueScheduledJobs } from "./publish-scheduler";
 import { buildFallbackContent } from "./ai-content";
 import {
   extractProxiesFromFeedText,
@@ -276,14 +281,17 @@ test("buildShortFormVideoFilter builds blurred backdrop and safe 9:16 center cro
   assert.match(fourK.filterComplex!, /\[wm1\]\[wm2\]/);
 });
 
-test("jobNeedsFfmpegPipeline activates FFmpeg when short-form transforms or 4k mission are configured", () => {
+test("jobNeedsFfmpegPipeline strictly disables FFmpeg on normal downloads and activates FFmpeg for 4k missions", () => {
   assert.equal(jobNeedsFfmpegPipeline({ quality: "720p", missionType: "normal", aspectMode: "source" }), false);
   assert.equal(jobNeedsFfmpegPipeline({ quality: null, missionType: "normal", aspectMode: "vertical_blur" }), false);
-  assert.equal(jobNeedsFfmpegPipeline({ quality: "720p", missionType: "normal", aspectMode: "vertical_blur" }), true);
-  assert.equal(jobNeedsFfmpegPipeline({ quality: "720p", missionType: "normal", clipStartSecs: 15 }), true);
-  assert.equal(jobNeedsFfmpegPipeline({ quality: "720p", missionType: "normal", clipMaxSecs: 59 }), true);
-  assert.equal(jobNeedsFfmpegPipeline({ quality: "720p", missionType: "normal", audioNormalize: "loudnorm" }), true);
+  assert.equal(jobNeedsFfmpegPipeline({ quality: "1080p", missionType: "normal", aspectMode: "vertical_blur" }), false);
+  assert.equal(jobNeedsFfmpegPipeline({ quality: "720p", missionType: "normal", clipStartSecs: 15 }), false);
+  assert.equal(jobNeedsFfmpegPipeline({ quality: "720p", missionType: "normal", clipMaxSecs: 59 }), false);
+  assert.equal(jobNeedsFfmpegPipeline({ quality: "4k", missionType: "normal", audioNormalize: "loudnorm" }), false);
+  assert.equal(jobNeedsFfmpegPipeline({ quality: "720p", missionType: "4k", aspectMode: "vertical_blur" }), true);
+  assert.equal(jobNeedsFfmpegPipeline({ quality: "1080p", missionType: "4k", clipStartSecs: 10, clipMaxSecs: 45 }), true);
   assert.equal(jobNeedsFfmpegPipeline({ quality: "4k", missionType: "4k" }), true);
+  assert.equal(jobNeedsFfmpegPipeline({ quality: null, missionType: "4k" }), false);
 });
 
 test("buildFallbackContent short-form mode produces compact mobile hook and platform hashtags", () => {
@@ -470,5 +478,76 @@ test("acquireProcessingSlot enforces strict 1-job concurrency and removes aborte
   release3();
   assert.equal(getProcessingQueueInfo().activeJobId, null);
 });
+
+test("findDueScheduledJobs picks only ready/approved scheduled jobs whose timestamp has arrived", () => {
+  const now = Date.parse("2026-11-28T18:00:00Z");
+  const jobs = [
+    { id: 1, status: "ready", publishMode: "scheduled", scheduledAt: "2026-11-28T17:55:00Z" },
+    { id: 2, status: "approved", publishMode: "scheduled", scheduledAt: "2026-11-28T18:00:00Z" },
+    { id: 3, status: "ready", publishMode: "scheduled", scheduledAt: "2026-11-28T18:30:00Z" },
+    { id: 4, status: "published", publishMode: "scheduled", scheduledAt: "2026-11-28T17:00:00Z" },
+    { id: 5, status: "ready", publishMode: "manual", scheduledAt: "2026-11-28T17:00:00Z" },
+    { id: 6, status: "ready", publishMode: "scheduled", scheduledAt: "not-a-date" },
+    { id: 7, status: "ready", publishMode: "scheduled", scheduledAt: "2026-11-28T17:40:00Z" },
+  ];
+
+  const due = findDueScheduledJobs(jobs, now, new Set([7]));
+  assert.deepEqual(due.map((j) => j.id), [1, 2]);
+});
+
+test("normalizeVideoUrlKey deduplicates equivalent YouTube URL formats", () => {
+  assert.equal(
+    normalizeVideoUrlKey("https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=abc123"),
+    "yt:dQw4w9WgXcQ"
+  );
+  assert.equal(
+    normalizeVideoUrlKey("https://youtu.be/dQw4w9WgXcQ?t=15"),
+    "yt:dQw4w9WgXcQ"
+  );
+  assert.equal(
+    normalizeVideoUrlKey("https://youtube.com/shorts/dQw4w9WgXcQ?feature=share"),
+    "yt:dQw4w9WgXcQ"
+  );
+});
+
+test("parsePlaylistJson skips private entries, deduplicates, and enforces maxItems cap", () => {
+  const json = JSON.stringify({
+    title: "Creator Tutorials",
+    entries: [
+      { id: "abc12345678", title: "Part 1", duration: 120.4 },
+      { id: "priv9999999", title: "[Private video]" },
+      { id: "abc12345678", url: "https://youtu.be/abc12345678", title: "Part 1 Duplicate" },
+      { id: "xyz98765432", title: "Part 2", duration: 45 },
+      { id: "third111111", title: "Part 3", duration: 90 },
+    ],
+  });
+
+  const parsed = parsePlaylistJson(json, 2);
+  assert.equal(parsed.title, "Creator Tutorials");
+  assert.equal(parsed.entries.length, 2);
+  assert.equal(parsed.entries[0].url, "https://www.youtube.com/watch?v=abc12345678");
+  assert.equal(parsed.entries[0].duration, 120);
+  assert.equal(parsed.entries[1].url, "https://www.youtube.com/watch?v=xyz98765432");
+});
+
+test("resolveMetadataStrategy respects smart, ai, and original modes", () => {
+  assert.equal(resolveMetadataStrategy({ metadataMode: "smart", platforms: ["youtube"] }), "original");
+  assert.equal(resolveMetadataStrategy({ metadataMode: "smart", platforms: ["youtube-shorts"] }), "ai_short");
+  assert.equal(resolveMetadataStrategy({ metadataMode: "ai", platforms: ["youtube"] }), "ai_long");
+  assert.equal(resolveMetadataStrategy({ metadataMode: "ai", platforms: ["youtube"], aspectMode: "vertical_blur" }), "ai_short");
+  assert.equal(resolveMetadataStrategy({ metadataMode: "original", platforms: ["youtube-shorts"] }), "original");
+});
+
+test("validateAndNormalizeVideoStorePath accepts valid data mounts and blocks relative/system dirs", () => {
+  assert.deepEqual(validateAndNormalizeVideoStorePath("/var/data/n3xus-video-store/"), {
+    ok: true,
+    path: "/var/data/n3xus-video-store",
+  });
+  assert.equal(validateAndNormalizeVideoStorePath("relative/videos").ok, false);
+  assert.equal(validateAndNormalizeVideoStorePath("/etc/nginx").ok, false);
+  assert.equal(validateAndNormalizeVideoStorePath("/").ok, false);
+});
+
+
 
 

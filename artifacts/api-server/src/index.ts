@@ -2,9 +2,10 @@ import app from "./app";
 import { ensureSchema } from "@workspace/db";
 import { logger } from "./lib/logger";
 import { startCleanupScheduler } from "./lib/cleanup-scheduler";
+import { startScheduledPublishLoop } from "./lib/publish-scheduler";
 import { resumeStuckJobs } from "./lib/video-processor";
 import { seedSettingsPassword } from "./routes/auth";
-import { syncCookiesFromDb } from "./lib/ytdlp-config";
+import { syncCookiesFromDb, syncVideoStoreDirFromDb } from "./lib/ytdlp-config";
 
 const rawPort = process.env["PORT"] || "3000";
 const port = Number(rawPort);
@@ -18,6 +19,9 @@ async function startServer() {
     await ensureSchema();
     await syncCookiesFromDb().catch((err) =>
       logger.warn({ err }, "syncCookiesFromDb failed on startup")
+    );
+    await syncVideoStoreDirFromDb().catch((err) =>
+      logger.warn({ err }, "syncVideoStoreDirFromDb failed on startup")
     );
     await seedSettingsPassword().catch((err) =>
       logger.error({ err }, "seedSettingsPassword failed on startup")
@@ -34,6 +38,7 @@ async function startServer() {
 
     logger.info({ port }, "Server listening");
     startCleanupScheduler();
+    startScheduledPublishLoop();
     resumeStuckJobs().catch((err) =>
       logger.error({ err }, "resumeStuckJobs failed on startup")
     );
