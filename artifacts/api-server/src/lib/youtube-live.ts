@@ -1,7 +1,9 @@
-import { spawn, type ChildProcess } from "child_process";
+import { spawn, execFile, type ChildProcess } from "child_process";
+import { randomBytes } from "crypto";
 import { existsSync } from "fs";
+import * as http from "http";
 import * as net from "net";
-import { PassThrough } from "stream";
+import { promisify } from "util";
 import { google } from "googleapis";
 import { eq, desc } from "drizzle-orm";
 import {
@@ -12,8 +14,15 @@ import {
   type LiveBroadcast,
 } from "@workspace/db";
 import { getYouTubeOAuth2Client } from "./youtube-publisher";
-import { openCloudVideoReadableStream } from "./cloud-storage";
+import {
+  getCloudVideoSize,
+  openCloudVideoReadableStream,
+  readCloudVideoRange,
+} from "./cloud-storage";
+import { resolveDirectMediaStreams } from "./ytdlp-downloader";
 import { logger } from "./logger";
+
+const execFileAsync = promisify(execFile);
 
 export type LivePrivacyStatus = "public" | "unlisted" | "private";
 export type LiveLatencyPreference = "normal" | "low" | "ultraLow";
@@ -117,23 +126,195 @@ export function validateLiveExternalUrl(
   return { ok: true, url: parsed.toString() };
 }
 
+const PLATFORM_PAGE_HOSTS = new Set([
+  "youtube.com",
+  "www.youtube.com",
+  "m.youtube.com",
+  "music.youtube.com",
+  "youtu.be",
+  "facebook.com",
+  "www.facebook.com",
+  "m.facebook.com",
+  "fb.watch",
+  "fb.com",
+  "twitch.tv",
+  "www.twitch.tv",
+  "clips.twitch.tv",
+  "vimeo.com",
+  "www.vimeo.com",
+  "player.vimeo.com",
+  "dailymotion.com",
+  "www.dailymotion.com",
+  "dai.ly",
+  "tiktok.com",
+  "www.tiktok.com",
+  "instagram.com",
+  "www.instagram.com",
+  "twitter.com",
+  "x.com",
+]);
+
+export function isDirectMediaStreamUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  if (/^rtmps?:\/\//i.test(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (PLATFORM_PAGE_HOSTS.has(host)) return false;
+    const pathname = parsed.pathname.toLowerCase();
+    if (/\.(mp4|m4v|m3u8|mpd|flv|ts|mkv|webm|mov|avi|aac|mp3)$/i.test(pathname)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export interface FlvEncodingPlan {
+  videoAction: "copy" | "transcode";
+  audioAction: "copy" | "transcode" | "silent";
+  reason: string | null;
+}
+
+export function selectFlvSafeEncoding(opts: {
+  requestedMode: LiveFfmpegMode;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  audioSampleRate?: number | null;
+  hasAudio?: boolean;
+}): FlvEncodingPlan {
+  const { requestedMode, videoCodec, audioCodec, audioSampleRate, hasAudio } = opts;
+  const audioAbsent = hasAudio === false || (videoCodec !== null && audioCodec === null);
+
+  if (requestedMode === "transcode") {
+    return {
+      videoAction: "transcode",
+      audioAction: audioAbsent ? "silent" : "transcode",
+      reason: audioAbsent ? "Generated silent AAC track for video-only source." : null,
+    };
+  }
+
+  const vNorm = (videoCodec || "").toLowerCase();
+  const aNorm = (audioCodec || "").toLowerCase();
+  const videoIsFlvCompatible = vNorm === "h264" || vNorm === "avc" || vNorm === "avc1";
+  const rateOk =
+    !audioSampleRate || audioSampleRate === 44100 || audioSampleRate === 22050 || audioSampleRate === 11025;
+  const audioIsFlvCompatible = (aNorm === "aac" || aNorm === "mp3") && rateOk;
+
+  if (!videoCodec && !audioCodec) {
+    return { videoAction: "copy", audioAction: "copy", reason: null };
+  }
+
+  if (videoIsFlvCompatible && audioAbsent) {
+    return {
+      videoAction: "copy",
+      audioAction: "silent",
+      reason: "Source has no audio stream — synthesizing silent AAC 44.1 kHz audio for YouTube Live.",
+    };
+  }
+
+  if (videoIsFlvCompatible && audioIsFlvCompatible) {
+    return { videoAction: "copy", audioAction: "copy", reason: null };
+  }
+
+  if (videoIsFlvCompatible && !audioIsFlvCompatible) {
+    return {
+      videoAction: "copy",
+      audioAction: "transcode",
+      reason: `Auto-converting ${aNorm || "incompatible"} audio (${audioSampleRate ?? "?"} Hz) to AAC 44.1 kHz for YouTube RTMP while keeping H.264 video copy.`,
+    };
+  }
+
+  return {
+    videoAction: "transcode",
+    audioAction: audioAbsent ? "silent" : audioIsFlvCompatible ? "copy" : "transcode",
+    reason: `Auto-transcoding ${vNorm || "source"} video to H.264/AAC because YouTube RTMP FLV does not accept ${vNorm || "this codec"} in copy mode.`,
+  };
+}
+
 export function buildLiveFfmpegArgs(opts: {
   input: string;
+  audioInput?: string | null;
   rtmpDestination: string;
   ffmpegMode: LiveFfmpegMode;
   loopStream: boolean;
   isPipeInput?: boolean;
+  videoAction?: "copy" | "transcode";
+  audioAction?: "copy" | "transcode" | "silent";
+  inputHeaders?: string | null;
+  audioHeaders?: string | null;
+  httpProxy?: string | null;
+  reconnectHttp?: boolean;
 }): string[] {
-  const { input, rtmpDestination, ffmpegMode, loopStream, isPipeInput = false } = opts;
+  const {
+    input,
+    audioInput,
+    rtmpDestination,
+    ffmpegMode,
+    loopStream,
+    isPipeInput = false,
+    inputHeaders,
+    audioHeaders,
+    httpProxy,
+    reconnectHttp = false,
+  } = opts;
+
+  const videoAction = opts.videoAction ?? (ffmpegMode === "transcode" ? "transcode" : "copy");
+  const audioAction = opts.audioAction ?? (ffmpegMode === "transcode" ? "transcode" : "copy");
+
   const args: string[] = ["-hide_banner", "-loglevel", "info", "-nostdin", "-re"];
+  const proxyArgs =
+    httpProxy && /^https?:\/\//i.test(httpProxy) ? ["-http_proxy", httpProxy] : [];
+  const pushHttpInputPrep = (targetUrl: string, headers?: string | null) => {
+    const isRemoteHttp =
+      /^https?:\/\//i.test(targetUrl) && !/^https?:\/\/127\.0\.0\.1(?::|\/)/i.test(targetUrl);
+    if (isRemoteHttp) {
+      args.push(...proxyArgs);
+      if (reconnectHttp && !/\.m3u8(\?|$)/i.test(targetUrl)) {
+        args.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5");
+      }
+      if (headers) {
+        args.push("-headers", headers);
+      }
+    }
+  };
 
   if (loopStream && !isPipeInput) {
     args.push("-stream_loop", "-1");
   }
-
+  pushHttpInputPrep(input, inputHeaders);
   args.push("-i", input);
 
-  if (ffmpegMode === "transcode") {
+  let nextInputIdx = 1;
+  let audioInputIdx = 0;
+
+  if (audioInput) {
+    audioInputIdx = nextInputIdx++;
+    if (loopStream && !isPipeInput) {
+      args.push("-stream_loop", "-1");
+    }
+    pushHttpInputPrep(audioInput, audioHeaders);
+    args.push("-i", audioInput);
+  }
+
+  let silentInputIdx: number | null = null;
+  if (audioAction === "silent") {
+    silentInputIdx = nextInputIdx++;
+    args.push("-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100");
+  }
+
+  if (audioInput || silentInputIdx !== null) {
+    args.push("-map", "0:v:0");
+    if (silentInputIdx !== null) {
+      args.push("-map", `${silentInputIdx}:a:0`, "-shortest");
+    } else {
+      args.push("-map", `${audioInputIdx}:a:0`);
+    }
+  }
+
+  if (videoAction === "transcode") {
     args.push(
       "-c:v",
       "libx264",
@@ -152,16 +333,16 @@ export function buildLiveFfmpegArgs(opts: {
       "-pix_fmt",
       "yuv420p",
       "-g",
-      "60",
-      "-c:a",
-      "aac",
-      "-b:a",
-      "128k",
-      "-ar",
-      "44100"
+      "60"
     );
   } else {
-    args.push("-c:v", "copy", "-c:a", "copy");
+    args.push("-c:v", "copy");
+  }
+
+  if (audioAction === "copy") {
+    args.push("-c:a", "copy");
+  } else {
+    args.push("-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2");
   }
 
   args.push("-flvflags", "no_duration_filesize", "-f", "flv", rtmpDestination);
@@ -450,6 +631,187 @@ async function runSingleFfmpegFeederProcess(
   });
 }
 
+async function probeInputMediaCodecs(
+  input: string,
+  opts?: { headers?: string | null; httpProxy?: string | null; signal?: AbortSignal }
+): Promise<{
+  ok: boolean;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  audioSampleRate: number | null;
+  hasAudio: boolean;
+}> {
+  try {
+    const isRemote =
+      /^https?:\/\//i.test(input) && !/^https?:\/\/127\.0\.0\.1(?::|\/)/i.test(input);
+    const args: string[] = [
+      "-v",
+      "error",
+      ...(isRemote && opts?.httpProxy && /^https?:\/\//i.test(opts.httpProxy)
+        ? ["-http_proxy", opts.httpProxy]
+        : []),
+      ...(isRemote && opts?.headers ? ["-headers", opts.headers] : []),
+      "-show_entries",
+      "stream=codec_type,codec_name,sample_rate",
+      "-of",
+      "json",
+      input,
+    ];
+    const { stdout } = await execFileAsync("ffprobe", args, {
+      timeout: 15_000,
+      signal: opts?.signal,
+    });
+    const parsed = JSON.parse(stdout) as {
+      streams?: Array<{ codec_type?: string; codec_name?: string; sample_rate?: string }>;
+    };
+    const streams = Array.isArray(parsed.streams) ? parsed.streams : [];
+    const v = streams.find((s) => s.codec_type === "video");
+    const a = streams.find((s) => s.codec_type === "audio");
+    const sr = a?.sample_rate ? parseInt(a.sample_rate, 10) : NaN;
+    return {
+      ok: Boolean(v),
+      videoCodec: v?.codec_name ?? null,
+      audioCodec: a?.codec_name ?? null,
+      audioSampleRate: !Number.isNaN(sr) && sr > 0 ? sr : null,
+      hasAudio: Boolean(a),
+    };
+  } catch {
+    return {
+      ok: false,
+      videoCodec: null,
+      audioCodec: null,
+      audioSampleRate: null,
+      hasAudio: true,
+    };
+  }
+}
+
+async function startCloudRangeProxy(
+  provider: string,
+  cloudKey: string,
+  signal: AbortSignal
+): Promise<{ url: string; close: () => Promise<void> }> {
+  const token = randomBytes(24).toString("hex");
+  const expectedPath = `/${token}/video.mp4`;
+  const totalSize = await getCloudVideoSize(provider, cloudKey).catch(() => null);
+
+  const server = http.createServer(async (req, res) => {
+    const reqPath = (req.url || "").split("?")[0];
+    if (reqPath !== expectedPath) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+
+    if (req.method === "HEAD") {
+      res.writeHead(200, {
+        "Content-Type": "video/mp4",
+        ...(totalSize ? { "Content-Length": String(totalSize), "Accept-Ranges": "bytes" } : {}),
+      });
+      res.end();
+      return;
+    }
+
+    if (req.method !== "GET") {
+      res.writeHead(405);
+      res.end();
+      return;
+    }
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader && totalSize && totalSize > 0) {
+      const m = rangeHeader.match(/bytes=(\d+)-(\d*)/i);
+      if (!m) {
+        res.writeHead(416, { "Content-Range": `bytes */${totalSize}` });
+        res.end();
+        return;
+      }
+      const start = parseInt(m[1], 10);
+      const reqEnd = m[2] ? parseInt(m[2], 10) : totalSize - 1;
+      const end = Math.min(totalSize - 1, Number.isNaN(reqEnd) ? totalSize - 1 : reqEnd);
+
+      if (Number.isNaN(start) || start >= totalSize || start > end) {
+        res.writeHead(416, { "Content-Range": `bytes */${totalSize}` });
+        res.end();
+        return;
+      }
+
+      res.writeHead(206, {
+        "Content-Type": "video/mp4",
+        "Accept-Ranges": "bytes",
+        "Content-Range": `bytes ${start}-${end}/${totalSize}`,
+        "Content-Length": String(end - start + 1),
+      });
+
+      const reqAbort = new AbortController();
+      const onClose = () => reqAbort.abort();
+      req.on("close", onClose);
+      signal.addEventListener("abort", onClose, { once: true });
+
+      try {
+        let cursor = start;
+        const chunkBytes = 4 * 1024 * 1024;
+        while (cursor <= end && !reqAbort.signal.aborted && !res.destroyed) {
+          const sliceEnd = Math.min(end, cursor + chunkBytes - 1);
+          const buf = await readCloudVideoRange(provider, cloudKey, cursor, sliceEnd, reqAbort.signal);
+          if (reqAbort.signal.aborted || res.destroyed) break;
+          if (!res.write(buf)) {
+            await new Promise<void>((resolve) => res.once("drain", resolve));
+          }
+          cursor = sliceEnd + 1;
+        }
+        if (!res.destroyed) res.end();
+      } catch {
+        if (!res.destroyed) res.destroy();
+      } finally {
+        req.off("close", onClose);
+        signal.removeEventListener("abort", onClose);
+      }
+      return;
+    }
+
+    try {
+      const { stream, contentLength, contentType } = await openCloudVideoReadableStream(
+        provider,
+        cloudKey,
+        signal
+      );
+      res.writeHead(200, {
+        "Content-Type": contentType || "video/mp4",
+        ...(contentLength || totalSize
+          ? { "Content-Length": String(contentLength ?? totalSize), "Accept-Ranges": "bytes" }
+          : {}),
+      });
+      stream.on("error", () => {
+        if (!res.destroyed) res.destroy();
+      });
+      req.on("close", () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      stream.pipe(res);
+    } catch {
+      if (!res.headersSent) res.writeHead(502);
+      if (!res.destroyed) res.end();
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  return {
+    url: `http://127.0.0.1:${port}${expectedPath}`,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      }),
+  };
+}
+
 async function runCloudStreamFeeder(
   provider: string,
   cloudKey: string,
@@ -458,37 +820,36 @@ async function runCloudStreamFeeder(
   loopStream: boolean,
   state: ActiveFeederState
 ): Promise<void> {
-  do {
-    if (state.abortController.signal.aborted) break;
-    state.loopCount += 1;
+  const proxy = await startCloudRangeProxy(provider, cloudKey, state.abortController.signal);
+  try {
+    state.loopCount = 1;
+    const probed = await probeInputMediaCodecs(proxy.url, {
+      signal: state.abortController.signal,
+    });
+    const enc = selectFlvSafeEncoding({
+      requestedMode: ffmpegMode,
+      videoCodec: probed.videoCodec,
+      audioCodec: probed.audioCodec,
+      audioSampleRate: probed.audioSampleRate,
+      hasAudio: probed.hasAudio,
+    });
+    if (enc.reason) {
+      logger.info({ broadcastId: state.broadcastId, reason: enc.reason }, "Live feeder codec compatibility adjustment");
+    }
+
     const args = buildLiveFfmpegArgs({
-      input: "pipe:0",
+      input: proxy.url,
       rtmpDestination,
       ffmpegMode,
-      loopStream: false,
-      isPipeInput: true,
+      loopStream,
+      isPipeInput: false,
+      videoAction: enc.videoAction,
+      audioAction: enc.audioAction,
     });
-
-    const { stream } = await openCloudVideoReadableStream(
-      provider,
-      cloudKey,
-      state.abortController.signal
-    );
-    const pass = new PassThrough();
-    stream.on("error", (err) => {
-      if (!pass.destroyed) pass.destroy(err);
-    });
-    stream.pipe(pass);
-
-    await runSingleFfmpegFeederProcess(args, state, (proc) => {
-      if (!proc.stdin) return;
-      proc.stdin.on("error", () => {
-        stream.destroy();
-        pass.destroy();
-      });
-      pass.pipe(proc.stdin);
-    });
-  } while (loopStream && !state.abortController.signal.aborted);
+    await runSingleFfmpegFeederProcess(args, state);
+  } finally {
+    await proxy.close().catch(() => {});
+  }
 }
 
 export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBroadcast> {
@@ -523,7 +884,8 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
   const ffmpegMode: LiveFfmpegMode = row.ffmpegMode === "transcode" ? "transcode" : "copy";
   const loopStream = Boolean(row.loopStream);
 
-  let directInput: string | null = null;
+  let localInput: string | null = null;
+  let externalUrlInput: string | null = null;
   let cloudRef: { provider: string; key: string } | null = null;
 
   if (row.sourceMode === "cloud_job") {
@@ -539,7 +901,7 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
       throw new Error(`Source Mission #${row.sourceJobId} was not found.`);
     }
     if (job.videoPath && existsSync(job.videoPath)) {
-      directInput = job.videoPath;
+      localInput = job.videoPath;
     } else if (job.cloudStorageProvider && job.cloudStorageKey) {
       cloudRef = { provider: job.cloudStorageProvider, key: job.cloudStorageKey };
     } else {
@@ -550,7 +912,7 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
   } else if (row.sourceMode === "url") {
     const check = validateLiveExternalUrl(row.sourceUrl || "");
     if (!check.ok) throw new Error(check.error);
-    directInput = check.url;
+    externalUrlInput = check.url;
   }
 
   const state: ActiveFeederState = {
@@ -587,16 +949,114 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
           loopStream,
           state
         );
-      } else if (directInput) {
+      } else if (localInput) {
         state.loopCount = 1;
+        const probed = await probeInputMediaCodecs(localInput, {
+          signal: state.abortController.signal,
+        });
+        const enc = selectFlvSafeEncoding({
+          requestedMode: ffmpegMode,
+          videoCodec: probed.videoCodec,
+          audioCodec: probed.audioCodec,
+          audioSampleRate: probed.audioSampleRate,
+          hasAudio: probed.hasAudio,
+        });
         const args = buildLiveFfmpegArgs({
-          input: directInput,
+          input: localInput,
           rtmpDestination,
           ffmpegMode,
           loopStream,
           isPipeInput: false,
+          videoAction: enc.videoAction,
+          audioAction: enc.audioAction,
         });
         await runSingleFfmpegFeederProcess(args, state);
+      } else if (externalUrlInput) {
+        let shouldResolveWithYtDlp = !isDirectMediaStreamUrl(externalUrlInput);
+        let directProbe = shouldResolveWithYtDlp
+          ? null
+          : await probeInputMediaCodecs(externalUrlInput, {
+              signal: state.abortController.signal,
+            });
+
+        if (!shouldResolveWithYtDlp && !directProbe?.ok) {
+          shouldResolveWithYtDlp = true;
+        }
+
+        if (!shouldResolveWithYtDlp && directProbe) {
+          state.loopCount = 1;
+          const enc = selectFlvSafeEncoding({
+            requestedMode: ffmpegMode,
+            videoCodec: directProbe.videoCodec,
+            audioCodec: directProbe.audioCodec,
+            audioSampleRate: directProbe.audioSampleRate,
+            hasAudio: directProbe.hasAudio,
+          });
+          const args = buildLiveFfmpegArgs({
+            input: externalUrlInput,
+            rtmpDestination,
+            ffmpegMode,
+            loopStream,
+            isPipeInput: false,
+            videoAction: enc.videoAction,
+            audioAction: enc.audioAction,
+            reconnectHttp: true,
+          });
+          await runSingleFfmpegFeederProcess(args, state);
+        } else {
+          do {
+            if (state.abortController.signal.aborted) break;
+            state.loopCount += 1;
+            const resolved = await resolveDirectMediaStreams(externalUrlInput, {
+              preferFlvCompatible: true,
+              maxHeight: 1080,
+              signal: state.abortController.signal,
+            });
+            const probed = await probeInputMediaCodecs(resolved.videoUrl, {
+              headers: resolved.videoHeaders,
+              httpProxy: resolved.httpProxy,
+              signal: state.abortController.signal,
+            });
+            let audioSampleRate = probed.audioSampleRate;
+            let audioCodec = probed.audioCodec ?? resolved.acodec;
+            let hasAudio = resolved.audioUrl ? true : probed.hasAudio;
+            if (resolved.audioUrl) {
+              const aProbe = await probeInputMediaCodecs(resolved.audioUrl, {
+                headers: resolved.audioHeaders,
+                httpProxy: resolved.httpProxy,
+                signal: state.abortController.signal,
+              });
+              if (aProbe.audioCodec) audioCodec = aProbe.audioCodec;
+              if (aProbe.audioSampleRate) audioSampleRate = aProbe.audioSampleRate;
+              hasAudio = aProbe.ok || Boolean(resolved.audioUrl);
+            }
+            const enc = selectFlvSafeEncoding({
+              requestedMode: ffmpegMode,
+              videoCodec: probed.videoCodec ?? resolved.vcodec,
+              audioCodec,
+              audioSampleRate,
+              hasAudio,
+            });
+            if (enc.reason) {
+              logger.info({ broadcastId, reason: enc.reason }, "Resolved URL live feeder codec adjustment");
+            }
+            const args = buildLiveFfmpegArgs({
+              input: resolved.videoUrl,
+              audioInput: resolved.audioUrl,
+              rtmpDestination,
+              ffmpegMode,
+              loopStream: false,
+              isPipeInput: false,
+              videoAction: enc.videoAction,
+              audioAction: enc.audioAction,
+              inputHeaders: resolved.videoHeaders,
+              audioHeaders: resolved.audioHeaders,
+              httpProxy: resolved.httpProxy,
+              reconnectHttp: true,
+            });
+            await runSingleFfmpegFeederProcess(args, state);
+          } while (loopStream && !state.abortController.signal.aborted);
+        }
       }
 
       if (activeFeeder === state) {
@@ -610,14 +1070,25 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
         })
         .where(eq(liveBroadcastsTable.id, broadcastId));
     } catch (err) {
+      if (activeFeeder === state) {
+        activeFeeder = null;
+      }
+      if (state.abortController.signal.aborted) {
+        await db
+          .update(liveBroadcastsTable)
+          .set({
+            feederStatus: "stopped",
+            updatedAt: new Date(),
+          })
+          .where(eq(liveBroadcastsTable.id, broadcastId))
+          .catch(() => {});
+        return;
+      }
       const msg = sanitizeRtmpSecrets(
         err instanceof Error ? err.message : "Live feeder failed",
         row.streamKey
       );
       logger.error({ broadcastId, err: msg }, "YouTube Live FFmpeg feeder failed");
-      if (activeFeeder === state) {
-        activeFeeder = null;
-      }
       await db
         .update(liveBroadcastsTable)
         .set({
@@ -693,6 +1164,7 @@ export async function createYouTubeLiveBroadcast(input: {
   sourceUrl?: string | null;
   loopStream: boolean;
   ffmpegMode: LiveFfmpegMode;
+  autoStartFeeder?: boolean;
 }): Promise<MaskedLiveBroadcast> {
   if (input.sourceMode === "url") {
     const urlCheck = validateLiveExternalUrl(input.sourceUrl || "");
@@ -818,6 +1290,19 @@ export async function createYouTubeLiveBroadcast(input: {
     })
     .returning();
 
+  const shouldAutoStart =
+    input.sourceMode !== "external" && input.autoStartFeeder !== false;
+  if (shouldAutoStart) {
+    try {
+      return await startLiveFeeder(created.id);
+    } catch (feederErr) {
+      logger.warn(
+        { broadcastId: created.id, err: feederErr },
+        "Auto-start live feeder skipped after broadcast creation"
+      );
+    }
+  }
+
   return maskBroadcastRecord(created);
 }
 
@@ -889,6 +1374,47 @@ export async function transitionYouTubeLiveBroadcast(
 
   const oauth2Client = await getYouTubeOAuth2Client(row.channelId);
   const yt = google.youtube({ version: "v3", auth: oauth2Client });
+
+  if ((targetStatus === "testing" || targetStatus === "live") && row.youtubeStreamId) {
+    if (row.sourceMode !== "external" && (!activeFeeder || activeFeeder.broadcastId !== broadcastId)) {
+      if (!activeFeeder) {
+        await startLiveFeeder(broadcastId);
+      }
+    }
+
+    let ytStreamStatus = "unknown";
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const sRes = await yt.liveStreams.list({
+        id: [row.youtubeStreamId],
+        part: ["id", "status"],
+      });
+      ytStreamStatus = (sRes.data.items?.[0]?.status?.streamStatus || "inactive").toLowerCase();
+      if (ytStreamStatus === "active") break;
+
+      const [latestRow] = await db
+        .select({
+          feederStatus: liveBroadcastsTable.feederStatus,
+          errorMessage: liveBroadcastsTable.errorMessage,
+        })
+        .from(liveBroadcastsTable)
+        .where(eq(liveBroadcastsTable.id, broadcastId))
+        .limit(1);
+      if (latestRow?.feederStatus === "error" && latestRow.errorMessage) {
+        throw new Error(`Video feeder failed before RTMP went active: ${latestRow.errorMessage}`);
+      }
+      if (attempt < 4) {
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+    }
+
+    if (ytStreamStatus !== "active") {
+      throw new Error(
+        row.sourceMode === "external"
+          ? `YouTube has not received video from OBS yet (streamStatus: "${ytStreamStatus}"). Start streaming to the RTMP URL + Stream Key in OBS, then click Go Live.`
+          : `YouTube is still waiting for incoming RTMP video frames (streamStatus: "${ytStreamStatus}"). Wait a few seconds until Feeder says "streaming", then click ${targetStatus === "live" ? "Go Live" : "Test"}.`
+      );
+    }
+  }
 
   const res = await yt.liveBroadcasts.transition({
     id: row.youtubeBroadcastId,

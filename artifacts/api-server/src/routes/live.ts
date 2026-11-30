@@ -30,6 +30,7 @@ const CreateBroadcastSchema = zod.object({
   sourceUrl: zod.string().trim().max(2048).nullable().optional(),
   loopStream: zod.boolean().default(false),
   ffmpegMode: zod.enum(["copy", "transcode"]).default("copy"),
+  autoStartFeeder: zod.boolean().optional(),
 });
 
 const TransitionSchema = zod.object({

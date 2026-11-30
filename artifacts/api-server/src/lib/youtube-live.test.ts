@@ -4,10 +4,12 @@ import {
   buildLiveFfmpegArgs,
   canTransitionLiveState,
   extractYouTubeApiError,
+  isDirectMediaStreamUrl,
   isInsufficientScopeError,
   maskBroadcastRecord,
   maskStreamKey,
   sanitizeRtmpSecrets,
+  selectFlvSafeEncoding,
   validateLiveExternalUrl,
 } from "./youtube-live";
 import type { LiveBroadcast } from "@workspace/db";
@@ -146,3 +148,110 @@ test("maskBroadcastRecord strips raw streamKey and sanitizeRtmpSecrets scrubs ke
   assert.equal(scrubbed.includes("my-super-secret-stream-key-9988"), false);
   assert.match(scrubbed, /••••/);
 });
+
+test("isDirectMediaStreamUrl distinguishes direct media files/RTMP from platform webpage links", () => {
+  assert.equal(isDirectMediaStreamUrl("https://cdn.example.com/live/video.mp4?token=1"), true);
+  assert.equal(isDirectMediaStreamUrl("https://stream.example.org/hls/master.m3u8"), true);
+  assert.equal(isDirectMediaStreamUrl("rtmp://live.example.com/app/key"), true);
+
+  assert.equal(isDirectMediaStreamUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), false);
+  assert.equal(isDirectMediaStreamUrl("https://youtu.be/dQw4w9WgXcQ"), false);
+  assert.equal(isDirectMediaStreamUrl("https://www.facebook.com/watch/?v=123456"), false);
+  assert.equal(isDirectMediaStreamUrl("https://cdn.example.com/watch/12345"), false);
+});
+
+test("selectFlvSafeEncoding picks copy, hybrid audio transcode, full transcode, or silent AAC cleanly", () => {
+  assert.deepEqual(
+    selectFlvSafeEncoding({
+      requestedMode: "copy",
+      videoCodec: "h264",
+      audioCodec: "aac",
+      audioSampleRate: 44100,
+      hasAudio: true,
+    }),
+    { videoAction: "copy", audioAction: "copy", reason: null }
+  );
+
+  const opusFix = selectFlvSafeEncoding({
+    requestedMode: "copy",
+    videoCodec: "avc1",
+    audioCodec: "opus",
+    audioSampleRate: 48000,
+    hasAudio: true,
+  });
+  assert.equal(opusFix.videoAction, "copy");
+  assert.equal(opusFix.audioAction, "transcode");
+  assert.ok(opusFix.reason);
+
+  const rateFix = selectFlvSafeEncoding({
+    requestedMode: "copy",
+    videoCodec: "h264",
+    audioCodec: "aac",
+    audioSampleRate: 48000,
+    hasAudio: true,
+  });
+  assert.equal(rateFix.videoAction, "copy");
+  assert.equal(rateFix.audioAction, "transcode");
+
+  const vp9Fix = selectFlvSafeEncoding({
+    requestedMode: "copy",
+    videoCodec: "vp9",
+    audioCodec: "opus",
+    audioSampleRate: 48000,
+    hasAudio: true,
+  });
+  assert.equal(vp9Fix.videoAction, "transcode");
+  assert.equal(vp9Fix.audioAction, "transcode");
+
+  const silentCopy = selectFlvSafeEncoding({
+    requestedMode: "copy",
+    videoCodec: "h264",
+    audioCodec: null,
+    hasAudio: false,
+  });
+  assert.equal(silentCopy.videoAction, "copy");
+  assert.equal(silentCopy.audioAction, "silent");
+});
+
+test("buildLiveFfmpegArgs handles dual audio tracks, hybrid AAC 44.1kHz, proxy/reconnect, and silent anullsrc", () => {
+  const dualArgs = buildLiveFfmpegArgs({
+    input: "https://video.example.com/v.mp4",
+    audioInput: "https://audio.example.com/a.m4a",
+    rtmpDestination: "rtmp://a.rtmp.youtube.com/live2/secret-key",
+    ffmpegMode: "copy",
+    loopStream: true,
+    videoAction: "copy",
+    audioAction: "transcode",
+    inputHeaders: "User-Agent: Test\r\n",
+    audioHeaders: "User-Agent: Test\r\n",
+    httpProxy: "http://proxy.example.com:8080",
+    reconnectHttp: true,
+  });
+
+  assert.equal(dualArgs.filter((x) => x === "-stream_loop").length, 2);
+  assert.equal(dualArgs.filter((x) => x === "-http_proxy").length, 2);
+  assert.equal(dualArgs.filter((x) => x === "-reconnect").length, 2);
+  assert.ok(dualArgs.includes("-map"));
+  assert.ok(dualArgs.includes("1:a:0"));
+  assert.ok(dualArgs.includes("-c:v"));
+  assert.ok(dualArgs.includes("copy"));
+  assert.ok(dualArgs.includes("aac"));
+  assert.ok(dualArgs.includes("44100"));
+
+  const silentArgs = buildLiveFfmpegArgs({
+    input: "http://127.0.0.1:41234/stream/token",
+    rtmpDestination: "rtmp://a.rtmp.youtube.com/live2/secret-key",
+    ffmpegMode: "copy",
+    loopStream: true,
+    videoAction: "copy",
+    audioAction: "silent",
+    reconnectHttp: true,
+  });
+
+  // Loopback cloud range proxy should NOT get -http_proxy or -reconnect
+  assert.equal(silentArgs.includes("-http_proxy"), false);
+  assert.equal(silentArgs.includes("-reconnect"), false);
+  assert.ok(silentArgs.includes("anullsrc=channel_layout=stereo:sample_rate=44100"));
+  assert.ok(silentArgs.includes("-shortest"));
+});
+

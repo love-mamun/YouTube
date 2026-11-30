@@ -1526,13 +1526,19 @@ export function buildDirectFfmpegPipeArgs(opts: {
     opts.httpProxy && /^https?:\/\//i.test(opts.httpProxy)
       ? ["-http_proxy", opts.httpProxy]
       : [];
+  const reconnectArgs = (url: string) =>
+    /^https?:\/\//i.test(url) && !/\.m3u8(\?|$)/i.test(url)
+      ? ["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5"]
+      : [];
 
   args.push(...proxyArg);
+  args.push(...reconnectArgs(opts.videoUrl));
   if (opts.videoHeaders) args.push("-headers", opts.videoHeaders);
   args.push("-i", opts.videoUrl);
 
   if (opts.audioUrl) {
     args.push(...proxyArg);
+    args.push(...reconnectArgs(opts.audioUrl));
     if (opts.audioHeaders) args.push("-headers", opts.audioHeaders);
     args.push("-i", opts.audioUrl);
     args.push("-map", "0:v:0", "-map", "1:a:0");
@@ -1809,4 +1815,119 @@ export async function streamVideoToCloudDirect(opts: {
     cookieCopy.cleanup();
   }
 }
+
+export interface ResolvedDirectMediaStreams {
+  videoUrl: string;
+  audioUrl: string | null;
+  videoHeaders: string | null;
+  audioHeaders: string | null;
+  httpProxy: string | null;
+  vcodec: string | null;
+  acodec: string | null;
+}
+
+export async function resolveDirectMediaStreams(
+  url: string,
+  opts?: {
+    preferFlvCompatible?: boolean;
+    maxHeight?: number;
+    signal?: AbortSignal;
+  }
+): Promise<ResolvedDirectMediaStreams> {
+  const preferFlv = opts?.preferFlvCompatible ?? true;
+  const maxHeight = opts?.maxHeight ?? 1080;
+  const formatSelectors = preferFlv
+    ? [
+        `bestvideo[vcodec^=avc1][height<=${maxHeight}]+bestaudio[acodec^=mp4a]/best[vcodec^=avc1][height<=${maxHeight}]/bestvideo[height<=${maxHeight}]+bestaudio/best[height<=${maxHeight}]/best`,
+        "bestvideo+bestaudio/best",
+      ]
+    : [`bestvideo[height<=${maxHeight}]+bestaudio/best[height<=${maxHeight}]/best`];
+
+  const cookieCopy = await acquireJobCookieCopy("live-resolve");
+  const proxyList = await getStoredProxyList();
+  const pot = await detectPotProvider();
+  const strategies = buildStrategies(cookieCopy.hasCookies, pot.mode !== "none");
+  const proxyCandidates: Array<string | null> = proxyList.length > 0 ? [proxyList[0], null] : [null];
+
+  let lastErr = "Could not extract playable video stream URL from page.";
+  try {
+    for (const activeProxy of proxyCandidates) {
+      for (const strat of strategies) {
+        const extractorArgs = buildExtractorArgsForStrategy(strat);
+        for (const fmt of formatSelectors) {
+          if (opts?.signal?.aborted) {
+            throw new Error("[CANCELLED] Stopped by user");
+          }
+          try {
+            const { stdout } = await spawnYtDlpRaw(
+              [
+                "--dump-single-json",
+                "--no-playlist",
+                "--no-warnings",
+                "-f", fmt,
+                ...extractorArgs,
+                ...(strat.usePot ? pot.extractorArgs : []),
+                ...(strat.useCookies && cookieCopy.path
+                  ? strat.client === "web"
+                    ? ["--cookies", cookieCopy.path, "--user-agent", CHROME_UA]
+                    : ["--cookies", cookieCopy.path]
+                  : []),
+                ...JS_RUNTIME_ARGS,
+                ...(activeProxy ? ["--proxy", activeProxy] : []),
+                url,
+              ],
+              { timeoutMs: 45_000, stallTimeoutMs: 35_000, signal: opts?.signal }
+            );
+            const metaJson = JSON.parse(stdout.trim()) as {
+              url?: string;
+              vcodec?: string;
+              acodec?: string;
+              http_headers?: Record<string, string>;
+              requested_formats?: Array<{
+                url?: string;
+                vcodec?: string;
+                acodec?: string;
+                http_headers?: Record<string, string>;
+              }>;
+            };
+            const reqFmts = Array.isArray(metaJson.requested_formats) ? metaJson.requested_formats : [];
+            if (reqFmts.length >= 2) {
+              const vUrl = reqFmts[0]?.url;
+              const aUrl = reqFmts[1]?.url;
+              if (vUrl && aUrl && isSafeHttpStreamUrl(vUrl) && isSafeHttpStreamUrl(aUrl)) {
+                return {
+                  videoUrl: vUrl,
+                  audioUrl: aUrl,
+                  videoHeaders: formatFfmpegHeaders(reqFmts[0]?.http_headers),
+                  audioHeaders: formatFfmpegHeaders(reqFmts[1]?.http_headers),
+                  httpProxy: activeProxy && /^https?:\/\//i.test(activeProxy) ? activeProxy : null,
+                  vcodec: reqFmts[0]?.vcodec ?? null,
+                  acodec: reqFmts[1]?.acodec ?? null,
+                };
+              }
+            }
+            if (metaJson.url && isSafeHttpStreamUrl(metaJson.url)) {
+              return {
+                videoUrl: metaJson.url,
+                audioUrl: null,
+                videoHeaders: formatFfmpegHeaders(metaJson.http_headers),
+                audioHeaders: null,
+                httpProxy: activeProxy && /^https?:\/\//i.test(activeProxy) ? activeProxy : null,
+                vcodec: metaJson.vcodec ?? null,
+                acodec: metaJson.acodec ?? null,
+              };
+            }
+          } catch (err) {
+            lastErr = err instanceof Error ? err.message : String(err);
+            if (opts?.signal?.aborted) throw err;
+          }
+        }
+      }
+    }
+    throw new Error(`Could not resolve video stream URL via yt-dlp: ${lastErr.slice(0, 260)}`);
+  } finally {
+    cookieCopy.cleanup();
+  }
+}
+
 

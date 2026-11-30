@@ -129,6 +129,7 @@ export default function LiveStream() {
   const [sourceUrl, setSourceUrl] = useState("");
   const [loopStream, setLoopStream] = useState(false);
   const [ffmpegMode, setFfmpegMode] = useState<"copy" | "transcode">("copy");
+  const [autoStartFeeder, setAutoStartFeeder] = useState(true);
 
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -227,6 +228,7 @@ export default function LiveStream() {
           sourceUrl: sourceMode === "url" ? sourceUrl.trim() : null,
           loopStream,
           ffmpegMode,
+          autoStartFeeder: sourceMode !== "external" ? autoStartFeeder : false,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -540,6 +542,12 @@ export default function LiveStream() {
                     })}
                   </div>
 
+                  {sourceMode === "external" && (
+                    <p className="text-xs text-muted-foreground pt-1 leading-relaxed">
+                      Creates the YouTube Live room &amp; RTMP stream key only. Push video from OBS or an external encoder to go live.
+                    </p>
+                  )}
+
                   {sourceMode === "cloud_job" && (
                     <div className="space-y-1.5 pt-1">
                       <Label className="text-xs font-medium text-muted-foreground">
@@ -568,39 +576,51 @@ export default function LiveStream() {
                   {sourceMode === "url" && (
                     <div className="space-y-1.5 pt-1">
                       <Label className="text-xs font-medium text-muted-foreground">
-                        Direct Video / Stream URL
+                        Video Page or Stream URL
                       </Label>
                       <Input
                         value={sourceUrl}
                         onChange={(e) => setSourceUrl(e.target.value)}
-                        placeholder="https://cdn.example.com/stream.mp4"
+                        placeholder="https://youtube.com/watch?v=... or https://cdn.example.com/stream.mp4"
                         className="min-h-[42px] font-mono text-xs bg-muted/40 border-border"
                         required
                       />
+                      <p className="text-[11px] text-muted-foreground leading-relaxed">
+                        Supports YouTube/Facebook links (resolved via yt-dlp) as well as direct .mp4 and .m3u8 HLS feeds.
+                      </p>
                     </div>
                   )}
 
                   {sourceMode !== "external" && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                      <div className="space-y-1">
-                        <Label className="text-xs font-medium text-muted-foreground">
-                          Encoding
-                        </Label>
-                        <select
-                          value={ffmpegMode}
-                          onChange={(e) =>
-                            setFfmpegMode(e.target.value as "copy" | "transcode")
-                          }
-                          className="w-full min-h-[40px] rounded-md border border-border bg-muted/40 px-2.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                        >
-                          <option value="copy">Stream Copy (Low RAM)</option>
-                          <option value="transcode">Transcode H.264 (3 Mbps)</option>
-                        </select>
+                    <div className="space-y-3 pt-1">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="space-y-1">
+                          <Label className="text-xs font-medium text-muted-foreground">
+                            Encoding
+                          </Label>
+                          <select
+                            value={ffmpegMode}
+                            onChange={(e) =>
+                              setFfmpegMode(e.target.value as "copy" | "transcode")
+                            }
+                            className="w-full min-h-[40px] rounded-md border border-border bg-muted/40 px-2.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                          >
+                            <option value="copy">Smart Copy (Auto)</option>
+                            <option value="transcode">Transcode (H.264)</option>
+                          </select>
+                        </div>
+
+                        <div className="flex items-center justify-between pt-4 px-1">
+                          <span className="text-xs text-foreground">Loop Video 24/7</span>
+                          <Switch checked={loopStream} onCheckedChange={setLoopStream} />
+                        </div>
                       </div>
 
-                      <div className="flex items-center justify-between pt-4 px-1">
-                        <span className="text-xs text-foreground">Loop Video 24/7</span>
-                        <Switch checked={loopStream} onCheckedChange={setLoopStream} />
+                      <div className="flex items-center justify-between px-1">
+                        <span className="text-xs text-muted-foreground">
+                          Auto-start video stream right after creating
+                        </span>
+                        <Switch checked={autoStartFeeder} onCheckedChange={setAutoStartFeeder} />
                       </div>
                     </div>
                   )}
@@ -938,82 +958,90 @@ export default function LiveStream() {
 
                       {/* Built-In Feeder Controls for Cloud Job or Direct URL */}
                       {b.sourceMode !== "external" && b.status !== "complete" && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
-                          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-muted-foreground tabular-nums">
-                            <span>
-                              Feeder:{" "}
-                              <strong
-                                className={
-                                  b.feederStatus === "streaming"
-                                    ? "text-emerald-400"
-                                    : b.feederStatus === "error"
-                                    ? "text-red-400"
-                                    : "text-foreground"
+                        <div className="space-y-2 pt-1">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-muted-foreground tabular-nums">
+                              <span>
+                                Feeder:{" "}
+                                <strong
+                                  className={
+                                    b.feederStatus === "streaming"
+                                      ? "text-emerald-400"
+                                      : b.feederStatus === "error"
+                                      ? "text-red-400"
+                                      : "text-foreground"
+                                  }
+                                >
+                                  {b.feederStatus}
+                                </strong>
+                              </span>
+                              {b.telemetry?.bitrateKbps != null && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>{b.telemetry.bitrateKbps} kbps</span>
+                                </>
+                              )}
+                              {b.telemetry?.fps != null && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>{b.telemetry.fps} fps</span>
+                                </>
+                              )}
+                              {b.telemetry?.timeText && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>{b.telemetry.timeText}</span>
+                                </>
+                              )}
+                            </div>
+
+                            {isFeederActive ? (
+                              <Button
+                                size="sm"
+                                variant="destructive"
+                                disabled={Boolean(busy)}
+                                onClick={() =>
+                                  void runBroadcastAction(
+                                    b.id,
+                                    "stop-feeder",
+                                    `/api/live/broadcasts/${b.id}/stop-feeder`,
+                                    "POST"
+                                  )
                                 }
+                                className="min-h-[36px] text-xs gap-1.5 whitespace-nowrap shrink-0"
                               >
-                                {b.feederStatus}
-                              </strong>
-                            </span>
-                            {b.telemetry?.bitrateKbps != null && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span>{b.telemetry.bitrateKbps} kbps</span>
-                              </>
-                            )}
-                            {b.telemetry?.fps != null && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span>{b.telemetry.fps} fps</span>
-                              </>
-                            )}
-                            {b.telemetry?.timeText && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span>{b.telemetry.timeText}</span>
-                              </>
+                                <Square className="w-3 h-3 fill-current" />
+                                Stop Stream
+                              </Button>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={Boolean(busy)}
+                                onClick={() =>
+                                  void runBroadcastAction(
+                                    b.id,
+                                    "start-feeder",
+                                    `/api/live/broadcasts/${b.id}/start-feeder`,
+                                    "POST"
+                                  )
+                                }
+                                className="min-h-[36px] text-xs gap-1.5 border-primary/40 text-primary hover:bg-primary/10 whitespace-nowrap shrink-0"
+                              >
+                                {busy === "start-feeder" ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Play className="w-3.5 h-3.5" />
+                                )}
+                                Start Stream
+                              </Button>
                             )}
                           </div>
 
-                          {isFeederActive ? (
-                            <Button
-                              size="sm"
-                              variant="destructive"
-                              disabled={Boolean(busy)}
-                              onClick={() =>
-                                void runBroadcastAction(
-                                  b.id,
-                                  "stop-feeder",
-                                  `/api/live/broadcasts/${b.id}/stop-feeder`,
-                                  "POST"
-                                )
-                              }
-                              className="min-h-[36px] text-xs gap-1.5 whitespace-nowrap shrink-0"
-                            >
-                              <Square className="w-3 h-3 fill-current" />
-                              Stop Stream
-                            </Button>
-                          ) : (
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={Boolean(busy)}
-                              onClick={() =>
-                                void runBroadcastAction(
-                                  b.id,
-                                  "start-feeder",
-                                  `/api/live/broadcasts/${b.id}/start-feeder`,
-                                  "POST"
-                                )
-                              }
-                              className="min-h-[36px] text-xs gap-1.5 border-primary/40 text-primary hover:bg-primary/10 whitespace-nowrap shrink-0"
-                            >
-                              {busy === "start-feeder" ? (
-                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                              ) : (
-                                <Play className="w-3.5 h-3.5" />
-                              )}
-                              Start Stream
-                            </Button>
+                          {b.feederStatus === "idle" && b.status === "ready" && (
+                            <p className="text-[11px] text-amber-300/90">
+                              YouTube broadcast room is ready, but video stream is idle — click Start Stream (or click Go Live to start &amp; connect) so YouTube receives video.
+                            </p>
                           )}
                         </div>
                       )}

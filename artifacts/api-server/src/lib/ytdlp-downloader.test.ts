@@ -570,7 +570,16 @@ test("formatFfmpegHeaders and buildDirectFfmpegPipeArgs prepare fragmented zero-
   });
 
   assert.ok(args.includes("-http_proxy"));
+  assert.ok(args.includes("-reconnect"));
+  assert.ok(args.includes("-reconnect_streamed"));
+  assert.ok(args.includes("-reconnect_delay_max"));
   assert.ok(args.includes("-movflags"));
   assert.ok(args.includes("frag_keyframe+empty_moov+default_base_moof"));
   assert.equal(args[args.length - 1], "pipe:1");
+
+  const hlsArgs = buildDirectFfmpegPipeArgs({
+    videoUrl: "https://cdn.example.com/playlist/master.m3u8?token=abc",
+    isMp4: true,
+  });
+  assert.equal(hlsArgs.includes("-reconnect"), false);
 });
