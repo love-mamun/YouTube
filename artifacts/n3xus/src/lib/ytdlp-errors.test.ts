@@ -66,3 +66,20 @@ test("previewProxyListClient parses comma/newline ip:port template and flags inv
   assert.equal(badRes.invalidCount, 2);
   assert.ok(badRes.firstError);
 });
+
+test("previewNetscapeCookiesClient handles Infinity, ms/us, and out-of-range cookie expiry timestamps without throwing", () => {
+  const futureMs = (Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 30) * 1000;
+  const sample = [
+    ".youtube.com\tTRUE\t/\tTRUE\tInfinity\tSID\tabc",
+    `.youtube.com\tTRUE\t/\tTRUE\t${futureMs}\t__Secure-1PSID\tdef`,
+    ".youtube.com\tTRUE\t/\tTRUE\t99999999999999999999\tSAPISID\tghi",
+    ".google.com\tTRUE\t/\tTRUE\t1e20\tLOGIN_INFO\tjkl",
+  ].join("\n");
+
+  const result = previewNetscapeCookiesClient(sample);
+  assert.ok(result);
+  assert.equal(result.valid, true);
+  assert.ok(result.earliestExpiry);
+  assert.ok(result.malformedLines >= 2);
+});
+

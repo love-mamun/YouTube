@@ -50,6 +50,11 @@ import {
   Cloud,
 } from "lucide-react";
 import { parseJobErrorDiagnostic } from "@/lib/ytdlp-errors";
+import {
+  AuthLoadingState,
+  LockedWorkspaceState,
+  useAuthStatus,
+} from "@/lib/use-auth-status";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 const ACTIVE_STATUSES = [
@@ -74,6 +79,7 @@ function detectPlatformLabel(url?: string | null): string {
 }
 
 export default function JobDetail() {
+  const { authed, isLoading: authChecking } = useAuthStatus();
   const { id } = useParams<{ id: string }>();
   const jobId = parseInt(id || "0", 10);
   const [, navigate] = useLocation();
@@ -86,7 +92,7 @@ export default function JobDetail() {
         const st = (query.state.error as { status?: number } | null)?.status;
         return st === 401 || st === 404 ? false : 3000;
       },
-      enabled: !!jobId,
+      enabled: authed && !!jobId,
       retry: false,
     },
   });
@@ -315,13 +321,16 @@ export default function JobDetail() {
     </button>
   );
 
-  if (isLoading) {
+  if (authChecking || (authed && isLoading)) {
+    return <AuthLoadingState />;
+  }
+
+  if (!authed) {
     return (
-      <Layout>
-        <div className="flex items-center justify-center h-64">
-          <Loader2 className="w-8 h-8 animate-spin text-primary" />
-        </div>
-      </Layout>
+      <LockedWorkspaceState
+        title="Workspace Locked"
+        description={`Unlock Settings to inspect or manage Mission #${jobId}.`}
+      />
     );
   }
 

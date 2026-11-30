@@ -29,6 +29,11 @@ import {
   Tv,
   Globe,
 } from "lucide-react";
+import {
+  AuthLoadingState,
+  LockedWorkspaceState,
+  useAuthStatus,
+} from "@/lib/use-auth-status";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
@@ -103,6 +108,7 @@ function getStatusAccent(status: LiveBroadcastItem["status"]) {
 }
 
 export default function LiveStream() {
+  const { authed, isLoading: authChecking } = useAuthStatus();
   const [locked, setLocked] = useState(false);
   const [loading, setLoading] = useState(true);
   const [broadcasts, setBroadcasts] = useState<LiveBroadcastItem[]>([]);
@@ -155,16 +161,16 @@ export default function LiveStream() {
       if (sRes.ok) {
         const sData = (await sRes.json()) as LiveSourceJob[];
         setSources(Array.isArray(sData) ? sData : []);
-        if (sData.length > 0 && !sourceJobId) {
-          setSourceJobId(String(sData[0].id));
+        if (Array.isArray(sData) && sData.length > 0) {
+          setSourceJobId((prev) => prev || String(sData[0].id));
         }
       }
       if (cRes.ok) {
         const cData = (await cRes.json()) as YouTubeChannelItem[];
         setChannels(Array.isArray(cData) ? cData : []);
-        if (cData.length > 0 && !channelId) {
+        if (Array.isArray(cData) && cData.length > 0) {
           const def = cData.find((c) => c.isDefault) ?? cData[0];
-          if (def) setChannelId(String(def.id));
+          if (def) setChannelId((prev) => prev || String(def.id));
         }
       }
     } catch {
@@ -172,14 +178,15 @@ export default function LiveStream() {
     } finally {
       setLoading(false);
     }
-  }, [channelId, sourceJobId]);
+  }, []);
 
   useEffect(() => {
+    if (!authed) return;
     void loadWorkspace();
-  }, [loadWorkspace]);
+  }, [authed, loadWorkspace]);
 
   useEffect(() => {
-    if (locked) return;
+    if (!authed || locked) return;
     const hasActiveStream = broadcasts.some(
       (b) =>
         b.status === "live" ||
@@ -192,7 +199,7 @@ export default function LiveStream() {
       void loadWorkspace();
     }, intervalMs);
     return () => clearInterval(timer);
-  }, [locked, broadcasts, loadWorkspace]);
+  }, [authed, locked, broadcasts, loadWorkspace]);
 
   const handleCreateBroadcast = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -330,31 +337,16 @@ export default function LiveStream() {
     }
   };
 
-  if (locked) {
+  if (authChecking) {
+    return <AuthLoadingState />;
+  }
+
+  if (!authed || locked) {
     return (
-      <Layout>
-        <div className="min-h-[60vh] flex items-center justify-center">
-          <Card className="max-w-md w-full p-6 border-border bg-card text-center space-y-4">
-            <div className="w-12 h-12 rounded-full bg-primary/10 border border-primary/20 flex items-center justify-center mx-auto">
-              <Lock className="w-5 h-5 text-primary" />
-            </div>
-            <div className="space-y-1">
-              <h2 className="text-base font-display font-semibold text-foreground">
-                Workspace Locked
-              </h2>
-              <p className="text-xs text-muted-foreground">
-                Unlock N3XUS in Settings to create YouTube Live broadcasts and manage RTMP streams.
-              </p>
-            </div>
-            <Link href="/settings">
-              <Button className="w-full min-h-[42px] text-xs font-medium bg-primary text-primary-foreground hover:bg-primary/90 gap-1.5 whitespace-nowrap">
-                <SettingsIcon className="w-3.5 h-3.5" />
-                Go to Settings
-              </Button>
-            </Link>
-          </Card>
-        </div>
-      </Layout>
+      <LockedWorkspaceState
+        title="Workspace Locked"
+        description="Unlock N3XUS in Settings to create YouTube Live broadcasts and manage RTMP streams."
+      />
     );
   }
 

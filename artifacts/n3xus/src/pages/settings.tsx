@@ -56,6 +56,21 @@ import {
   previewProxyListClient,
   type CookieValidationSummary,
 } from "@/lib/ytdlp-errors";
+import { AUTH_STATUS_QUERY_KEY, useAuthStatus } from "@/lib/use-auth-status";
+
+function formatDateSafe(
+  val: string | null | undefined,
+  mode: "date" | "datetime" = "date"
+): string | null {
+  if (!val) return null;
+  try {
+    const d = new Date(val);
+    if (!Number.isFinite(d.getTime())) return null;
+    return mode === "datetime" ? d.toLocaleString() : d.toLocaleDateString();
+  } catch {
+    return null;
+  }
+}
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
@@ -132,9 +147,9 @@ function CredentialInput({
         {status?.set && (
           <span className="text-xs font-mono text-emerald-400 flex items-center gap-1">
             <CheckCircle2 className="w-3.5 h-3.5" /> Saved
-            {status.updatedAt && (
+            {status.updatedAt && formatDateSafe(status.updatedAt) && (
               <span className="text-muted-foreground tabular-nums">
-                · {new Date(status.updatedAt).toLocaleDateString()}
+                · {formatDateSafe(status.updatedAt)}
               </span>
             )}
           </span>
@@ -278,8 +293,7 @@ function AccountRow({
 }
 
 export default function Settings() {
-  const [authed, setAuthed] = useState(false);
-  const [authChecking, setAuthChecking] = useState(true);
+  const { authed, isLoading: authChecking, invalidateAuth } = useAuthStatus();
   const { data: tokens } = useListTokens({
     query: { queryKey: getListTokensQueryKey(), enabled: authed },
   });
@@ -538,6 +552,7 @@ export default function Settings() {
 
   // Watermark logo state
   const [logoSet, setLogoSet] = useState(false);
+  const [logoVersion, setLogoVersion] = useState(0);
   const [logoUploading, setLogoUploading] = useState(false);
   const [logoOk, setLogoOk] = useState(false);
   const [logoError, setLogoError] = useState<string | null>(null);
@@ -551,16 +566,6 @@ export default function Settings() {
   const [loginError, setLoginError] = useState<string | null>(null);
   const authInputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    fetch(`${BASE}/api/auth/status`, { credentials: "include" })
-      .then((r) => r.json())
-      .then((d: { authed: boolean }) => {
-        setAuthed(d.authed);
-      })
-      .catch(() => {})
-      .finally(() => setAuthChecking(false));
-  }, []);
-
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoginLoading(true);
@@ -572,12 +577,13 @@ export default function Settings() {
         credentials: "include",
         body: JSON.stringify({ password: authPassword }),
       });
-      const data = (await res.json()) as { ok?: boolean; error?: string };
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
       if (!res.ok || data.error) {
         setLoginError(data.error ?? "Incorrect password.");
         return;
       }
-      setAuthed(true);
+      queryClient.setQueryData(AUTH_STATUS_QUERY_KEY, { authed: true });
+      await invalidateAuth();
       setAuthPassword("");
     } catch {
       setLoginError("Network error — try again.");
@@ -591,7 +597,8 @@ export default function Settings() {
       method: "POST",
       credentials: "include",
     });
-    setAuthed(false);
+    queryClient.setQueryData(AUTH_STATUS_QUERY_KEY, { authed: false });
+    await invalidateAuth();
   };
 
   const deleteToken = useDeleteToken({
@@ -606,7 +613,9 @@ export default function Settings() {
   const fetchYtChannels = async () => {
     setYtLoading(true);
     try {
-      const res = await fetch(`${BASE}/api/auth/youtube/channels`);
+      const res = await fetch(`${BASE}/api/auth/youtube/channels`, {
+        credentials: "include",
+      });
       if (res.ok) setYtChannels((await res.json()) as YouTubeChannel[]);
     } catch {
       /* ignore */
@@ -618,7 +627,9 @@ export default function Settings() {
   const fetchFbPages = async () => {
     setFbLoading(true);
     try {
-      const res = await fetch(`${BASE}/api/auth/facebook/pages`);
+      const res = await fetch(`${BASE}/api/auth/facebook/pages`, {
+        credentials: "include",
+      });
       if (res.ok) setFbPages((await res.json()) as YouTubeChannel[]);
     } catch {
       /* ignore */
@@ -629,7 +640,9 @@ export default function Settings() {
 
   const fetchCredStatus = async () => {
     try {
-      const res = await fetch(`${BASE}/api/settings/credentials`);
+      const res = await fetch(`${BASE}/api/settings/credentials`, {
+        credentials: "include",
+      });
       if (res.ok) setCredStatus((await res.json()) as CredentialsMap);
     } catch {
       /* ignore */
@@ -689,8 +702,14 @@ export default function Settings() {
 
   const fetchLogoStatus = async () => {
     try {
-      const res = await fetch(`${BASE}/api/settings/watermark-logo`);
-      if (res.ok) setLogoSet(((await res.json()) as { set: boolean }).set);
+      const res = await fetch(`${BASE}/api/settings/watermark-logo`, {
+        credentials: "include",
+      });
+      if (res.ok) {
+        const isSet = Boolean(((await res.json()) as { set: boolean }).set);
+        setLogoSet(isSet);
+        if (isSet) setLogoVersion((v) => v + 1);
+      }
     } catch {
       /* ignore */
     }
@@ -711,6 +730,7 @@ export default function Settings() {
       });
       const res = await fetch(`${BASE}/api/settings/watermark-logo`, {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ data: dataUrl }),
       });
@@ -720,6 +740,7 @@ export default function Settings() {
       }
       setLogoOk(true);
       setLogoSet(true);
+      setLogoVersion((v) => v + 1);
       setTimeout(() => setLogoOk(false), 4000);
     } catch {
       setLogoError("Network error.");
@@ -730,7 +751,10 @@ export default function Settings() {
 
   const handleLogoDelete = async () => {
     try {
-      await fetch(`${BASE}/api/settings/watermark-logo`, { method: "DELETE" });
+      await fetch(`${BASE}/api/settings/watermark-logo`, {
+        method: "DELETE",
+        credentials: "include",
+      });
       setLogoSet(false);
     } catch {
       /* ignore */
@@ -1406,6 +1430,7 @@ export default function Settings() {
     try {
       const res = await fetch(`${BASE}/api/settings/credentials`, {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ credentials: nonEmpty }),
       });
@@ -1431,6 +1456,7 @@ export default function Settings() {
     try {
       const res = await fetch(`${BASE}/api/settings/credentials/${key}`, {
         method: "DELETE",
+        credentials: "include",
       });
       if (!res.ok) {
         setDeleteCredError(`Failed to remove ${key}`);
@@ -1450,6 +1476,7 @@ export default function Settings() {
     try {
       await fetch(`${BASE}/api/auth/youtube/channels/${id}/default`, {
         method: "POST",
+        credentials: "include",
       });
       await fetchYtChannels();
     } finally {
@@ -1462,6 +1489,7 @@ export default function Settings() {
     try {
       await fetch(`${BASE}/api/auth/youtube/channels/${id}`, {
         method: "DELETE",
+        credentials: "include",
       });
       await fetchYtChannels();
       queryClient.invalidateQueries({ queryKey: getListTokensQueryKey() });
@@ -1476,6 +1504,7 @@ export default function Settings() {
     try {
       await fetch(`${BASE}/api/auth/facebook/pages/${id}/default`, {
         method: "POST",
+        credentials: "include",
       });
       await fetchFbPages();
     } finally {
@@ -1488,6 +1517,7 @@ export default function Settings() {
     try {
       await fetch(`${BASE}/api/auth/facebook/pages/${id}`, {
         method: "DELETE",
+        credentials: "include",
       });
       await fetchFbPages();
       queryClient.invalidateQueries({ queryKey: getListTokensQueryKey() });
@@ -1510,6 +1540,7 @@ export default function Settings() {
     try {
       const res = await fetch(`${BASE}/api/auth/facebook/manual-page`, {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           pageToken: fbManualToken,
@@ -1774,10 +1805,10 @@ export default function Settings() {
                       ? `${cookiesStatus.validation.ytCookieCount ?? 0} YouTube/Google cookies (${(cookiesStatus.validation.foundAuthCookies ?? []).length} auth keys)`
                       : "Cookie file saved"}
                   </span>
-                  {cookiesStatus.updatedAt && (
+                  {cookiesStatus.updatedAt && formatDateSafe(cookiesStatus.updatedAt) && (
                     <span className="text-muted-foreground tabular-nums">
                       · Updated{" "}
-                      {new Date(cookiesStatus.updatedAt).toLocaleDateString()}
+                      {formatDateSafe(cookiesStatus.updatedAt)}
                     </span>
                   )}
                 </div>
@@ -1792,12 +1823,11 @@ export default function Settings() {
                 </Button>
               </div>
 
-              {cookiesStatus.validation?.earliestExpiry && (
+              {cookiesStatus.validation?.earliestExpiry &&
+                formatDateSafe(cookiesStatus.validation.earliestExpiry) && (
                 <p className="text-xs font-mono text-muted-foreground tabular-nums">
                   Earliest auth expiry:{" "}
-                  {new Date(
-                    cookiesStatus.validation.earliestExpiry
-                  ).toLocaleDateString()}
+                  {formatDateSafe(cookiesStatus.validation.earliestExpiry)}
                   {(cookiesStatus.validation.foundAuthCookies ?? []).length >
                     0 && (
                     <>
@@ -2775,10 +2805,10 @@ export default function Settings() {
                   {proxyStatus.count > 1
                     ? `Active pool (${proxyStatus.count} proxies)`
                     : "Active proxy"}{" "}
-                  {proxyStatus.updatedAt && (
+                  {proxyStatus.updatedAt && formatDateSafe(proxyStatus.updatedAt) && (
                     <span className="text-muted-foreground">
                       · Updated{" "}
-                      {new Date(proxyStatus.updatedAt).toLocaleDateString()}
+                      {formatDateSafe(proxyStatus.updatedAt)}
                     </span>
                   )}
                 </div>
@@ -3119,9 +3149,11 @@ export default function Settings() {
                   >
                     {scraperLastRun.message}
                   </span>
-                  <span className="font-mono text-muted-foreground tabular-nums">
-                    {new Date(scraperLastRun.ranAt).toLocaleString()}
-                  </span>
+                  {formatDateSafe(scraperLastRun.ranAt, "datetime") && (
+                    <span className="font-mono text-muted-foreground tabular-nums">
+                      {formatDateSafe(scraperLastRun.ranAt, "datetime")}
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground font-mono tabular-nums">
@@ -3175,8 +3207,10 @@ export default function Settings() {
                     {typeof window !== "undefined"
                       ? `${window.location.origin}${BASE}/api/proxy-scraper/run`
                       : "/api/proxy-scraper/run"}
-                    {scraperTokenConfigured && scraperTokenUpdatedAt
-                      ? ` · Token active (updated ${new Date(scraperTokenUpdatedAt).toLocaleDateString()})`
+                    {scraperTokenConfigured && scraperTokenUpdatedAt && formatDateSafe(scraperTokenUpdatedAt)
+                      ? ` · Token active (updated ${formatDateSafe(scraperTokenUpdatedAt)})`
+                      : scraperTokenConfigured
+                      ? " · Token active"
                       : " · No API token generated"}
                   </p>
                 </div>
@@ -3957,8 +3991,9 @@ export default function Settings() {
             {logoSet && (
               <div className="flex items-center gap-3 p-3.5 rounded-lg bg-muted/40 border border-border">
                 <img
-                  src={`${BASE}/api/assets/watermark-logo.png?t=${Date.now()}`}
+                  src={`${BASE}/api/assets/watermark-logo.png?v=${logoVersion}`}
                   alt="Watermark logo"
+                  onError={() => setLogoSet(false)}
                   className="w-14 h-14 object-contain rounded-md bg-black/50 p-1 shrink-0"
                 />
                 <div className="flex-1 min-w-0">

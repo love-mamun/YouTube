@@ -39,6 +39,11 @@ import {
   type MetadataMode,
   type NormalPreset,
 } from "@/lib/mission-utils";
+import {
+  AuthLoadingState,
+  LockedWorkspaceState,
+  useAuthStatus,
+} from "@/lib/use-auth-status";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
@@ -185,6 +190,7 @@ function loadSavedMode(): string {
 }
 
 export default function NewJob() {
+  const { authed, isLoading: authChecking } = useAuthStatus();
   const [, navigate] = useLocation();
   const [urls, setUrls] = useState<UrlEntry[]>([
     { id: nextId++, value: "", status: "idle" },
@@ -222,6 +228,7 @@ export default function NewJob() {
   } | null>(null);
 
   useEffect(() => {
+    if (!authed) return;
     let active = true;
     fetch(`${BASE}/api/jobs/runtime`, { credentials: "include" })
       .then((r) => (r.ok ? r.json() : null))
@@ -237,9 +244,12 @@ export default function NewJob() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [authed]);
 
-  const { data: existingJobsRaw } = useListJobs({ limit: 100 });
+  const { data: existingJobsRaw } = useListJobs(
+    { limit: 100 },
+    { query: { queryKey: getListJobsQueryKey({ limit: 100 }), enabled: authed } }
+  );
   const existingJobsByUrl = useMemo(() => {
     const map = new Map<string, { id: number; status: string }>();
     if (!Array.isArray(existingJobsRaw)) return map;
@@ -560,6 +570,19 @@ export default function NewJob() {
     METADATA_MODE_OPTIONS.find((m) => m.value === metadataMode) ?? METADATA_MODE_OPTIONS[0];
   const selectedModeObj =
     PUBLISH_MODES.find((m) => m.value === publishMode) ?? PUBLISH_MODES[2];
+
+  if (authChecking) {
+    return <AuthLoadingState />;
+  }
+
+  if (!authed) {
+    return (
+      <LockedWorkspaceState
+        title="Workspace Locked"
+        description="Sign in on the Settings page to create and launch new video missions."
+      />
+    );
+  }
 
   return (
     <Layout>

@@ -38,6 +38,11 @@ import {
   type FourKPreset,
   type MetadataMode,
 } from "@/lib/mission-utils";
+import {
+  AuthLoadingState,
+  LockedWorkspaceState,
+  useAuthStatus,
+} from "@/lib/use-auth-status";
 
 const QUALITY_OPTIONS = [
   {
@@ -216,6 +221,7 @@ interface UrlPreview {
 }
 
 export default function FourKMission() {
+  const { authed, isLoading: authChecking } = useAuthStatus();
   const [, navigate] = useLocation();
   const [url, setUrl] = useState("");
   const [quality, setQuality] = useState("1080p");
@@ -244,7 +250,10 @@ export default function FourKMission() {
   const createJob = useCreateJob();
   const previewTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const { data: existingJobsRaw } = useListJobs({ limit: 100 });
+  const { data: existingJobsRaw } = useListJobs(
+    { limit: 100 },
+    { query: { queryKey: getListJobsQueryKey({ limit: 100 }), enabled: authed } }
+  );
   const duplicateJob = useMemo(() => {
     const key = normalizeClientVideoUrlKey(url);
     if (!key || !Array.isArray(existingJobsRaw)) return null;
@@ -404,6 +413,19 @@ export default function FourKMission() {
       );
     }
   };
+
+  if (authChecking) {
+    return <AuthLoadingState />;
+  }
+
+  if (!authed) {
+    return (
+      <LockedWorkspaceState
+        title="Workspace Locked"
+        description="Sign in on the Settings page to configure and launch 4K Studio missions."
+      />
+    );
+  }
 
   return (
     <Layout>

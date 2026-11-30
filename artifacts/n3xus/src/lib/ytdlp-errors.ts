@@ -151,6 +151,33 @@ export function previewProxyListClient(raw: string): ProxyPreviewSummary | null 
   };
 }
 
+function normalizeCookieExpirySeconds(expiryRaw: number): number | null {
+  if (!Number.isFinite(expiryRaw) || expiryRaw < 0) return null;
+  if (expiryRaw === 0) return 0;
+  let secs = expiryRaw;
+  // Normalize millisecond or microsecond timestamps exported by some browser tools
+  if (secs > 1e14) {
+    secs = Math.floor(secs / 1_000_000);
+  } else if (secs > 1e11) {
+    secs = Math.floor(secs / 1000);
+  }
+  // JavaScript Date valid range is +-8.64e15 ms (+-8.64e12 s)
+  if (!Number.isFinite(secs) || secs < 0 || secs > 8.64e12) return null;
+  return secs;
+}
+
+function safeIsoFromEpochSeconds(secs: number | null): string | null {
+  if (secs === null || !Number.isFinite(secs) || secs <= 0) return null;
+  const ms = secs * 1000;
+  if (!Number.isFinite(ms) || Math.abs(ms) > 8.64e15) return null;
+  try {
+    const d = new Date(ms);
+    return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+  } catch {
+    return null;
+  }
+}
+
 export function previewNetscapeCookiesClient(raw: string): CookieValidationSummary | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
 
@@ -197,8 +224,9 @@ export function previewNetscapeCookiesClient(raw: string): CookieValidationSumma
     const flag = parts[1].trim().toUpperCase();
     const expiryRaw = Number(parts[4].trim());
     const name = parts[5].trim();
+    const expirySecs = normalizeCookieExpirySeconds(expiryRaw);
 
-    if (!domain || (flag !== "TRUE" && flag !== "FALSE") || Number.isNaN(expiryRaw) || !name) {
+    if (!domain || (flag !== "TRUE" && flag !== "FALSE") || expirySecs === null || !name) {
       malformedLines++;
       continue;
     }
@@ -214,15 +242,15 @@ export function previewNetscapeCookiesClient(raw: string): CookieValidationSumma
     if (RECOMMENDED.includes(name) && isYtOrGoogle) {
       foundAuthSet.add(name);
       const isCore = CORE_SESSION.includes(name);
-      if (expiryRaw > 0) {
-        if (expiryRaw <= nowSecs) {
+      if (expirySecs > 0) {
+        if (expirySecs <= nowSecs) {
           if (isCore) expiredAuthCount++;
         } else {
           if (isCore) validCoreSessionCount++;
-          if (earliestExpirySecs === null || expiryRaw < earliestExpirySecs) {
-            earliestExpirySecs = expiryRaw;
+          if (earliestExpirySecs === null || expirySecs < earliestExpirySecs) {
+            earliestExpirySecs = expirySecs;
           }
-          if (expiryRaw - nowSecs <= sevenDaysSecs) expiringSoonAuthCount++;
+          if (expirySecs - nowSecs <= sevenDaysSecs) expiringSoonAuthCount++;
         }
       } else if (isCore) {
         validCoreSessionCount++;
@@ -262,7 +290,7 @@ export function previewNetscapeCookiesClient(raw: string): CookieValidationSumma
     foundAuthCookies,
     missingRecommended,
     expiredCount: expiredAuthCount,
-    earliestExpiry: earliestExpirySecs ? new Date(earliestExpirySecs * 1000).toISOString() : null,
+    earliestExpiry: safeIsoFromEpochSeconds(earliestExpirySecs),
     warnings,
   };
 }

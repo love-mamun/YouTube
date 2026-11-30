@@ -40,6 +40,11 @@ import {
 } from "lucide-react";
 import { format, formatDistanceToNow } from "date-fns";
 import { formatFreeDiskMB, type RuntimeStatusResponse } from "@/lib/mission-utils";
+import {
+  AuthLoadingState,
+  LockedWorkspaceState,
+  useAuthStatus,
+} from "@/lib/use-auth-status";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
@@ -52,6 +57,7 @@ function detectPlatformLabel(url?: string | null): string {
 }
 
 export default function Jobs() {
+  const { authed, isLoading: authChecking } = useAuthStatus();
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
   const [deletingId, setDeletingId] = useState<number | null>(null);
@@ -73,6 +79,7 @@ export default function Jobs() {
       }
       return (await res.json()) as RuntimeStatusResponse;
     },
+    enabled: authed,
     refetchInterval: (query: { state: { error: unknown } }) =>
       (query.state.error as { status?: number } | null)?.status === 401 ? false : 5000,
     retry: false,
@@ -85,6 +92,7 @@ export default function Jobs() {
         queryKey: getListJobsQueryKey({
           status: statusFilter === "all" ? undefined : statusFilter,
         }),
+        enabled: authed,
         refetchInterval: (query: { state: { error: unknown } }) =>
           (query.state.error as { status?: number } | null)?.status === 401 ? false : 4000,
         retry: false,
@@ -233,6 +241,19 @@ export default function Jobs() {
     "published",
     "failed",
   ];
+
+  if (authChecking) {
+    return <AuthLoadingState />;
+  }
+
+  if (!authed) {
+    return (
+      <LockedWorkspaceState
+        title="Workspace Locked"
+        description="Unlock Settings to view and manage workspace missions."
+      />
+    );
+  }
 
   return (
     <Layout>

@@ -11,6 +11,11 @@ import {
   CheckCircle2, Zap, BarChart3, Upload, Star, Play,
   ArrowRight, Info,
 } from "lucide-react";
+import {
+  AuthLoadingState,
+  LockedWorkspaceState,
+  useAuthStatus,
+} from "@/lib/use-auth-status";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
@@ -156,6 +161,7 @@ function VideoRow({ video, onOptimize, importing }: {
 }
 
 export default function Channel() {
+  const { authed, isLoading: authChecking } = useAuthStatus();
   const [, navigate] = useLocation();
   const [channelInfo, setChannelInfo] = useState<ChannelInfo | null>(null);
   const [videos, setVideos] = useState<YTVideo[]>([]);
@@ -171,7 +177,9 @@ export default function Channel() {
     setLoadingChannel(true);
     setError(null);
     try {
-      const res = await fetch(`${BASE}/api/youtube/channel-info`);
+      const res = await fetch(`${BASE}/api/youtube/channel-info`, {
+        credentials: "include",
+      });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         throw new Error(data.error || `Error ${res.status}`);
@@ -189,7 +197,9 @@ export default function Channel() {
     try {
       const params = new URLSearchParams({ maxResults: "25" });
       if (pageToken) params.set("pageToken", pageToken);
-      const res = await fetch(`${BASE}/api/youtube/my-videos?${params}`);
+      const res = await fetch(`${BASE}/api/youtube/my-videos?${params}`, {
+        credentials: "include",
+      });
       if (!res.ok) throw new Error(`Error ${res.status}`);
       const data = await res.json();
       setVideos((prev) => pageToken ? [...prev, ...data.videos] : data.videos);
@@ -200,22 +210,30 @@ export default function Channel() {
   }, []);
 
   useEffect(() => {
+    if (!authed) return;
     fetchChannel();
     fetchVideos();
-  }, [fetchChannel, fetchVideos]);
+  }, [authed, fetchChannel, fetchVideos]);
 
   const handleOptimize = async (video: YTVideo) => {
     setImportingId(video.id);
+    setError(null);
     try {
       const res = await fetch(`${BASE}/api/youtube/import-video`, {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ videoId: video.id, title: video.title }),
       });
-      if (!res.ok) throw new Error("Import failed");
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || `Import failed (${res.status})`);
+      }
       const job = await res.json();
       setImportedIds((prev) => new Set([...prev, video.id]));
       navigate(`/jobs/${job.id}`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to import video");
     } finally {
       setImportingId(null);
     }
@@ -227,6 +245,19 @@ export default function Channel() {
     if (sortBy === "comments") return b.statistics.commentCount - a.statistics.commentCount;
     return new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime();
   });
+
+  if (authChecking) {
+    return <AuthLoadingState />;
+  }
+
+  if (!authed) {
+    return (
+      <LockedWorkspaceState
+        title="Workspace Locked"
+        description="Sign in on the Settings page to view YouTube channel analytics and optimize videos."
+      />
+    );
+  }
 
   return (
     <Layout>
@@ -367,11 +398,12 @@ export default function Channel() {
 
                 <div className="bg-primary/5 border border-primary/20 rounded-lg p-3 text-xs text-muted-foreground">
                   <span className="font-semibold text-primary">Tip: </span>
-                  {channelInfo.statistics.subscriberCount > 0 && channelInfo.statistics.videoCount > 0 && (
-                    channelInfo.statistics.viewCount / channelInfo.statistics.videoCount < channelInfo.statistics.subscriberCount * 0.1
+                  {channelInfo.statistics.subscriberCount > 0 && channelInfo.statistics.videoCount > 0
+                    ? channelInfo.statistics.viewCount / channelInfo.statistics.videoCount <
+                      channelInfo.statistics.subscriberCount * 0.1
                       ? "Your average views per video is below 10% of your subscriber count. Improve titles and thumbnails for better CTR."
                       : "Good engagement ratio! Keep optimizing with N3XUS to maintain momentum."
-                  )}
+                    : "Publish consistently and review video analytics to build subscriber momentum."}
                 </div>
               </Card>
             </div>

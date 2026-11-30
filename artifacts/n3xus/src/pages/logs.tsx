@@ -10,17 +10,31 @@ import {
 import { Link } from "wouter";
 import { formatDistanceToNow } from "date-fns";
 import { useState } from "react";
+import {
+  AuthLoadingState,
+  LockedWorkspaceState,
+  useAuthStatus,
+} from "@/lib/use-auth-status";
 
 type PlatformFilter = "all" | "youtube" | "facebook";
 type StatusFilter   = "all" | "success" | "failed";
 
 export default function Logs() {
+  const { authed, isLoading: authChecking } = useAuthStatus();
   const [platformFilter, setPlatformFilter] = useState<PlatformFilter>("all");
   const [statusFilter, setStatusFilter]     = useState<StatusFilter>("all");
 
   const { data: logsRaw, isLoading } = useListPublishLogs(
     { limit: 200 },
-    { query: { queryKey: getListPublishLogsQueryKey({ limit: 200 }), refetchInterval: 10000 } }
+    {
+      query: {
+        queryKey: getListPublishLogsQueryKey({ limit: 200 }),
+        enabled: authed,
+        refetchInterval: (query: { state: { error: unknown } }) =>
+          (query.state.error as { status?: number } | null)?.status === 401 ? false : 10000,
+        retry: false,
+      },
+    }
   );
   const logs = Array.isArray(logsRaw) ? logsRaw : [];
 
@@ -88,6 +102,19 @@ export default function Logs() {
       {children}
     </button>
   );
+
+  if (authChecking) {
+    return <AuthLoadingState />;
+  }
+
+  if (!authed) {
+    return (
+      <LockedWorkspaceState
+        title="Workspace Locked"
+        description="Sign in on the Settings page to view Activity Logs and export publish history."
+      />
+    );
+  }
 
   return (
     <Layout>

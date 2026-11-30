@@ -11,6 +11,11 @@ import {
   Loader2, AlertTriangle, ExternalLink, Zap, RefreshCw, Video,
   ArrowRight, Filter, X,
 } from "lucide-react";
+import {
+  AuthLoadingState,
+  LockedWorkspaceState,
+  useAuthStatus,
+} from "@/lib/use-auth-status";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
@@ -131,6 +136,7 @@ function VideoCard({ video, onImport, importing, imported }: {
 }
 
 export default function Discover() {
+  const { authed, isLoading: authChecking } = useAuthStatus();
   const [, navigate] = useLocation();
   const [activeCategory, setActiveCategory] = useState("0");
   const [trendingVideos, setTrendingVideos] = useState<YTVideo[]>([]);
@@ -151,7 +157,9 @@ export default function Discover() {
     setLoadingTrending(true);
     setTrendingError(null);
     try {
-      const res = await fetch(`${BASE}/api/youtube/trending?categoryId=${categoryId}&maxResults=20`);
+      const res = await fetch(`${BASE}/api/youtube/trending?categoryId=${categoryId}&maxResults=20`, {
+        credentials: "include",
+      });
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         throw new Error(data.error || `Error ${res.status}`);
@@ -165,7 +173,10 @@ export default function Discover() {
     }
   }, []);
 
-  useEffect(() => { fetchTrending(activeCategory); }, [activeCategory, fetchTrending]);
+  useEffect(() => {
+    if (!authed) return;
+    fetchTrending(activeCategory);
+  }, [authed, activeCategory, fetchTrending]);
 
   const handleSearch = useCallback(async (q?: string) => {
     const query = (q ?? pendingQuery).trim();
@@ -175,7 +186,10 @@ export default function Discover() {
     setSearchError(null);
     setSearchResults([]);
     try {
-      const res = await fetch(`${BASE}/api/youtube/search?q=${encodeURIComponent(query)}&maxResults=15&order=${sortOrder}`);
+      const res = await fetch(
+        `${BASE}/api/youtube/search?q=${encodeURIComponent(query)}&maxResults=15&order=${sortOrder}`,
+        { credentials: "include" }
+      );
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         throw new Error(data.error || `Error ${res.status}`);
@@ -194,6 +208,7 @@ export default function Discover() {
     try {
       const res = await fetch(`${BASE}/api/youtube/import-video`, {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ videoId: video.id, title: video.title }),
       });
@@ -207,6 +222,19 @@ export default function Discover() {
       setImportingId(null);
     }
   };
+
+  if (authChecking) {
+    return <AuthLoadingState />;
+  }
+
+  if (!authed) {
+    return (
+      <LockedWorkspaceState
+        title="Workspace Locked"
+        description="Sign in on the Settings page to browse YouTube trends and competitor research."
+      />
+    );
+  }
 
   const globalError = trendingError?.includes("token") || trendingError?.includes("connect") || trendingError?.includes("Settings");
 

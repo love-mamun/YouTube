@@ -33,6 +33,11 @@ import {
 } from "lucide-react";
 import { format, formatDistanceToNow } from "date-fns";
 import { formatFreeDiskMB, type RuntimeStatusResponse } from "@/lib/mission-utils";
+import {
+  AuthLoadingState,
+  LockedWorkspaceState,
+  useAuthStatus,
+} from "@/lib/use-auth-status";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
@@ -68,6 +73,7 @@ const ACTIVE_JOB_STATUSES = new Set([
 ]);
 
 export default function Dashboard() {
+  const { authed, isLoading: authChecking } = useAuthStatus();
   const [url, setUrl] = useState("");
   const [urlPreview, setUrlPreview] = useState<UrlPreview | null>(null);
   const [previewFailed, setPreviewFailed] = useState(false);
@@ -91,6 +97,7 @@ export default function Dashboard() {
       }
       return (await res.json()) as RuntimeStatusResponse;
     },
+    enabled: authed,
     refetchInterval: (query: { state: { error: unknown } }) =>
       (query.state.error as { status?: number } | null)?.status === 401 ? false : 5000,
     retry: false,
@@ -99,6 +106,7 @@ export default function Dashboard() {
   const { data: stats, isLoading: statsLoading } = useGetStats({
     query: {
       queryKey: getGetStatsQueryKey(),
+      enabled: authed,
       refetchInterval: (query: { state: { error: unknown } }) =>
         (query.state.error as { status?: number } | null)?.status === 401 ? false : 5000,
     },
@@ -108,6 +116,7 @@ export default function Dashboard() {
     {
       query: {
         queryKey: getListJobsQueryKey({ limit: 8 }),
+        enabled: authed,
         refetchInterval: (query: { state: { error: unknown } }) =>
           (query.state.error as { status?: number } | null)?.status === 401 ? false : 3000,
       },
@@ -245,6 +254,19 @@ export default function Dashboard() {
       accentClass: "text-foreground",
     },
   ];
+
+  if (authChecking) {
+    return <AuthLoadingState />;
+  }
+
+  if (!authed) {
+    return (
+      <LockedWorkspaceState
+        title="Workspace Locked"
+        description="Sign in on the Settings page to view Mission Control and launch video jobs."
+      />
+    );
+  }
 
   return (
     <Layout>

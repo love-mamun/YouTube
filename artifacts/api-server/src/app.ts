@@ -89,6 +89,14 @@ app.use(
     },
   }),
 );
+app.use((req, _res, next) => {
+  const forwardedProto = req.header("X-Forwarded-Proto")?.split(",")[0]?.trim().toLowerCase();
+  if (req.session && (req.secure || forwardedProto === "https")) {
+    req.session.cookie.secure = true;
+    req.session.cookie.sameSite = "none";
+  }
+  next();
+});
 
 app.use("/api", router);
 
