@@ -11,6 +11,7 @@ import {
   Telescope,
   MonitorPlay,
   Plus,
+  Radio,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useState, useEffect } from "react";
@@ -25,6 +26,7 @@ const primaryNavItems = [
   { href: "/jobs", label: "All Jobs", shortLabel: "Jobs", icon: ListVideo },
   { href: "/new", label: "New Mission", shortLabel: "New", icon: PlusSquare },
   { href: "/4k-mission", label: "4K Studio", shortLabel: "4K", icon: MonitorPlay },
+  { href: "/live", label: "Live Stream", shortLabel: "Live", icon: Radio },
 ];
 
 const workspaceNavItems = [
@@ -40,6 +42,7 @@ const mobileBottomTabs = [
   { href: "/", label: "Dashboard", icon: LayoutDashboard },
   { href: "/jobs", label: "Jobs", icon: ListVideo },
   { href: "/new", label: "New", icon: PlusSquare },
+  { href: "/live", label: "Live", icon: Radio },
   { href: "/settings", label: "Settings", icon: Settings },
 ];
 
@@ -217,12 +220,12 @@ export function Layout({ children }: LayoutProps) {
           </div>
         </div>
 
-        {/* Fixed 4-Tab Mobile Bottom Navigation Bar (60px, unclipped labels) */}
+        {/* Fixed 5-Tab Mobile Bottom Navigation Bar (60px, unclipped labels) */}
         <nav
           aria-label="Mobile navigation"
           className="lg:hidden fixed bottom-0 left-0 right-0 z-20 border-t border-border bg-card/95 backdrop-blur-md"
         >
-          <div className="grid grid-cols-4 h-[60px] items-center px-1">
+          <div className="grid grid-cols-5 h-[60px] items-center px-1">
             {mobileBottomTabs.map((item) => {
               const Icon = item.icon;
               const active = isActive(item.href);

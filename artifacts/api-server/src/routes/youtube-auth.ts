@@ -74,6 +74,7 @@ router.get("/auth/youtube", async (req, res): Promise<void> => {
   try {
     const oauth2Client = await getOAuthClient(req);
     const scopes = [
+      "https://www.googleapis.com/auth/youtube",
       "https://www.googleapis.com/auth/youtube.upload",
       "https://www.googleapis.com/auth/youtube.readonly",
     ];

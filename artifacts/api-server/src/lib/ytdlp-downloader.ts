@@ -24,6 +24,10 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+import {
+  uploadStreamToCloudStorage,
+  type CloudUploadResult,
+} from "./cloud-storage";
 import type { FormatSizeCandidate } from "./resource-guard";
 
 export interface YtDlpMeta {
@@ -1490,6 +1494,317 @@ export async function extractPlaylistEntries(
       }
     }
     throw new Error(lastErr);
+  } finally {
+    cookieCopy.cleanup();
+  }
+}
+
+export function formatFfmpegHeaders(headers?: Record<string, string> | null): string | null {
+  if (!headers || typeof headers !== "object") return null;
+  const lines: string[] = [];
+  for (const [k, v] of Object.entries(headers)) {
+    if (!k || typeof v !== "string") continue;
+    const cleanKey = k.replace(/[\r\n:]/g, "").trim();
+    const cleanVal = v.replace(/[\r\n]/g, "").trim();
+    if (cleanKey && cleanVal) {
+      lines.push(`${cleanKey}: ${cleanVal}`);
+    }
+  }
+  return lines.length > 0 ? `${lines.join("\r\n")}\r\n` : null;
+}
+
+export function buildDirectFfmpegPipeArgs(opts: {
+  videoUrl: string;
+  audioUrl?: string | null;
+  videoHeaders?: string | null;
+  audioHeaders?: string | null;
+  httpProxy?: string | null;
+  isMp4?: boolean;
+}): string[] {
+  const args: string[] = ["-hide_banner", "-loglevel", "warning", "-nostdin"];
+  const proxyArg =
+    opts.httpProxy && /^https?:\/\//i.test(opts.httpProxy)
+      ? ["-http_proxy", opts.httpProxy]
+      : [];
+
+  args.push(...proxyArg);
+  if (opts.videoHeaders) args.push("-headers", opts.videoHeaders);
+  args.push("-i", opts.videoUrl);
+
+  if (opts.audioUrl) {
+    args.push(...proxyArg);
+    if (opts.audioHeaders) args.push("-headers", opts.audioHeaders);
+    args.push("-i", opts.audioUrl);
+    args.push("-map", "0:v:0", "-map", "1:a:0");
+  }
+
+  args.push("-c", "copy");
+  if (opts.isMp4 !== false) {
+    args.push("-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4");
+  } else {
+    args.push("-f", "matroska");
+  }
+  args.push("pipe:1");
+  return args;
+}
+
+function isSafeHttpStreamUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    if (
+      !host ||
+      host === "localhost" ||
+      host === "::1" ||
+      host.startsWith("127.") ||
+      host.startsWith("10.") ||
+      host.startsWith("192.168.") ||
+      host.startsWith("169.254.")
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function streamVideoToCloudDirect(opts: {
+  jobId: number;
+  url: string;
+  quality: string | null;
+  codec?: string | null;
+  signal?: AbortSignal;
+  onProgress?: (pct: number, bytesUploaded: number) => void;
+}): Promise<{ streamed: true; upload: CloudUploadResult } | { streamed: false; reason: string }> {
+  const { jobId, url, quality, codec, signal, onProgress } = opts;
+  const { formatSelectors, sortArgs, isStrict4K } = buildDownloadFormatPlan({ quality, codec });
+  const uniqueFormats = Array.from(new Set(formatSelectors));
+
+  const cookieCopy = await acquireJobCookieCopy(`cloudpipe-${jobId}`);
+  const proxyList = await getStoredProxyList();
+  const pot = await detectPotProvider();
+  const strategies = buildStrategies(cookieCopy.hasCookies, pot.mode !== "none").slice(0, 4);
+  const proxyCandidates: Array<string | null> = proxyList.length > 0 ? [proxyList[0], null] : [null];
+
+  try {
+    for (const activeProxy of proxyCandidates) {
+      if (signal?.aborted) throw new Error("[CANCELLED] Stopped by user");
+
+      for (const strat of strategies) {
+        const extractorArgs = buildExtractorArgsForStrategy(strat);
+        for (const fmt of uniqueFormats) {
+          if (signal?.aborted) throw new Error("[CANCELLED] Stopped by user");
+
+          let metaJson: {
+            url?: string;
+            format_id?: string;
+            filesize?: number;
+            filesize_approx?: number;
+            http_headers?: Record<string, string>;
+            requested_formats?: Array<{
+              url?: string;
+              format_id?: string;
+              height?: number;
+              width?: number;
+              filesize?: number;
+              filesize_approx?: number;
+              http_headers?: Record<string, string>;
+            }>;
+          } | null = null;
+
+          try {
+            const { stdout } = await spawnYtDlpRaw(
+              [
+                "--dump-single-json",
+                "--no-playlist",
+                "--no-warnings",
+                "-f", fmt,
+                ...sortArgs,
+                ...extractorArgs,
+                ...(strat.usePot ? pot.extractorArgs : []),
+                ...(strat.useCookies && cookieCopy.path
+                  ? strat.client === "web"
+                    ? ["--cookies", cookieCopy.path, "--user-agent", CHROME_UA]
+                    : ["--cookies", cookieCopy.path]
+                  : []),
+                ...JS_RUNTIME_ARGS,
+                ...(activeProxy ? ["--proxy", activeProxy] : []),
+                url,
+              ],
+              { timeoutMs: 45_000, stallTimeoutMs: 35_000, signal }
+            );
+            metaJson = JSON.parse(stdout.trim());
+          } catch {
+            continue;
+          }
+
+          if (!metaJson) continue;
+          const reqFmts = Array.isArray(metaJson.requested_formats) ? metaJson.requested_formats : [];
+
+          if (isStrict4K && reqFmts.length > 0) {
+            const vFmt = reqFmts[0];
+            const minDim =
+              vFmt.width && vFmt.height ? Math.min(vFmt.width, vFmt.height) : vFmt.height ?? 0;
+            if (minDim > 0 && minDim < 2160) {
+              continue;
+            }
+          }
+
+          const approxTotalBytes =
+            reqFmts.length > 0
+              ? reqFmts.reduce((acc, f) => acc + (f.filesize || f.filesize_approx || 0), 0)
+              : metaJson.filesize || metaJson.filesize_approx || 0;
+
+          // Case 1: Single muxed stream — pipe yt-dlp stdout directly to Cloud Storage
+          if (reqFmts.length <= 1 && metaJson.format_id) {
+            const resolvedCmd = resolveYtDlpCommand();
+            const procArgs = [
+              "-f", metaJson.format_id,
+              "--no-playlist",
+              "--no-part",
+              "--no-cache-dir",
+              "--quiet",
+              "--no-warnings",
+              ...extractorArgs,
+              ...(strat.usePot ? pot.extractorArgs : []),
+              ...(strat.useCookies && cookieCopy.path
+                ? strat.client === "web"
+                  ? ["--cookies", cookieCopy.path, "--user-agent", CHROME_UA]
+                  : ["--cookies", cookieCopy.path]
+                : []),
+              ...JS_RUNTIME_ARGS,
+              ...(activeProxy ? ["--proxy", activeProxy] : []),
+              "-o", "-",
+              url,
+            ];
+
+            const proc = spawn(resolvedCmd.bin, [...resolvedCmd.prefixArgs, ...procArgs], {
+              env: {
+                ...YTDLP_ENV,
+                ...(resolvedCmd.extraPythonPath ? { PYTHONPATH: resolvedCmd.extraPythonPath } : {}),
+              },
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+
+            const onAbort = () => {
+              try { proc.kill("SIGTERM"); } catch { /* noop */ }
+            };
+            signal?.addEventListener("abort", onAbort, { once: true });
+
+            try {
+              const exitPromise = new Promise<number>((resolve, reject) => {
+                let errTail = "";
+                proc.stderr.on("data", (d: Buffer) => {
+                  errTail = (errTail + d.toString("utf8")).slice(-500);
+                });
+                proc.on("error", reject);
+                proc.on("close", (code) => {
+                  if (code === 0) resolve(0);
+                  else reject(new Error(errTail || `yt-dlp pipe exited with code ${code}`));
+                });
+              });
+
+              const uploadPromise = uploadStreamToCloudStorage(jobId, proc.stdout, {
+                filename: `job-${jobId}.mp4`,
+                contentType: "video/mp4",
+                signal,
+                onBytes: (bytes) => {
+                  const pct =
+                    approxTotalBytes > 0
+                      ? Math.min(99, Math.floor((bytes / approxTotalBytes) * 100))
+                      : 50;
+                  onProgress?.(pct, bytes);
+                },
+              });
+
+              const [, upload] = await Promise.all([exitPromise, uploadPromise]);
+              if (upload.bytes > 10_000) {
+                return { streamed: true, upload };
+              }
+            } catch (pipeErr) {
+              try { proc.kill("SIGKILL"); } catch { /* noop */ }
+              if (signal?.aborted) throw pipeErr;
+              logger.warn({ jobId, err: pipeErr }, "Direct yt-dlp cloud pipe attempt failed, trying fallback");
+            } finally {
+              signal?.removeEventListener("abort", onAbort);
+            }
+          }
+
+          // Case 2: Dual track (video + audio) — mux with ffmpeg fragmented MP4 directly to stdout
+          if (reqFmts.length >= 2) {
+            const vUrl = reqFmts[0]?.url;
+            const aUrl = reqFmts[1]?.url;
+            if (!vUrl || !aUrl || !isSafeHttpStreamUrl(vUrl) || !isSafeHttpStreamUrl(aUrl)) {
+              continue;
+            }
+            if (activeProxy && !/^https?:\/\//i.test(activeProxy)) {
+              // SOCKS proxy cannot be passed via ffmpeg -http_proxy cleanly; skip to disk fallback
+              continue;
+            }
+
+            const ffArgs = buildDirectFfmpegPipeArgs({
+              videoUrl: vUrl,
+              audioUrl: aUrl,
+              videoHeaders: formatFfmpegHeaders(reqFmts[0]?.http_headers),
+              audioHeaders: formatFfmpegHeaders(reqFmts[1]?.http_headers),
+              httpProxy: activeProxy,
+              isMp4: true,
+            });
+
+            const ffProc = spawn("ffmpeg", ffArgs, {
+              stdio: ["ignore", "pipe", "pipe"],
+            });
+
+            const onAbort = () => {
+              try { ffProc.kill("SIGTERM"); } catch { /* noop */ }
+            };
+            signal?.addEventListener("abort", onAbort, { once: true });
+
+            try {
+              const exitPromise = new Promise<number>((resolve, reject) => {
+                let errTail = "";
+                ffProc.stderr.on("data", (d: Buffer) => {
+                  errTail = (errTail + d.toString("utf8")).slice(-500);
+                });
+                ffProc.on("error", reject);
+                ffProc.on("close", (code) => {
+                  if (code === 0) resolve(0);
+                  else reject(new Error(errTail || `ffmpeg pipe exited with code ${code}`));
+                });
+              });
+
+              const uploadPromise = uploadStreamToCloudStorage(jobId, ffProc.stdout, {
+                filename: `job-${jobId}.mp4`,
+                contentType: "video/mp4",
+                signal,
+                onBytes: (bytes) => {
+                  const pct =
+                    approxTotalBytes > 0
+                      ? Math.min(99, Math.floor((bytes / approxTotalBytes) * 100))
+                      : 50;
+                  onProgress?.(pct, bytes);
+                },
+              });
+
+              const [, upload] = await Promise.all([exitPromise, uploadPromise]);
+              if (upload.bytes > 10_000) {
+                return { streamed: true, upload };
+              }
+            } catch (ffErr) {
+              try { ffProc.kill("SIGKILL"); } catch { /* noop */ }
+              if (signal?.aborted) throw ffErr;
+              logger.warn({ jobId, err: ffErr }, "Direct ffmpeg fragmented cloud pipe failed, trying fallback");
+            } finally {
+              signal?.removeEventListener("abort", onAbort);
+            }
+          }
+        }
+      }
+    }
+
+    return { streamed: false, reason: "Direct cloud pipe unavailable for this stream; using temp disk fallback." };
   } finally {
     cookieCopy.cleanup();
   }

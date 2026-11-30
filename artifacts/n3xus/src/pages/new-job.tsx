@@ -9,7 +9,7 @@ import { Card } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { useState, useCallback, useRef, useMemo } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import {
   Play,
   Youtube,
@@ -27,6 +27,7 @@ import {
   ListPlus,
   BookmarkPlus,
   Sparkles,
+  Cloud,
 } from "lucide-react";
 import {
   BUILTIN_NORMAL_PRESETS,
@@ -215,6 +216,28 @@ export default function NewJob() {
   const previewTimers = useRef<Record<number, ReturnType<typeof setTimeout>>>({});
   const queryClient = useQueryClient();
   const createJob = useCreateJob();
+  const [cloudRuntime, setCloudRuntime] = useState<{
+    cloudStorageLabel: string | null;
+    cloudStorageOffload: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch(`${BASE}/api/jobs/runtime`, { credentials: "include" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (active && d) {
+          setCloudRuntime({
+            cloudStorageLabel: d.cloudStorageLabel ?? null,
+            cloudStorageOffload: Boolean(d.cloudStorageOffload),
+          });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const { data: existingJobsRaw } = useListJobs({ limit: 100 });
   const existingJobsByUrl = useMemo(() => {
@@ -1183,6 +1206,16 @@ export default function NewJob() {
                   Direct · No FFmpeg / Cut
                 </span>
               </div>
+              {quality !== "none" && cloudRuntime?.cloudStorageOffload && cloudRuntime?.cloudStorageLabel && (
+                <div className="py-2.5 flex items-center justify-between gap-2">
+                  <span className="text-muted-foreground flex items-center gap-1">
+                    <Cloud className="w-3.5 h-3.5 text-emerald-400" /> Storage
+                  </span>
+                  <span className="font-mono text-xs font-medium text-emerald-400 text-right">
+                    {cloudRuntime.cloudStorageLabel} · 0 MB Disk Pipe
+                  </span>
+                </div>
+              )}
               <div className="py-2.5 flex items-center justify-between gap-2">
                 <span className="text-muted-foreground">Metadata</span>
                 <span className="font-mono text-xs font-medium text-foreground">

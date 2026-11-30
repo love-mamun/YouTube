@@ -3,6 +3,7 @@ import { db, appConfigTable } from "@workspace/db";
 import {
   S3Client,
   HeadBucketCommand,
+  HeadObjectCommand,
   PutObjectCommand,
   GetObjectCommand,
   DeleteObjectCommand,
@@ -11,7 +12,7 @@ import { Upload } from "@aws-sdk/lib-storage";
 import { google } from "googleapis";
 import { createReadStream, createWriteStream, statSync } from "fs";
 import { pipeline } from "stream/promises";
-import { Readable } from "stream";
+import { PassThrough, Readable } from "stream";
 import * as net from "net";
 import * as path from "path";
 import { getConfig } from "./app-config";
@@ -928,4 +929,184 @@ export async function deleteCloudVideoObject(provider: string, key: string): Pro
     const drive = await getDriveClient(cfg);
     await drive.files.delete({ fileId: key, supportsAllDrives: true });
   }
+}
+
+export async function uploadStreamToCloudStorage(
+  jobId: number,
+  inputStream: Readable,
+  opts?: {
+    filename?: string;
+    contentType?: string;
+    signal?: AbortSignal;
+    onBytes?: (totalBytes: number) => void;
+  }
+): Promise<CloudUploadResult> {
+  const cfg = await getCloudStorageConfig();
+  if (cfg.provider === "none") {
+    throw new Error("Cloud storage provider is set to Local Only.");
+  }
+
+  const filename = opts?.filename || `job-${jobId}.mp4`;
+  const contentType = opts?.contentType || "video/mp4";
+
+  let totalBytes = 0;
+  let lastReported = 0;
+  const meter = new PassThrough();
+  inputStream.on("data", (chunk: Buffer) => {
+    totalBytes += chunk.length;
+    if (opts?.onBytes && totalBytes - lastReported >= 1024 * 1024) {
+      lastReported = totalBytes;
+      opts.onBytes(totalBytes);
+    }
+  });
+  inputStream.on("error", (err) => {
+    if (!meter.destroyed) meter.destroy(err);
+  });
+  inputStream.pipe(meter);
+
+  if (cfg.provider === "r2" || cfg.provider === "s3") {
+    const client = buildS3Client(cfg);
+    const key = buildCloudObjectKey(cfg.prefix, jobId, filename);
+    const upload = new Upload({
+      client,
+      params: {
+        Bucket: cfg.bucket,
+        Key: key,
+        Body: meter,
+        ContentType: contentType,
+      },
+      // Low-RAM streaming bounds: 10 MB parts, 1 concurrent part
+      partSize: 10 * 1024 * 1024,
+      queueSize: 1,
+      leavePartsOnError: false,
+    });
+
+    if (opts?.signal) {
+      if (opts.signal.aborted) {
+        meter.destroy(new Error("[CANCELLED] Stopped by user"));
+        throw new Error("[CANCELLED] Stopped by user");
+      }
+      const onAbort = () => {
+        meter.destroy(new Error("[CANCELLED] Stopped by user"));
+        void upload.abort().catch(() => {});
+      };
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+      try {
+        await upload.done();
+      } finally {
+        opts.signal.removeEventListener("abort", onAbort);
+      }
+    } else {
+      await upload.done();
+    }
+
+    opts?.onBytes?.(totalBytes);
+    const endpointClean = cfg.endpoint.replace(/\/+$/, "");
+    const url = `${endpointClean}/${cfg.bucket}/${key}`;
+    logger.info({ jobId, provider: cfg.provider, key, bytes: totalBytes }, "Streamed video directly to S3/R2 cloud storage");
+    return { provider: cfg.provider, key, url, bytes: totalBytes };
+  }
+
+  // Google Drive direct stream upload (zero local disk)
+  const drive = await getDriveClient(cfg);
+  const res = await drive.files.create(
+    {
+      requestBody: {
+        name: `n3xus-job-${jobId}-${filename}`,
+        ...(cfg.gdriveFolderId ? { parents: [cfg.gdriveFolderId] } : {}),
+      },
+      media: {
+        mimeType: contentType,
+        body: meter,
+      },
+      supportsAllDrives: true,
+      fields: "id, name, size, webViewLink",
+    },
+    opts?.signal ? { signal: opts.signal } : undefined
+  );
+
+  const fileId = res.data.id;
+  if (!fileId) {
+    throw new Error("Google Drive direct stream upload succeeded without returning a file ID.");
+  }
+  const reportedSize = res.data.size ? Number(res.data.size) : totalBytes;
+  const finalBytes = !Number.isNaN(reportedSize) && reportedSize > 0 ? reportedSize : totalBytes;
+  opts?.onBytes?.(finalBytes);
+  const webUrl = res.data.webViewLink ?? `https://drive.google.com/file/d/${fileId}/view`;
+  logger.info({ jobId, provider: "gdrive", fileId, bytes: finalBytes }, "Streamed video directly to Google Drive");
+  return { provider: "gdrive", key: fileId, url: webUrl, bytes: finalBytes };
+}
+
+export async function getCloudVideoSize(
+  provider: string,
+  key: string
+): Promise<number | null> {
+  const cfg = await getCloudStorageConfig();
+
+  if (provider === "r2" || provider === "s3") {
+    const client = buildS3Client({ ...cfg, provider: provider as "r2" | "s3" });
+    const head = await client.send(new HeadObjectCommand({ Bucket: cfg.bucket, Key: key }));
+    return typeof head.ContentLength === "number" && head.ContentLength > 0
+      ? head.ContentLength
+      : null;
+  }
+
+  if (provider === "gdrive") {
+    const drive = await getDriveClient(cfg);
+    const meta = await drive.files.get({
+      fileId: key,
+      supportsAllDrives: true,
+      fields: "size",
+    });
+    const sz = meta.data.size ? Number(meta.data.size) : NaN;
+    return !Number.isNaN(sz) && sz > 0 ? sz : null;
+  }
+
+  return null;
+}
+
+export async function readCloudVideoRange(
+  provider: string,
+  key: string,
+  start: number,
+  endInclusive: number,
+  signal?: AbortSignal
+): Promise<Buffer> {
+  const cfg = await getCloudStorageConfig();
+  const rangeHeader = `bytes=${start}-${endInclusive}`;
+
+  if (provider === "r2" || provider === "s3") {
+    const client = buildS3Client({ ...cfg, provider: provider as "r2" | "s3" });
+    const obj = await client.send(
+      new GetObjectCommand({ Bucket: cfg.bucket, Key: key, Range: rangeHeader }),
+      signal ? { abortSignal: signal } : undefined
+    );
+    if (!obj.Body) {
+      throw new Error(`Empty range response from cloud object "${key}"`);
+    }
+    const stream =
+      obj.Body instanceof Readable
+        ? obj.Body
+        : Readable.from(obj.Body as AsyncIterable<Uint8Array>);
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  }
+
+  if (provider === "gdrive") {
+    const drive = await getDriveClient(cfg);
+    const res = await drive.files.get(
+      { fileId: key, alt: "media", supportsAllDrives: true },
+      {
+        responseType: "arraybuffer",
+        headers: { Range: rangeHeader },
+        ...(signal ? { signal } : {}),
+      }
+    );
+    return Buffer.from(res.data as ArrayBuffer);
+  }
+
+  throw new Error(`Unsupported cloud storage provider: ${provider}`);
 }

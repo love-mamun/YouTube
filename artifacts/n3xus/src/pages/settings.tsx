@@ -3451,6 +3451,10 @@ export default function Settings() {
               )}
             </div>
 
+            <p className="text-xs text-muted-foreground">
+              Includes YouTube Upload and <strong className="text-foreground">Live Studio</strong> broadcast permissions. If an older channel cannot create live streams, click Connect Another Channel to refresh scopes.
+            </p>
+
             {ytChannels.length === 0 && (
               <div>
                 <button

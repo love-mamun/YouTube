@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildDirectFfmpegPipeArgs,
   buildDownloadFormatPlan,
   buildExtractorArgsForStrategy,
+  formatFfmpegHeaders,
   normalizeVideoUrlKey,
   parsePlaylistJson,
   rankAndFilterHealthyProxies,
@@ -548,6 +550,27 @@ test("validateAndNormalizeVideoStorePath accepts valid data mounts and blocks re
   assert.equal(validateAndNormalizeVideoStorePath("/").ok, false);
 });
 
+test("formatFfmpegHeaders and buildDirectFfmpegPipeArgs prepare fragmented zero-disk streams cleanly", () => {
+  const formatted = formatFfmpegHeaders({
+    "User-Agent": "Mozilla/5.0\r\nInjected: bad",
+    Referer: "https://www.youtube.com/",
+  });
+  assert.ok(formatted);
+  assert.match(formatted!, /User-Agent: Mozilla\/5\.0/);
+  assert.match(formatted!, /Referer: https:\/\/www\.youtube\.com\//);
+  assert.equal(formatted!.endsWith("\r\n"), true);
 
+  const args = buildDirectFfmpegPipeArgs({
+    videoUrl: "https://video.example.com/v",
+    audioUrl: "https://audio.example.com/a",
+    videoHeaders: formatted,
+    audioHeaders: formatted,
+    httpProxy: "http://proxy.example.com:8080",
+    isMp4: true,
+  });
 
-
+  assert.ok(args.includes("-http_proxy"));
+  assert.ok(args.includes("-movflags"));
+  assert.ok(args.includes("frag_keyframe+empty_moov+default_base_moof"));
+  assert.equal(args[args.length - 1], "pipe:1");
+});

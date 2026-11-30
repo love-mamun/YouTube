@@ -5,11 +5,16 @@ import { existsSync, statSync } from "fs";
 import { unlink } from "fs/promises";
 import * as path from "path";
 import { getVideoStoreDir } from "./ytdlp-config";
-import { downloadCloudVideoToTempFile } from "./cloud-storage";
+import {
+  downloadCloudVideoToTempFile,
+  getCloudVideoSize,
+  readCloudVideoRange,
+} from "./cloud-storage";
 
 const FB_VIDEO_API = "https://graph-video.facebook.com/v19.0";
 const FB_API = "https://graph.facebook.com/v19.0";
-const CHUNK_SIZE = 50 * 1024 * 1024; // 50 MB chunks for resumable upload
+const CHUNK_SIZE = 50 * 1024 * 1024; // 50 MB chunks for local disk resumable upload
+const CLOUD_CHUNK_SIZE = 16 * 1024 * 1024; // 16 MB bounded RAM chunks for zero-disk cloud upload
 
 async function getFacebookPageToken(channelId?: number | null): Promise<{ token: string; pageId: string; pageName: string }> {
   let channel = null;
@@ -166,6 +171,74 @@ async function uploadResumable(
   return idData.data?.[0]?.id ?? finishData.video_id ?? upload_session_id;
 }
 
+async function uploadResumableFromCloud(
+  pageId: string,
+  pageToken: string,
+  provider: string,
+  cloudKey: string,
+  fileSize: number,
+  title: string,
+  description: string
+): Promise<string> {
+  logger.info({ pageId, provider, cloudKey, fileSize }, "Facebook zero-disk cloud resumable upload starting");
+
+  const startForm = new globalThis.FormData();
+  startForm.append("access_token", pageToken);
+  startForm.append("upload_phase", "start");
+  startForm.append("file_size", String(fileSize));
+
+  const startRes = await fetch(`${FB_VIDEO_API}/${pageId}/videos`, { method: "POST", body: startForm });
+  if (!startRes.ok) throw new Error(`Facebook upload start failed: ${await startRes.text()}`);
+  const startData = (await startRes.json()) as { upload_session_id: string; start_offset: string; end_offset: string };
+  const { upload_session_id } = startData;
+  let startOffset = parseInt(startData.start_offset, 10);
+
+  while (startOffset < fileSize) {
+    const serverEnd = parseInt(startData.end_offset, 10);
+    const maxStep = !Number.isNaN(serverEnd) && serverEnd > startOffset
+      ? Math.min(CLOUD_CHUNK_SIZE, serverEnd - startOffset)
+      : CLOUD_CHUNK_SIZE;
+    const chunkBytes = Math.min(maxStep, fileSize - startOffset);
+    const endInclusive = startOffset + chunkBytes - 1;
+
+    const chunkBuf = await readCloudVideoRange(provider, cloudKey, startOffset, endInclusive);
+    const chunkForm = new globalThis.FormData();
+    chunkForm.append("access_token", pageToken);
+    chunkForm.append("upload_phase", "transfer");
+    chunkForm.append("upload_session_id", upload_session_id);
+    chunkForm.append("start_offset", String(startOffset));
+    chunkForm.append("video_file_chunk", new globalThis.Blob([new Uint8Array(chunkBuf)], { type: "video/mp4" }), "chunk.mp4");
+
+    const chunkRes = await fetch(`${FB_VIDEO_API}/${pageId}/videos`, { method: "POST", body: chunkForm });
+    if (!chunkRes.ok) throw new Error(`Facebook cloud chunk upload failed at offset ${startOffset}: ${await chunkRes.text()}`);
+    const chunkData = (await chunkRes.json()) as { start_offset: string; end_offset: string };
+    startOffset = parseInt(chunkData.start_offset, 10);
+
+    const pct = Math.floor((startOffset / fileSize) * 100);
+    logger.info({ upload_session_id, pct, provider }, "Facebook cloud range chunk transferred (0 MB local disk)");
+  }
+
+  const finishForm = new globalThis.FormData();
+  finishForm.append("access_token", pageToken);
+  finishForm.append("upload_phase", "finish");
+  finishForm.append("upload_session_id", upload_session_id);
+  finishForm.append("title", title.slice(0, 255));
+  finishForm.append("description", description.slice(0, 10000));
+  finishForm.append("published", "true");
+
+  const finishRes = await fetch(`${FB_VIDEO_API}/${pageId}/videos`, { method: "POST", body: finishForm });
+  if (!finishRes.ok) throw new Error(`Facebook cloud upload finish failed: ${await finishRes.text()}`);
+  const finishData = (await finishRes.json()) as { success?: boolean; video_id?: string };
+
+  if (!finishData.success && !finishData.video_id) {
+    throw new Error(`Facebook upload finish returned unexpected response: ${JSON.stringify(finishData)}`);
+  }
+
+  const idRes = await fetch(`${FB_API}/${pageId}/videos?upload_session_id=${upload_session_id}&access_token=${pageToken}`);
+  const idData = (await idRes.json()) as { data?: Array<{ id: string }> };
+  return idData.data?.[0]?.id ?? finishData.video_id ?? upload_session_id;
+}
+
 export async function publishToFacebook(jobId: number): Promise<{ videoId: string; url: string }> {
   const [job] = await db
     .select()
@@ -181,7 +254,26 @@ export async function publishToFacebook(jobId: number): Promise<{ videoId: strin
   const tagsLine = job.tags ? `\n\nTags: ${job.tags}` : "";
   const description = `${job.description ?? ""}${hashtagsBlock}${tagsLine}`.slice(0, 10000);
 
-  // Decide which file to upload (local disk first, then cloud storage)
+  // Zero-disk fast path: stream directly from Cloud Storage via 16 MB byte ranges
+  if (!(job.videoPath && existsSync(job.videoPath)) && job.cloudStorageProvider && job.cloudStorageKey) {
+    const cloudSize = await getCloudVideoSize(job.cloudStorageProvider, job.cloudStorageKey).catch(() => null);
+    if (cloudSize && cloudSize > 0) {
+      const videoId = await uploadResumableFromCloud(
+        pageId,
+        pageToken,
+        job.cloudStorageProvider,
+        job.cloudStorageKey,
+        cloudSize,
+        title,
+        description
+      );
+      const url = `https://www.facebook.com/${pageId}/videos/${videoId}`;
+      logger.info({ jobId, videoId, url, pageName, provider: job.cloudStorageProvider }, "Facebook zero-disk cloud upload complete");
+      return { videoId, url };
+    }
+  }
+
+  // Fallback path: local file or temp download from cloud storage
   let tempCloudPath: string | null = null;
   try {
     let resolvedPath: string;

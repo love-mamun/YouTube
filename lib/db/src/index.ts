@@ -505,6 +505,33 @@ const SCHEMA_STATEMENTS = [
     updated_at TIMESTAMP NOT NULL DEFAULT NOW()
   );`,
   `CREATE UNIQUE INDEX IF NOT EXISTS app_config_key_unique ON app_config (key);`,
+  `CREATE TABLE IF NOT EXISTS live_broadcasts (
+    id SERIAL PRIMARY KEY,
+    channel_id INTEGER,
+    youtube_broadcast_id TEXT,
+    youtube_stream_id TEXT,
+    title TEXT NOT NULL,
+    description TEXT,
+    privacy_status TEXT NOT NULL DEFAULT 'unlisted',
+    latency_preference TEXT NOT NULL DEFAULT 'normal',
+    enable_dvr BOOLEAN NOT NULL DEFAULT TRUE,
+    made_for_kids BOOLEAN NOT NULL DEFAULT FALSE,
+    scheduled_start_at TEXT,
+    rtmp_url TEXT,
+    stream_key TEXT,
+    source_mode TEXT NOT NULL DEFAULT 'external',
+    source_job_id INTEGER,
+    source_url TEXT,
+    loop_stream BOOLEAN NOT NULL DEFAULT FALSE,
+    ffmpeg_mode TEXT NOT NULL DEFAULT 'copy',
+    status TEXT NOT NULL DEFAULT 'ready',
+    feeder_status TEXT NOT NULL DEFAULT 'idle',
+    started_at TIMESTAMP,
+    ended_at TIMESTAMP,
+    error_message TEXT,
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+  );`,
 ];
 
 let pool: pg.Pool | null = null;

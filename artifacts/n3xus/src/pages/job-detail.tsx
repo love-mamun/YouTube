@@ -587,6 +587,28 @@ export default function JobDetail() {
             </p>
           )}
 
+          {(() => {
+            const extJob = job as typeof job & {
+              cloudStorageProvider?: string | null;
+              videoPath?: string | null;
+            };
+            if (!extJob.cloudStorageProvider || extJob.videoPath) return null;
+            const label =
+              extJob.cloudStorageProvider === "r2"
+                ? "Cloudflare R2"
+                : extJob.cloudStorageProvider === "s3"
+                ? "S3 Bucket"
+                : extJob.cloudStorageProvider === "gdrive"
+                ? "Google Drive"
+                : "Cloud Storage";
+            return (
+              <p className="text-xs font-mono text-emerald-400 flex items-center gap-1.5 pt-0.5">
+                <Cloud className="w-3.5 h-3.5 shrink-0" />
+                Zero-disk mode · Streamed directly to {label} (0 MB local temp used)
+              </p>
+            );
+          })()}
+
           {job.errorMessage &&
             (() => {
               const diag = parseJobErrorDiagnostic(job.errorMessage);

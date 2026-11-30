@@ -13,6 +13,7 @@ import settingsRouter from "./settings";
 import youtubeApiRouter from "./youtube-api";
 import authRouter from "./auth";
 import proxyScraperRouter from "./proxy-scraper";
+import liveRouter from "./live";
 import { requireSettingsAuth } from "../middlewares/auth";
 
 const router: IRouter = Router();
@@ -30,6 +31,7 @@ router.use(requireSettingsAuth, settingsRouter);
 router.use(requireSettingsAuth, youtubeApiRouter);
 router.use(requireSettingsAuth, tokensRouter);
 router.use(requireSettingsAuth, channelsRouter);
+router.use(requireSettingsAuth, liveRouter);
 
 // Job-related routes — protected but separate so publish flows work
 router.use(requireSettingsAuth, jobsRouter);

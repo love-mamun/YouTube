@@ -10,6 +10,7 @@ import { logger } from "./logger";
 import {
   fetchYtDlpMetadataShared,
   downloadVideoWithResilience,
+  streamVideoToCloudDirect,
   type YtDlpMeta,
 } from "./ytdlp-downloader";
 import { generateAiContent } from "./ai-content";
@@ -26,6 +27,8 @@ import {
 import {
   deleteCloudVideoObject,
   getCloudStorageConfig,
+  getGDriveOAuthTokens,
+  isCloudStorageReady,
   uploadLocalFileToCloudStorage,
 } from "./cloud-storage";
 
@@ -979,122 +982,185 @@ export async function startVideoProcessing(
       const storeDir = getVideoStoreDir();
       if (!existsSync(storeDir)) mkdirSync(storeDir, { recursive: true });
 
-      const reclaimRes = await reclaimTempSpaceIfNeeded(900, jobId);
-      const availableMB = reclaimRes.availableMB ?? getDiskSpaceInfo(storeDir).availableMB;
-      const estimatedSourceMB = estimateYtDlpSizeMB(meta, effectiveQuality);
-      const diskPlan = planQualityForDiskSpace({
-        requestedQuality: effectiveQuality,
-        needsFfmpeg: needsFFmpegPipeline,
-        availableMB,
-        estimatedSourceMB,
-      });
+      let streamedDirectToCloud = false;
+      if (!skipDownload && !needsFFmpegPipeline) {
+        const [cloudCfg, gdriveOAuth] = await Promise.all([
+          getCloudStorageConfig().catch(() => null),
+          getGDriveOAuthTokens().catch(() => null),
+        ]);
+        if (
+          cloudCfg &&
+          cloudCfg.provider !== "none" &&
+          isCloudStorageReady(cloudCfg, gdriveOAuth) &&
+          cloudCfg.offloadAfterProcess
+        ) {
+          await updateJob(jobId, { status: "downloading", progress: 20 });
+          logger.info(
+            { jobId, provider: cloudCfg.provider, quality: effectiveQuality },
+            "Attempting zero-disk direct cloud stream download (bypassing 2 GB local disk limit)"
+          );
+          let lastPipePct = 20;
+          let lastPipeWriteAt = 0;
+          const directRes = await streamVideoToCloudDirect({
+            jobId,
+            url: videoUrl,
+            quality: effectiveQuality,
+            codec: jobCodec,
+            signal: jobAbort.signal,
+            onProgress: (pct) => {
+              const mapped = Math.min(74, 20 + Math.floor(pct * 0.54));
+              const now = Date.now();
+              if (mapped > lastPipePct && (now - lastPipeWriteAt >= 1200 || mapped - lastPipePct >= 2)) {
+                lastPipePct = mapped;
+                lastPipeWriteAt = now;
+                void updateJob(jobId, { progress: mapped }).catch(() => {});
+              }
+            },
+          });
 
-      if (diskPlan.downgradedFrom4K && diskPlan.effectiveQuality) {
-        effectiveQuality = diskPlan.effectiveQuality;
-        logger.warn(
-          { jobId, availableMB, estimatedSourceMB, reason: diskPlan.reason },
-          "Auto-downgraded 4K mission to 1080p to fit free temp storage"
-        );
-        await updateJob(jobId, { quality: effectiveQuality });
-      }
-
-      const rawPath = existingRawPath ?? path.join(storeDir, `job-${jobId}-raw.mp4`);
-
-      if (skipDownload && existsSync(rawPath)) {
-        logger.info({ jobId, rawPath }, "Skipping download — raw file already exists");
-        await updateJob(jobId, { progress: 43 });
-      } else {
-        await updateJob(jobId, { status: "downloading", progress: 20 });
-        logger.info(
-          { jobId, quality: effectiveQuality, maxFilesizeMB: diskPlan.maxFilesizeMB, availableMB },
-          "Starting full video download"
-        );
-
-        let lastDlProgress = 20;
-        let lastDlWriteAt = 0;
-
-        await downloadVideo(
-          videoUrl,
-          effectiveQuality!,
-          rawPath,
-          (pct) => {
-            const progress = Math.min(42, 20 + Math.floor(pct * 0.22));
-            const now = Date.now();
-            if (progress > lastDlProgress && (now - lastDlWriteAt >= 1200 || progress - lastDlProgress >= 2)) {
-              lastDlProgress = progress;
-              lastDlWriteAt = now;
-              void updateJob(jobId, { progress }).catch(() => {});
-            }
-          },
-          jobCodec,
-          jobAbort.signal,
-          diskPlan.maxFilesizeMB
-        );
-
-        logger.info({ jobId }, "Download complete");
-        await updateJob(jobId, { progress: 43 });
-      }
-
-      if (needsFFmpegPipeline) {
-        // ── Stage 3: FFmpeg pipeline (4K / short-form transform) ─────────────
-        await updateJob(jobId, { status: "processing", progress: 45 });
-        logger.info({ jobId, quality: effectiveQuality }, "Starting FFmpeg pipeline");
-
-        const outPath = path.join(storeDir, `job-${jobId}-processed.mp4`);
-        const watermark = await getWatermarkText();
-        const mediaInfo = await probeMediaInfo(rawPath);
-        const durationSecs = meta.duration ?? mediaInfo.durationSecs;
-        let lastFfProgress = 45;
-        let lastFfWriteAt = 0;
-
-        await processWithFFmpegPipeline(
-          rawPath,
-          outPath,
-          watermark,
-          effectiveQuality!,
-          durationSecs,
-          async (pct) => {
-            // Map FFmpeg % (0–100) to overall progress range 45–72%
-            const progress = Math.min(72, 45 + Math.floor(pct * 0.27));
-            const now = Date.now();
-            if (progress > lastFfProgress && (now - lastFfWriteAt >= 1200 || progress - lastFfProgress >= 2)) {
-              lastFfProgress = progress;
-              lastFfWriteAt = now;
-              await updateJob(jobId, { progress }).catch(() => {});
-            }
-          },
-          jobId,
-          jobAbort.signal,
-          mediaInfo.isPortrait,
-          {
-            aspectMode: jobRow0?.aspectMode ?? "source",
-            clipStartSecs: jobRow0?.clipStartSecs ?? null,
-            clipMaxSecs: jobRow0?.clipMaxSecs ?? null,
-            audioNormalize: jobRow0?.audioNormalize ?? null,
-            applyCopyrightSuite: jobRow0?.missionType === "4k",
+          if (directRes.streamed) {
+            streamedDirectToCloud = true;
+            processedVideoPath = null;
+            await updateJob(jobId, {
+              videoPath: null,
+              cloudStorageProvider: directRes.upload.provider,
+              cloudStorageKey: directRes.upload.key,
+              cloudStorageUrl: directRes.upload.url,
+              progress: 76,
+            });
+            logger.info(
+              {
+                jobId,
+                provider: directRes.upload.provider,
+                key: directRes.upload.key,
+                bytes: directRes.upload.bytes,
+              },
+              "Zero-disk direct cloud stream completed (0 MB local disk used)"
+            );
+          } else {
+            logger.info({ jobId, reason: directRes.reason }, "Falling back to disk-guarded download");
           }
-        );
-
-        tryUnlink(rawPath);
-        processedVideoPath = outPath;
-        await updateJob(jobId, { videoPath: outPath, progress: 73 });
-        logger.info({ jobId, outPath, quality: effectiveQuality }, "FFmpeg pipeline complete");
-      } else {
-        // 360p–1080p without short-form transforms: publish downloaded file directly
-        processedVideoPath = rawPath;
-        await updateJob(jobId, { videoPath: rawPath, progress: 73 });
-        logger.info({ jobId, rawPath, quality: effectiveQuality }, "FFmpeg skipped — using raw download for publish");
+        }
       }
 
-      if (processedVideoPath) {
-        await updateJob(jobId, { progress: 76 });
-        const offloaded = await offloadProcessedFileIfConfigured(
-          jobId,
-          processedVideoPath,
-          jobAbort.signal
-        );
-        if (offloaded) {
-          processedVideoPath = null;
+      if (!streamedDirectToCloud) {
+        const reclaimRes = await reclaimTempSpaceIfNeeded(900, jobId);
+        const availableMB = reclaimRes.availableMB ?? getDiskSpaceInfo(storeDir).availableMB;
+        const estimatedSourceMB = estimateYtDlpSizeMB(meta, effectiveQuality);
+        const diskPlan = planQualityForDiskSpace({
+          requestedQuality: effectiveQuality,
+          needsFfmpeg: needsFFmpegPipeline,
+          availableMB,
+          estimatedSourceMB,
+        });
+
+        if (diskPlan.downgradedFrom4K && diskPlan.effectiveQuality) {
+          effectiveQuality = diskPlan.effectiveQuality;
+          logger.warn(
+            { jobId, availableMB, estimatedSourceMB, reason: diskPlan.reason },
+            "Auto-downgraded 4K mission to 1080p to fit free temp storage"
+          );
+          await updateJob(jobId, { quality: effectiveQuality });
+        }
+
+        const rawPath = existingRawPath ?? path.join(storeDir, `job-${jobId}-raw.mp4`);
+
+        if (skipDownload && existsSync(rawPath)) {
+          logger.info({ jobId, rawPath }, "Skipping download — raw file already exists");
+          await updateJob(jobId, { progress: 43 });
+        } else {
+          await updateJob(jobId, { status: "downloading", progress: 20 });
+          logger.info(
+            { jobId, quality: effectiveQuality, maxFilesizeMB: diskPlan.maxFilesizeMB, availableMB },
+            "Starting full video download"
+          );
+
+          let lastDlProgress = 20;
+          let lastDlWriteAt = 0;
+
+          await downloadVideo(
+            videoUrl,
+            effectiveQuality!,
+            rawPath,
+            (pct) => {
+              const progress = Math.min(42, 20 + Math.floor(pct * 0.22));
+              const now = Date.now();
+              if (progress > lastDlProgress && (now - lastDlWriteAt >= 1200 || progress - lastDlProgress >= 2)) {
+                lastDlProgress = progress;
+                lastDlWriteAt = now;
+                void updateJob(jobId, { progress }).catch(() => {});
+              }
+            },
+            jobCodec,
+            jobAbort.signal,
+            diskPlan.maxFilesizeMB
+          );
+
+          logger.info({ jobId }, "Download complete");
+          await updateJob(jobId, { progress: 43 });
+        }
+
+        if (needsFFmpegPipeline) {
+          // ── Stage 3: FFmpeg pipeline (4K / short-form transform) ─────────────
+          await updateJob(jobId, { status: "processing", progress: 45 });
+          logger.info({ jobId, quality: effectiveQuality }, "Starting FFmpeg pipeline");
+
+          const outPath = path.join(storeDir, `job-${jobId}-processed.mp4`);
+          const watermark = await getWatermarkText();
+          const mediaInfo = await probeMediaInfo(rawPath);
+          const durationSecs = meta.duration ?? mediaInfo.durationSecs;
+          let lastFfProgress = 45;
+          let lastFfWriteAt = 0;
+
+          await processWithFFmpegPipeline(
+            rawPath,
+            outPath,
+            watermark,
+            effectiveQuality!,
+            durationSecs,
+            async (pct) => {
+              // Map FFmpeg % (0–100) to overall progress range 45–72%
+              const progress = Math.min(72, 45 + Math.floor(pct * 0.27));
+              const now = Date.now();
+              if (progress > lastFfProgress && (now - lastFfWriteAt >= 1200 || progress - lastFfProgress >= 2)) {
+                lastFfProgress = progress;
+                lastFfWriteAt = now;
+                await updateJob(jobId, { progress }).catch(() => {});
+              }
+            },
+            jobId,
+            jobAbort.signal,
+            mediaInfo.isPortrait,
+            {
+              aspectMode: jobRow0?.aspectMode ?? "source",
+              clipStartSecs: jobRow0?.clipStartSecs ?? null,
+              clipMaxSecs: jobRow0?.clipMaxSecs ?? null,
+              audioNormalize: jobRow0?.audioNormalize ?? null,
+              applyCopyrightSuite: jobRow0?.missionType === "4k",
+            }
+          );
+
+          tryUnlink(rawPath);
+          processedVideoPath = outPath;
+          await updateJob(jobId, { videoPath: outPath, progress: 73 });
+          logger.info({ jobId, outPath, quality: effectiveQuality }, "FFmpeg pipeline complete");
+        } else {
+          // 360p–1080p without short-form transforms: publish downloaded file directly
+          processedVideoPath = rawPath;
+          await updateJob(jobId, { videoPath: rawPath, progress: 73 });
+          logger.info({ jobId, rawPath, quality: effectiveQuality }, "FFmpeg skipped — using raw download for publish");
+        }
+
+        if (processedVideoPath) {
+          await updateJob(jobId, { progress: 76 });
+          const offloaded = await offloadProcessedFileIfConfigured(
+            jobId,
+            processedVideoPath,
+            jobAbort.signal
+          );
+          if (offloaded) {
+            processedVideoPath = null;
+          }
         }
       }
 
