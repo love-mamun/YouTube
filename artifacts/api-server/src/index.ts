@@ -6,6 +6,7 @@ import { startScheduledPublishLoop } from "./lib/publish-scheduler";
 import { resumeStuckJobs } from "./lib/video-processor";
 import { seedSettingsPassword } from "./routes/auth";
 import { syncCookiesFromDb, syncVideoStoreDirFromDb } from "./lib/ytdlp-config";
+import { startRenderKeepAliveScheduler } from "./lib/render-keepalive";
 
 const rawPort = process.env["PORT"] || "3000";
 const port = Number(rawPort);
@@ -39,6 +40,9 @@ async function startServer() {
     logger.info({ port }, "Server listening");
     startCleanupScheduler();
     startScheduledPublishLoop();
+    startRenderKeepAliveScheduler().catch((err) =>
+      logger.error({ err }, "startRenderKeepAliveScheduler failed on startup")
+    );
     resumeStuckJobs().catch((err) =>
       logger.error({ err }, "resumeStuckJobs failed on startup")
     );

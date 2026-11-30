@@ -28,6 +28,15 @@ import {
   Cloud,
   Tv,
   Globe,
+  Camera,
+  Plus,
+  ArrowUp,
+  ArrowDown,
+  X,
+  MessageSquare,
+  Send,
+  Users,
+  ThumbsUp,
 } from "lucide-react";
 import {
   AuthLoadingState,
@@ -54,6 +63,14 @@ interface LiveSourceJob {
   status: string;
 }
 
+interface LivePlaylistItem {
+  id: string;
+  type: "cloud_job" | "url";
+  jobId?: number | null;
+  url?: string | null;
+  title?: string | null;
+}
+
 interface LiveFeederTelemetry {
   active: boolean;
   broadcastId: number | null;
@@ -61,6 +78,9 @@ interface LiveFeederTelemetry {
   bitrateKbps: number | null;
   timeText: string | null;
   loopCount: number;
+  currentTrackIndex: number | null;
+  totalTracks: number | null;
+  currentTrackTitle: string | null;
   startedAt: string | null;
 }
 
@@ -82,8 +102,13 @@ interface LiveBroadcastItem {
   sourceMode: "external" | "cloud_job" | "url";
   sourceJobId: number | null;
   sourceUrl: string | null;
+  playlistItems: LivePlaylistItem[];
   loopStream: boolean;
   ffmpegMode: "copy" | "transcode";
+  autoThumbnail: boolean;
+  thumbnailOffsetSecs: number;
+  thumbnailStatus: "none" | "pending" | "uploaded" | "error";
+  thumbnailDataUrl: string | null;
   status: "ready" | "testing" | "live" | "complete";
   feederStatus: "idle" | "starting" | "streaming" | "stopped" | "error";
   startedAt: string | null;
@@ -92,6 +117,29 @@ interface LiveBroadcastItem {
   createdAt: string;
   watchUrl: string | null;
   telemetry: LiveFeederTelemetry | null;
+}
+
+interface LiveChatMessageItem {
+  id: string;
+  authorName: string;
+  authorProfileImageUrl: string | null;
+  isOwner: boolean;
+  isModerator: boolean;
+  messageText: string;
+  publishedAt: string | null;
+}
+
+interface LiveMonitorSnapshot {
+  broadcastId: number;
+  youtubeBroadcastId: string | null;
+  status: string;
+  concurrentViewers: number | null;
+  likeCount: number | null;
+  activeLiveChatId: string | null;
+  pollingIntervalMillis: number;
+  chatMessages: LiveChatMessageItem[];
+  chatSupported: boolean;
+  note: string | null;
 }
 
 function getStatusAccent(status: LiveBroadcastItem["status"]) {
@@ -127,9 +175,12 @@ export default function LiveStream() {
   const [sourceMode, setSourceMode] = useState<"external" | "cloud_job" | "url">("external");
   const [sourceJobId, setSourceJobId] = useState<string>("");
   const [sourceUrl, setSourceUrl] = useState("");
+  const [playlistQueue, setPlaylistQueue] = useState<LivePlaylistItem[]>([]);
   const [loopStream, setLoopStream] = useState(false);
   const [ffmpegMode, setFfmpegMode] = useState<"copy" | "transcode">("copy");
   const [autoStartFeeder, setAutoStartFeeder] = useState(true);
+  const [autoThumbnail, setAutoThumbnail] = useState(true);
+  const [thumbnailOffsetSecs, setThumbnailOffsetSecs] = useState(10);
 
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -138,6 +189,14 @@ export default function LiveStream() {
   const [rowError, setRowError] = useState<Record<number, { message: string; needsReconnect?: boolean }>>({});
   const [revealedKeys, setRevealedKeys] = useState<Record<number, string>>({});
   const [copiedKeyId, setCopiedKeyId] = useState<string | null>(null);
+
+  // Live Monitor & Chat state
+  const [expandedMonitorIds, setExpandedMonitorIds] = useState<Record<number, boolean>>({});
+  const [monitorData, setMonitorData] = useState<Record<number, LiveMonitorSnapshot>>({});
+  const [monitorLoading, setMonitorLoading] = useState<Record<number, boolean>>({});
+  const [monitorError, setMonitorError] = useState<Record<number, string>>({});
+  const [chatDrafts, setChatDrafts] = useState<Record<number, string>>({});
+  const [chatSending, setChatSending] = useState<Record<number, boolean>>({});
 
   const loadWorkspace = useCallback(async () => {
     try {
@@ -202,12 +261,163 @@ export default function LiveStream() {
     return () => clearInterval(timer);
   }, [authed, locked, broadcasts, loadWorkspace]);
 
+  const fetchMonitorSnapshot = useCallback(async (broadcastId: number, silent = false) => {
+    if (!silent) {
+      setMonitorLoading((prev) => ({ ...prev, [broadcastId]: true }));
+    }
+    try {
+      const res = await fetch(`${BASE}/api/live/broadcasts/${broadcastId}/monitor`, {
+        credentials: "include",
+      });
+      const data = (await res.json().catch(() => ({}))) as LiveMonitorSnapshot & {
+        error?: string;
+      };
+      if (!res.ok) {
+        setMonitorError((prev) => ({
+          ...prev,
+          [broadcastId]: data.error || `Monitor unavailable (${res.status})`,
+        }));
+        return;
+      }
+      setMonitorData((prev) => ({ ...prev, [broadcastId]: data }));
+      setMonitorError((prev) => {
+        const next = { ...prev };
+        delete next[broadcastId];
+        return next;
+      });
+    } catch {
+      setMonitorError((prev) => ({
+        ...prev,
+        [broadcastId]: "Network error fetching live stats & chat.",
+      }));
+    } finally {
+      if (!silent) {
+        setMonitorLoading((prev) => ({ ...prev, [broadcastId]: false }));
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!authed || locked) return;
+    const openIds = Object.entries(expandedMonitorIds)
+      .filter(([, open]) => open)
+      .map(([id]) => parseInt(id, 10))
+      .filter((id) => !Number.isNaN(id));
+    if (openIds.length === 0) return;
+
+    const timer = setInterval(() => {
+      for (const id of openIds) {
+        void fetchMonitorSnapshot(id, true);
+      }
+    }, 10000);
+    return () => clearInterval(timer);
+  }, [authed, locked, expandedMonitorIds, fetchMonitorSnapshot]);
+
+  const handleToggleMonitor = (broadcastId: number) => {
+    const nextOpen = !expandedMonitorIds[broadcastId];
+    setExpandedMonitorIds((prev) => ({ ...prev, [broadcastId]: nextOpen }));
+    if (nextOpen) {
+      void fetchMonitorSnapshot(broadcastId, false);
+    }
+  };
+
+  const handleSendChatReply = async (broadcastId: number, e: React.FormEvent) => {
+    e.preventDefault();
+    const message = (chatDrafts[broadcastId] ?? "").trim();
+    if (!message || chatSending[broadcastId]) return;
+    setChatSending((prev) => ({ ...prev, [broadcastId]: true }));
+    try {
+      const res = await fetch(`${BASE}/api/live/broadcasts/${broadcastId}/chat`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message }),
+      });
+      const data = (await res.json().catch(() => ({}))) as LiveChatMessageItem & { error?: string };
+      if (!res.ok) {
+        setMonitorError((prev) => ({
+          ...prev,
+          [broadcastId]: data.error || `Failed to post message (${res.status})`,
+        }));
+        return;
+      }
+      setChatDrafts((prev) => ({ ...prev, [broadcastId]: "" }));
+      setMonitorData((prev) => {
+        const cur = prev[broadcastId];
+        if (!cur) return prev;
+        return {
+          ...prev,
+          [broadcastId]: {
+            ...cur,
+            chatMessages: [...cur.chatMessages.filter((m) => m.id !== data.id), data].slice(-60),
+          },
+        };
+      });
+    } finally {
+      setChatSending((prev) => ({ ...prev, [broadcastId]: false }));
+    }
+  };
+
+  const handleAddCloudToPlaylist = () => {
+    const parsedId = parseInt(sourceJobId, 10);
+    if (!parsedId) return;
+    const match = sources.find((s) => s.id === parsedId);
+    setPlaylistQueue((prev) => [
+      ...prev,
+      {
+        id: `cloud-${parsedId}-${Date.now()}`,
+        type: "cloud_job",
+        jobId: parsedId,
+        url: null,
+        title: match ? `#${match.id} · ${match.title}` : `Mission #${parsedId}`,
+      },
+    ]);
+  };
+
+  const handleAddUrlToPlaylist = () => {
+    const clean = sourceUrl.trim();
+    if (!clean) return;
+    setPlaylistQueue((prev) => [
+      ...prev,
+      {
+        id: `url-${Date.now()}-${prev.length + 1}`,
+        type: "url",
+        jobId: null,
+        url: clean,
+        title: clean,
+      },
+    ]);
+    setSourceUrl("");
+  };
+
+  const handleMovePlaylistItem = (index: number, delta: -1 | 1) => {
+    setPlaylistQueue((prev) => {
+      const target = index + delta;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(index, 1);
+      copy.splice(target, 0, moved);
+      return copy;
+    });
+  };
+
+  const handleRemovePlaylistItem = (id: string) => {
+    setPlaylistQueue((prev) => prev.filter((item) => item.id !== id));
+  };
+
   const handleCreateBroadcast = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim() || creating) return;
     setCreating(true);
     setFormError(null);
     setNeedsReconnect(false);
+
+    const effectivePlaylist =
+      sourceMode === "external"
+        ? null
+        : playlistQueue.length > 0
+        ? playlistQueue
+        : null;
 
     try {
       const res = await fetch(`${BASE}/api/live/broadcasts`, {
@@ -226,9 +436,12 @@ export default function LiveStream() {
           sourceMode,
           sourceJobId: sourceMode === "cloud_job" && sourceJobId ? parseInt(sourceJobId, 10) : null,
           sourceUrl: sourceMode === "url" ? sourceUrl.trim() : null,
+          playlistItems: effectivePlaylist,
           loopStream,
           ffmpegMode,
           autoStartFeeder: sourceMode !== "external" ? autoStartFeeder : false,
+          autoThumbnail: sourceMode !== "external" ? autoThumbnail : false,
+          thumbnailOffsetSecs,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -243,6 +456,7 @@ export default function LiveStream() {
       setTitle("");
       setDescription("");
       setSourceUrl("");
+      setPlaylistQueue([]);
       await loadWorkspace();
     } catch {
       setFormError("Network error while creating YouTube Live broadcast.");
@@ -549,45 +763,131 @@ export default function LiveStream() {
                   )}
 
                   {sourceMode === "cloud_job" && (
-                    <div className="space-y-1.5 pt-1">
+                    <div className="space-y-2 pt-1">
                       <Label className="text-xs font-medium text-muted-foreground">
-                        Select Processed / Cloud Mission
+                        Cloud / Processed Mission
                       </Label>
                       {sources.length === 0 ? (
                         <p className="text-xs text-muted-foreground">
                           No ready Cloud Storage or local mission videos found yet.
                         </p>
                       ) : (
-                        <select
-                          value={sourceJobId}
-                          onChange={(e) => setSourceJobId(e.target.value)}
-                          className="w-full min-h-[42px] rounded-md border border-border bg-muted/40 px-2.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                        >
-                          {sources.map((s) => (
-                            <option key={s.id} value={s.id}>
-                              #{s.id} · {s.title.slice(0, 42)} ({s.quality} · {s.storageType})
-                            </option>
-                          ))}
-                        </select>
+                        <div className="flex items-center gap-2">
+                          <select
+                            value={sourceJobId}
+                            onChange={(e) => setSourceJobId(e.target.value)}
+                            className="flex-1 min-w-0 min-h-[42px] rounded-md border border-border bg-muted/40 px-2.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                          >
+                            {sources.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                #{s.id} · {s.title.slice(0, 36)} ({s.quality} · {s.storageType})
+                              </option>
+                            ))}
+                          </select>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={handleAddCloudToPlaylist}
+                            disabled={!sourceJobId}
+                            className="min-h-[42px] px-3 text-xs gap-1 border-border whitespace-nowrap shrink-0"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            Queue
+                          </Button>
+                        </div>
                       )}
                     </div>
                   )}
 
                   {sourceMode === "url" && (
-                    <div className="space-y-1.5 pt-1">
+                    <div className="space-y-2 pt-1">
                       <Label className="text-xs font-medium text-muted-foreground">
                         Video Page or Stream URL
                       </Label>
-                      <Input
-                        value={sourceUrl}
-                        onChange={(e) => setSourceUrl(e.target.value)}
-                        placeholder="https://youtube.com/watch?v=... or https://cdn.example.com/stream.mp4"
-                        className="min-h-[42px] font-mono text-xs bg-muted/40 border-border"
-                        required
-                      />
+                      <div className="flex items-center gap-2">
+                        <Input
+                          value={sourceUrl}
+                          onChange={(e) => setSourceUrl(e.target.value)}
+                          placeholder="https://youtube.com/watch?v=... or https://cdn.example.com/stream.mp4"
+                          className="flex-1 min-w-0 min-h-[42px] font-mono text-xs bg-muted/40 border-border"
+                          required={playlistQueue.length === 0}
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={handleAddUrlToPlaylist}
+                          disabled={!sourceUrl.trim()}
+                          className="min-h-[42px] px-3 text-xs gap-1 border-border whitespace-nowrap shrink-0"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          Queue
+                        </Button>
+                      </div>
                       <p className="text-[11px] text-muted-foreground leading-relaxed">
-                        Supports YouTube/Facebook links (resolved via yt-dlp) as well as direct .mp4 and .m3u8 HLS feeds.
+                        Supports YouTube/Facebook links (resolved via yt-dlp) as well as direct .mp4 and .m3u8 HLS feeds. Click Queue to chain multiple videos into a 24/7 playlist.
                       </p>
+                    </div>
+                  )}
+
+                  {sourceMode !== "external" && playlistQueue.length > 0 && (
+                    <div className="space-y-1.5 pt-1 border-t border-border">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-medium text-foreground tabular-nums">
+                          24/7 Playlist Queue ({playlistQueue.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setPlaylistQueue([])}
+                          className="text-[11px] text-muted-foreground hover:text-foreground"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                      <div className="divide-y divide-border rounded-md border border-border bg-muted/20 max-h-40 overflow-y-auto">
+                        {playlistQueue.map((item, idx) => (
+                          <div
+                            key={item.id}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
+                          >
+                            <span className="font-mono text-muted-foreground tabular-nums shrink-0">
+                              {idx + 1}.
+                            </span>
+                            <span className="flex-1 min-w-0 truncate text-foreground">
+                              {item.title || item.url || `Mission #${item.jobId}`}
+                            </span>
+                            <div className="flex items-center gap-0.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleMovePlaylistItem(idx, -1)}
+                                disabled={idx === 0}
+                                aria-label="Move track up"
+                                className="p-1 text-muted-foreground hover:text-foreground disabled:opacity-30"
+                              >
+                                <ArrowUp className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleMovePlaylistItem(idx, 1)}
+                                disabled={idx === playlistQueue.length - 1}
+                                aria-label="Move track down"
+                                className="p-1 text-muted-foreground hover:text-foreground disabled:opacity-30"
+                              >
+                                <ArrowDown className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRemovePlaylistItem(item.id)}
+                                aria-label="Remove track"
+                                className="p-1 text-muted-foreground hover:text-destructive"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )}
 
@@ -621,6 +921,28 @@ export default function LiveStream() {
                           Auto-start video stream right after creating
                         </span>
                         <Switch checked={autoStartFeeder} onCheckedChange={setAutoStartFeeder} />
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 px-1 pt-1 border-t border-border/60">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <Switch checked={autoThumbnail} onCheckedChange={setAutoThumbnail} />
+                          <span className="text-xs text-muted-foreground truncate">
+                            Auto-capture thumbnail frame
+                          </span>
+                        </div>
+                        {autoThumbnail && (
+                          <select
+                            value={thumbnailOffsetSecs}
+                            onChange={(e) => setThumbnailOffsetSecs(parseInt(e.target.value, 10))}
+                            aria-label="Thumbnail capture timestamp"
+                            className="min-h-[34px] rounded-md border border-border bg-muted/40 px-2 text-xs text-foreground tabular-nums shrink-0"
+                          >
+                            <option value={5}>at 5s</option>
+                            <option value={10}>at 10s</option>
+                            <option value={30}>at 30s</option>
+                            <option value={60}>at 60s</option>
+                          </select>
+                        )}
                       </div>
                     </div>
                   )}
@@ -724,59 +1046,90 @@ export default function LiveStream() {
                     b.feederStatus === "starting" || b.feederStatus === "streaming";
                   const errInfo = rowError[b.id];
 
+                  const isMonitorOpen = Boolean(expandedMonitorIds[b.id]);
+                  const monitor = monitorData[b.id];
+                  const isMonitorBusy = Boolean(monitorLoading[b.id]);
+                  const monErr = monitorError[b.id];
+                  const trackCount = b.playlistItems?.length ?? 0;
+
                   return (
                     <div key={b.id} className="py-4 first:pt-1 last:pb-1 space-y-3">
-                      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2">
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                            <span
-                              className={`text-xs font-mono font-semibold tracking-wider ${accent.textClass}`}
-                            >
-                              {accent.label}
-                            </span>
-                            <span className="text-muted-foreground text-xs" aria-hidden="true">
-                              ·
-                            </span>
-                            <h3 className="text-sm font-medium text-foreground truncate">
-                              {b.title}
-                            </h3>
-                          </div>
+                      <div className="space-y-2.5">
+                        <div className="flex items-start gap-3 min-w-0">
+                          {b.sourceMode !== "external" && (
+                            <div className="w-28 sm:w-32 aspect-video rounded-md overflow-hidden bg-muted/50 border border-border shrink-0 relative flex items-center justify-center">
+                              {b.thumbnailDataUrl ? (
+                                <img
+                                  src={b.thumbnailDataUrl}
+                                  alt={`${b.title} live thumbnail`}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <Camera className="w-4 h-4 text-muted-foreground/60" />
+                              )}
+                            </div>
+                          )}
 
-                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-mono text-muted-foreground">
-                            <span>{b.privacyStatus}</span>
-                            <span aria-hidden="true">·</span>
-                            <span>{b.latencyPreference}</span>
-                            <span aria-hidden="true">·</span>
-                            <span>
-                              {b.sourceMode === "external"
-                                ? "OBS / External"
-                                : b.sourceMode === "cloud_job"
-                                ? `Mission #${b.sourceJobId}`
-                                : "Direct URL"}
-                            </span>
-                            {b.loopStream && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span className="text-primary">24/7 Loop</span>
-                              </>
-                            )}
-                            {b.watchUrl && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <a
-                                  href={b.watchUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex items-center gap-1 text-primary hover:underline"
-                                >
-                                  Watch <ExternalLink className="w-3 h-3" />
-                                </a>
-                              </>
-                            )}
+                          <div className="min-w-0 space-y-1 flex-1">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                              <span
+                                className={`text-xs font-mono font-semibold tracking-wider shrink-0 ${accent.textClass}`}
+                              >
+                                {accent.label}
+                              </span>
+                              <span className="text-muted-foreground text-xs" aria-hidden="true">
+                                ·
+                              </span>
+                              <h3 className="text-sm sm:text-base font-medium text-foreground truncate min-w-0">
+                                {b.title}
+                              </h3>
+                            </div>
+
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-mono text-muted-foreground tabular-nums">
+                              <span>{b.privacyStatus}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>{b.latencyPreference}</span>
+                              <span aria-hidden="true">·</span>
+                              <span>
+                                {b.sourceMode === "external"
+                                  ? "OBS / External"
+                                  : trackCount > 1
+                                  ? `Playlist (${trackCount} tracks)`
+                                  : b.sourceMode === "cloud_job"
+                                  ? `Mission #${b.sourceJobId}`
+                                  : "Direct URL"}
+                              </span>
+                              {b.loopStream && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="text-primary">24/7 Loop</span>
+                                </>
+                              )}
+                              {b.thumbnailStatus === "uploaded" && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="text-emerald-400">Thumb Uploaded</span>
+                                </>
+                              )}
+                              {b.watchUrl && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <a
+                                    href={b.watchUrl}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-flex items-center gap-1 text-primary hover:underline"
+                                  >
+                                    Watch <ExternalLink className="w-3 h-3" />
+                                  </a>
+                                </>
+                              )}
+                            </div>
                           </div>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           {b.status === "ready" && (
                             <Button
                               size="sm"
@@ -850,6 +1203,41 @@ export default function LiveStream() {
                               End
                             </Button>
                           )}
+
+                          {b.sourceMode !== "external" && b.status !== "complete" && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={Boolean(busy)}
+                              onClick={() =>
+                                void runBroadcastAction(
+                                  b.id,
+                                  "thumb",
+                                  `/api/live/broadcasts/${b.id}/capture-thumbnail`,
+                                  "POST",
+                                  { offsetSecs: b.thumbnailOffsetSecs ?? 10 }
+                                )
+                              }
+                              className="min-h-[36px] text-xs gap-1 border-border whitespace-nowrap shrink-0"
+                            >
+                              {busy === "thumb" ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Camera className="w-3.5 h-3.5 text-primary" />
+                              )}
+                              Capture Frame
+                            </Button>
+                          )}
+
+                          <Button
+                            size="sm"
+                            variant={isMonitorOpen ? "secondary" : "outline"}
+                            onClick={() => handleToggleMonitor(b.id)}
+                            className="min-h-[36px] text-xs gap-1 border-border whitespace-nowrap shrink-0"
+                          >
+                            <MessageSquare className="w-3.5 h-3.5" />
+                            Monitor
+                          </Button>
 
                           <Button
                             size="sm"
@@ -975,6 +1363,23 @@ export default function LiveStream() {
                                   {b.feederStatus}
                                 </strong>
                               </span>
+                              {b.telemetry?.totalTracks && b.telemetry.totalTracks > 1 && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="text-foreground">
+                                    Track {b.telemetry.currentTrackIndex ?? 1}/{b.telemetry.totalTracks}
+                                    {b.telemetry.currentTrackTitle
+                                      ? ` (${b.telemetry.currentTrackTitle.slice(0, 28)})`
+                                      : ""}
+                                  </span>
+                                </>
+                              )}
+                              {b.telemetry && b.telemetry.loopCount > 1 && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>Loop #{b.telemetry.loopCount}</span>
+                                </>
+                              )}
                               {b.telemetry?.bitrateKbps != null && (
                                 <>
                                   <span aria-hidden="true">·</span>
@@ -1042,6 +1447,119 @@ export default function LiveStream() {
                             <p className="text-[11px] text-amber-300/90">
                               YouTube broadcast room is ready, but video stream is idle — click Start Stream (or click Go Live to start &amp; connect) so YouTube receives video.
                             </p>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Live Viewers & Chat Monitor Drawer */}
+                      {isMonitorOpen && (
+                        <div className="pt-3 border-t border-border space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono tabular-nums text-muted-foreground">
+                              <span className="inline-flex items-center gap-1.5 text-foreground">
+                                <Users className="w-3.5 h-3.5 text-primary" />
+                                {monitor?.concurrentViewers != null
+                                  ? `${monitor.concurrentViewers.toLocaleString()} watching`
+                                  : "0 watching"}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="inline-flex items-center gap-1.5 text-foreground">
+                                <ThumbsUp className="w-3.5 h-3.5 text-emerald-400" />
+                                {monitor?.likeCount != null
+                                  ? `${monitor.likeCount.toLocaleString()} likes`
+                                  : "0 likes"}
+                              </span>
+                            </div>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              disabled={isMonitorBusy}
+                              onClick={() => void fetchMonitorSnapshot(b.id, false)}
+                              className="min-h-[32px] text-xs gap-1 text-muted-foreground hover:text-foreground whitespace-nowrap shrink-0"
+                            >
+                              {isMonitorBusy ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <RefreshCw className="w-3 h-3" />
+                              )}
+                              Refresh Chat
+                            </Button>
+                          </div>
+
+                          {monErr && (
+                            <p className="text-xs text-red-300 bg-red-500/10 border border-red-500/25 rounded-md px-3 py-2">
+                              {monErr}
+                            </p>
+                          )}
+
+                          {monitor?.note && !monErr && (
+                            <p className="text-xs text-muted-foreground">{monitor.note}</p>
+                          )}
+
+                          <div className="rounded-md bg-muted/25 border border-border p-3 max-h-48 overflow-y-auto space-y-2">
+                            {isMonitorBusy && !monitor ? (
+                              <div className="flex items-center gap-2 text-xs text-muted-foreground py-3 justify-center">
+                                <Loader2 className="w-3.5 h-3.5 animate-spin text-primary" />
+                                Loading live chat…
+                              </div>
+                            ) : !monitor || monitor.chatMessages.length === 0 ? (
+                              <p className="text-xs text-muted-foreground text-center py-3">
+                                No chat messages yet.
+                              </p>
+                            ) : (
+                              monitor.chatMessages.map((msg) => (
+                                <div key={msg.id} className="text-xs leading-relaxed">
+                                  <span
+                                    className={`font-semibold mr-1.5 ${
+                                      msg.isOwner
+                                        ? "text-primary"
+                                        : msg.isModerator
+                                        ? "text-amber-400"
+                                        : "text-foreground"
+                                    }`}
+                                  >
+                                    {msg.authorName}
+                                    {msg.isOwner ? " (Host)" : ""}:
+                                  </span>
+                                  <span className="text-muted-foreground break-words">
+                                    {msg.messageText}
+                                  </span>
+                                </div>
+                              ))
+                            )}
+                          </div>
+
+                          {monitor?.activeLiveChatId && (
+                            <form
+                              onSubmit={(e) => void handleSendChatReply(b.id, e)}
+                              className="flex items-center gap-2"
+                            >
+                              <Input
+                                value={chatDrafts[b.id] ?? ""}
+                                onChange={(e) =>
+                                  setChatDrafts((prev) => ({ ...prev, [b.id]: e.target.value }))
+                                }
+                                placeholder="Send a message to live chat…"
+                                maxLength={200}
+                                className="flex-1 min-h-[38px] text-xs bg-muted/40 border-border"
+                              />
+                              <Button
+                                type="submit"
+                                size="sm"
+                                disabled={
+                                  Boolean(chatSending[b.id]) || !(chatDrafts[b.id] ?? "").trim()
+                                }
+                                className="min-h-[38px] px-3 text-xs gap-1.5 whitespace-nowrap shrink-0"
+                              >
+                                {chatSending[b.id] ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  <Send className="w-3.5 h-3.5" />
+                                )}
+                                Send
+                              </Button>
+                            </form>
                           )}
                         </div>
                       )}

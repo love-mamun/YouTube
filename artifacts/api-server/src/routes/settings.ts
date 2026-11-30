@@ -39,6 +39,12 @@ import {
   validateAndMergeCloudStorageConfig,
   type CloudStorageInputPayload,
 } from "../lib/cloud-storage";
+import {
+  getKeepAliveStatus,
+  notePublicRequestOrigin,
+  pingKeepAliveTargetNow,
+  updateKeepAliveConfig,
+} from "../lib/render-keepalive";
 
 const ASSETS_DIR     = path.resolve(process.cwd(), "artifacts/api-server/assets");
 const LOGO_FILE_PATH = path.join(ASSETS_DIR, "watermark-logo.png");
@@ -514,6 +520,49 @@ router.post("/settings/watermark-logo", async (req, res): Promise<void> => {
 router.delete("/settings/watermark-logo", (_req, res): void => {
   try { if (existsSync(LOGO_FILE_PATH)) unlinkSync(LOGO_FILE_PATH); } catch { /* noop */ }
   res.sendStatus(204);
+});
+
+// ── Render Keep-Alive (10-min self-ping) ─────────────────────────────────────
+
+function captureOriginHint(req: Request): void {
+  const host = req.get("x-forwarded-host") || req.get("host");
+  if (!host) return;
+  const proto = (req.get("x-forwarded-proto") || req.protocol || "https")
+    .split(",")[0]
+    .trim();
+  notePublicRequestOrigin(`${proto}://${host}`);
+}
+
+router.get("/settings/keepalive", async (req, res): Promise<void> => {
+  captureOriginHint(req);
+  const status = await getKeepAliveStatus();
+  res.json(status);
+});
+
+router.post("/settings/keepalive", requireSettingsAuth, async (req, res): Promise<void> => {
+  captureOriginHint(req);
+  const body = req.body as { enabled?: boolean; targetUrl?: string | null };
+  if (typeof body?.enabled !== "boolean") {
+    res.status(400).json({ error: "Expected { enabled: boolean, targetUrl?: string }" });
+    return;
+  }
+  try {
+    const updated = await updateKeepAliveConfig({
+      enabled: body.enabled,
+      targetUrl: body.targetUrl ?? null,
+    });
+    res.json(updated);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : "Invalid keep-alive configuration.",
+    });
+  }
+});
+
+router.post("/settings/keepalive/ping", requireSettingsAuth, async (req, res): Promise<void> => {
+  captureOriginHint(req);
+  const updated = await pingKeepAliveTargetNow();
+  res.json(updated);
 });
 
 export default router;

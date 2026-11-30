@@ -3,6 +3,7 @@ import { randomBytes } from "crypto";
 import { existsSync } from "fs";
 import * as http from "http";
 import * as net from "net";
+import { Readable } from "stream";
 import { promisify } from "util";
 import { google } from "googleapis";
 import { eq, desc } from "drizzle-orm";
@@ -31,6 +32,14 @@ export type LiveFfmpegMode = "copy" | "transcode";
 export type LiveBroadcastStatus = "ready" | "testing" | "live" | "complete";
 export type LiveFeederStatus = "idle" | "starting" | "streaming" | "stopped" | "error";
 
+export interface LivePlaylistItem {
+  id: string;
+  type: "cloud_job" | "url";
+  jobId?: number | null;
+  url?: string | null;
+  title?: string | null;
+}
+
 export interface LiveFeederTelemetry {
   active: boolean;
   broadcastId: number | null;
@@ -38,6 +47,9 @@ export interface LiveFeederTelemetry {
   bitrateKbps: number | null;
   timeText: string | null;
   loopCount: number;
+  currentTrackIndex: number | null;
+  totalTracks: number | null;
+  currentTrackTitle: string | null;
   startedAt: string | null;
 }
 
@@ -47,6 +59,30 @@ export interface MaskedLiveBroadcast
   hasStreamKey: boolean;
   watchUrl: string | null;
   telemetry: LiveFeederTelemetry | null;
+  playlistItems: LivePlaylistItem[];
+}
+
+export interface LiveChatMessageItem {
+  id: string;
+  authorName: string;
+  authorProfileImageUrl: string | null;
+  isOwner: boolean;
+  isModerator: boolean;
+  messageText: string;
+  publishedAt: string | null;
+}
+
+export interface LiveMonitorSnapshot {
+  broadcastId: number;
+  youtubeBroadcastId: string | null;
+  status: string;
+  concurrentViewers: number | null;
+  likeCount: number | null;
+  activeLiveChatId: string | null;
+  pollingIntervalMillis: number;
+  chatMessages: LiveChatMessageItem[];
+  chatSupported: boolean;
+  note: string | null;
 }
 
 // ── Pure Helpers (Unit Testable) ─────────────────────────────────────────────
@@ -349,6 +385,254 @@ export function buildLiveFfmpegArgs(opts: {
   return args;
 }
 
+export function parsePlaylistItemsJson(raw: string | null | undefined): LivePlaylistItem[] {
+  if (!raw || !raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const items: LivePlaylistItem[] = [];
+    for (let i = 0; i < parsed.length; i++) {
+      const entry = parsed[i] as Partial<LivePlaylistItem> | null;
+      if (!entry || typeof entry !== "object") continue;
+      if (entry.type === "cloud_job" && typeof entry.jobId === "number" && Number.isInteger(entry.jobId) && entry.jobId > 0) {
+        items.push({
+          id: typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : `track-${i + 1}`,
+          type: "cloud_job",
+          jobId: entry.jobId,
+          url: null,
+          title: typeof entry.title === "string" && entry.title.trim() ? entry.title.trim() : `Mission #${entry.jobId}`,
+        });
+      } else if (entry.type === "url" && typeof entry.url === "string" && entry.url.trim()) {
+        items.push({
+          id: typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : `track-${i + 1}`,
+          type: "url",
+          jobId: null,
+          url: entry.url.trim(),
+          title: typeof entry.title === "string" && entry.title.trim() ? entry.title.trim() : null,
+        });
+      }
+    }
+    return items.slice(0, 50);
+  } catch {
+    return [];
+  }
+}
+
+export function normalizeLivePlaylistItems(opts: {
+  sourceMode: LiveSourceMode;
+  sourceJobId?: number | null;
+  sourceUrl?: string | null;
+  playlistItems?: Array<{
+    id?: string;
+    type: "cloud_job" | "url";
+    jobId?: number | null;
+    url?: string | null;
+    title?: string | null;
+  }> | null;
+}): LivePlaylistItem[] {
+  if (opts.sourceMode === "external") return [];
+  const normalized: LivePlaylistItem[] = [];
+  if (Array.isArray(opts.playlistItems)) {
+    for (let i = 0; i < opts.playlistItems.length; i++) {
+      const item = opts.playlistItems[i];
+      if (!item) continue;
+      if (item.type === "cloud_job" && item.jobId && Number.isInteger(item.jobId) && item.jobId > 0) {
+        normalized.push({
+          id: item.id?.trim() || `track-${i + 1}`,
+          type: "cloud_job",
+          jobId: item.jobId,
+          url: null,
+          title: item.title?.trim() || `Mission #${item.jobId}`,
+        });
+      } else if (item.type === "url" && item.url?.trim()) {
+        normalized.push({
+          id: item.id?.trim() || `track-${i + 1}`,
+          type: "url",
+          jobId: null,
+          url: item.url.trim(),
+          title: item.title?.trim() || null,
+        });
+      }
+    }
+  }
+  if (normalized.length > 0) return normalized.slice(0, 50);
+  if (opts.sourceMode === "cloud_job" && opts.sourceJobId && opts.sourceJobId > 0) {
+    return [
+      {
+        id: "track-1",
+        type: "cloud_job",
+        jobId: opts.sourceJobId,
+        url: null,
+        title: `Mission #${opts.sourceJobId}`,
+      },
+    ];
+  }
+  if (opts.sourceMode === "url" && opts.sourceUrl?.trim()) {
+    return [
+      {
+        id: "track-1",
+        type: "url",
+        jobId: null,
+        url: opts.sourceUrl.trim(),
+        title: null,
+      },
+    ];
+  }
+  return [];
+}
+
+export function buildThumbnailCaptureArgs(opts: {
+  input: string;
+  offsetSecs: number;
+  headers?: string | null;
+  httpProxy?: string | null;
+}): string[] {
+  const isRemote =
+    /^https?:\/\//i.test(opts.input) && !/^https?:\/\/127\.0\.0\.1(?::|\/)/i.test(opts.input);
+  const safeOffset = Math.max(0, Math.min(3600, Math.floor(opts.offsetSecs)));
+  const args: string[] = ["-hide_banner", "-loglevel", "error", "-nostdin"];
+  if (isRemote && opts.httpProxy && /^https?:\/\//i.test(opts.httpProxy)) {
+    args.push("-http_proxy", opts.httpProxy);
+  }
+  if (isRemote && opts.headers) {
+    args.push("-headers", opts.headers);
+  }
+  if (safeOffset > 0) {
+    args.push("-ss", String(safeOffset));
+  }
+  args.push(
+    "-i",
+    opts.input,
+    "-frames:v",
+    "1",
+    "-vf",
+    "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2",
+    "-q:v",
+    "4",
+    "-f",
+    "image2pipe",
+    "-vcodec",
+    "mjpeg",
+    "pipe:1"
+  );
+  return args;
+}
+
+export function buildPlaylistTrackMpegTsArgs(opts: {
+  input: string;
+  audioInput?: string | null;
+  hasAudio: boolean;
+  inputHeaders?: string | null;
+  audioHeaders?: string | null;
+  httpProxy?: string | null;
+  reconnectHttp?: boolean;
+}): string[] {
+  const args: string[] = ["-hide_banner", "-loglevel", "warning", "-nostdin", "-re"];
+  const proxyArgs =
+    opts.httpProxy && /^https?:\/\//i.test(opts.httpProxy)
+      ? ["-http_proxy", opts.httpProxy]
+      : [];
+  const pushHttpInputPrep = (targetUrl: string, headers?: string | null) => {
+    const isRemoteHttp =
+      /^https?:\/\//i.test(targetUrl) && !/^https?:\/\/127\.0\.0\.1(?::|\/)/i.test(targetUrl);
+    if (isRemoteHttp) {
+      args.push(...proxyArgs);
+      if (opts.reconnectHttp && !/\.m3u8(\?|$)/i.test(targetUrl)) {
+        args.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5");
+      }
+      if (headers) {
+        args.push("-headers", headers);
+      }
+    }
+  };
+
+  pushHttpInputPrep(opts.input, opts.inputHeaders);
+  args.push("-i", opts.input);
+
+  let nextIdx = 1;
+  let audioIdx = 0;
+  if (opts.audioInput) {
+    audioIdx = nextIdx++;
+    pushHttpInputPrep(opts.audioInput, opts.audioHeaders);
+    args.push("-i", opts.audioInput);
+  }
+
+  let silentIdx: number | null = null;
+  if (!opts.hasAudio && !opts.audioInput) {
+    silentIdx = nextIdx++;
+    args.push("-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100");
+  }
+
+  if (opts.audioInput || silentIdx !== null) {
+    args.push("-map", "0:v:0");
+    if (silentIdx !== null) {
+      args.push("-map", `${silentIdx}:a:0`, "-shortest");
+    } else {
+      args.push("-map", `${audioIdx}:a:0`);
+    }
+  }
+
+  args.push(
+    "-vf",
+    "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "ultrafast",
+    "-tune",
+    "zerolatency",
+    "-threads",
+    "1",
+    "-b:v",
+    "2500k",
+    "-maxrate",
+    "3000k",
+    "-bufsize",
+    "6000k",
+    "-g",
+    "60",
+    "-c:a",
+    "aac",
+    "-b:a",
+    "128k",
+    "-ar",
+    "44100",
+    "-ac",
+    "2",
+    "-mpegts_flags",
+    "+resend_headers",
+    "-f",
+    "mpegts",
+    "pipe:1"
+  );
+  return args;
+}
+
+export function buildPlaylistBroadcasterArgs(rtmpDestination: string): string[] {
+  return [
+    "-hide_banner",
+    "-loglevel",
+    "info",
+    "-fflags",
+    "+genpts+discardcorrupt",
+    "-f",
+    "mpegts",
+    "-i",
+    "pipe:0",
+    "-c:v",
+    "copy",
+    "-c:a",
+    "copy",
+    "-bsf:a",
+    "aac_adtstoasc",
+    "-flvflags",
+    "no_duration_filesize",
+    "-f",
+    "flv",
+    rtmpDestination,
+  ];
+}
+
 export function isInsufficientScopeError(err: unknown): boolean {
   const anyErr = err as {
     code?: number;
@@ -504,8 +788,12 @@ interface ActiveFeederState {
   bitrateKbps: number | null;
   timeText: string | null;
   loopCount: number;
+  currentTrackIndex: number | null;
+  totalTracks: number | null;
+  currentTrackTitle: string | null;
   abortController: AbortController;
   proc: ChildProcess | null;
+  trackProc: ChildProcess | null;
 }
 
 let activeFeeder: ActiveFeederState | null = null;
@@ -522,18 +810,28 @@ export function getLiveFeederTelemetry(broadcastId?: number): LiveFeederTelemetr
     bitrateKbps: activeFeeder.bitrateKbps,
     timeText: activeFeeder.timeText,
     loopCount: activeFeeder.loopCount,
+    currentTrackIndex: activeFeeder.currentTrackIndex,
+    totalTracks: activeFeeder.totalTracks,
+    currentTrackTitle: activeFeeder.currentTrackTitle,
     startedAt: new Date(activeFeeder.startedAt).toISOString(),
   };
 }
 
 export function maskBroadcastRecord(row: LiveBroadcast): MaskedLiveBroadcast {
   const { streamKey, ...rest } = row;
+  const playlistItems = normalizeLivePlaylistItems({
+    sourceMode: (row.sourceMode as LiveSourceMode) || "external",
+    sourceJobId: row.sourceJobId,
+    sourceUrl: row.sourceUrl,
+    playlistItems: parsePlaylistItemsJson(row.playlistItemsJson),
+  });
   return {
     ...rest,
     maskedStreamKey: maskStreamKey(streamKey),
     hasStreamKey: Boolean(streamKey?.trim()),
     watchUrl: buildWatchUrl(row.youtubeBroadcastId),
     telemetry: getLiveFeederTelemetry(row.id),
+    playlistItems,
   };
 }
 
@@ -852,6 +1150,269 @@ async function runCloudStreamFeeder(
   }
 }
 
+async function resolveSingleTrackMediaSource(
+  item: LivePlaylistItem,
+  signal: AbortSignal
+): Promise<{
+  input: string;
+  audioInput: string | null;
+  inputHeaders: string | null;
+  audioHeaders: string | null;
+  httpProxy: string | null;
+  reconnectHttp: boolean;
+  hasAudio: boolean;
+  title: string;
+  cleanup: () => Promise<void>;
+}> {
+  if (item.type === "cloud_job" && item.jobId) {
+    const [job] = await db
+      .select()
+      .from(videoJobsTable)
+      .where(eq(videoJobsTable.id, item.jobId))
+      .limit(1);
+    if (!job) {
+      throw new Error(`Source Mission #${item.jobId} was not found.`);
+    }
+    const label = item.title || job.title || job.originalTitle || `Mission #${job.id}`;
+    if (job.videoPath && existsSync(job.videoPath)) {
+      const probed = await probeInputMediaCodecs(job.videoPath, { signal });
+      return {
+        input: job.videoPath,
+        audioInput: null,
+        inputHeaders: null,
+        audioHeaders: null,
+        httpProxy: null,
+        reconnectHttp: false,
+        hasAudio: probed.hasAudio,
+        title: label,
+        cleanup: async () => {},
+      };
+    }
+    if (job.cloudStorageProvider && job.cloudStorageKey) {
+      const proxy = await startCloudRangeProxy(
+        job.cloudStorageProvider,
+        job.cloudStorageKey,
+        signal
+      );
+      const probed = await probeInputMediaCodecs(proxy.url, { signal });
+      return {
+        input: proxy.url,
+        audioInput: null,
+        inputHeaders: null,
+        audioHeaders: null,
+        httpProxy: null,
+        reconnectHttp: false,
+        hasAudio: probed.hasAudio,
+        title: label,
+        cleanup: async () => {
+          await proxy.close().catch(() => {});
+        },
+      };
+    }
+    throw new Error(`Mission #${item.jobId} has no saved cloud object or local video file.`);
+  }
+
+  const check = validateLiveExternalUrl(item.url || "");
+  if (!check.ok) throw new Error(check.error);
+  const targetUrl = check.url;
+  const label = item.title || targetUrl;
+
+  let shouldResolve = !isDirectMediaStreamUrl(targetUrl);
+  const directProbe = shouldResolve ? null : await probeInputMediaCodecs(targetUrl, { signal });
+  if (!shouldResolve && !directProbe?.ok) {
+    shouldResolve = true;
+  }
+
+  if (!shouldResolve && directProbe) {
+    return {
+      input: targetUrl,
+      audioInput: null,
+      inputHeaders: null,
+      audioHeaders: null,
+      httpProxy: null,
+      reconnectHttp: true,
+      hasAudio: directProbe.hasAudio,
+      title: label,
+      cleanup: async () => {},
+    };
+  }
+
+  const resolved = await resolveDirectMediaStreams(targetUrl, {
+    preferFlvCompatible: true,
+    maxHeight: 1080,
+    signal,
+  });
+  const probed = await probeInputMediaCodecs(resolved.videoUrl, {
+    headers: resolved.videoHeaders,
+    httpProxy: resolved.httpProxy,
+    signal,
+  });
+  return {
+    input: resolved.videoUrl,
+    audioInput: resolved.audioUrl,
+    inputHeaders: resolved.videoHeaders,
+    audioHeaders: resolved.audioHeaders,
+    httpProxy: resolved.httpProxy,
+    reconnectHttp: true,
+    hasAudio: Boolean(resolved.audioUrl) || probed.hasAudio,
+    title: label,
+    cleanup: async () => {},
+  };
+}
+
+async function runPlaylistTrackMpegTsWorker(
+  args: string[],
+  broadcasterProc: ChildProcess,
+  state: ActiveFeederState
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const proc = spawn("ffmpeg", args, {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    state.trackProc = proc;
+    let errTail = "";
+    let settled = false;
+
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      state.abortController.signal.removeEventListener("abort", onAbort);
+      if (state.trackProc === proc) state.trackProc = null;
+      if (err) reject(err);
+      else resolve();
+    };
+
+    const onAbort = () => {
+      try {
+        proc.kill("SIGTERM");
+      } catch {
+        /* noop */
+      }
+      setTimeout(() => {
+        try {
+          proc.kill("SIGKILL");
+        } catch {
+          /* noop */
+        }
+      }, 1500);
+      finish();
+    };
+
+    if (state.abortController.signal.aborted) {
+      onAbort();
+      return;
+    }
+    state.abortController.signal.addEventListener("abort", onAbort, { once: true });
+
+    proc.stdout?.on("data", (chunk: Buffer) => {
+      const stdin = broadcasterProc.stdin;
+      if (!stdin || stdin.destroyed || stdin.writableEnded) return;
+      if (!stdin.write(chunk)) {
+        proc.stdout?.pause();
+        stdin.once("drain", () => {
+          if (!proc.killed && proc.stdout) proc.stdout.resume();
+        });
+      }
+    });
+
+    proc.stderr?.on("data", (chunk: Buffer) => {
+      errTail = (errTail + chunk.toString("utf8")).slice(-800);
+    });
+
+    proc.on("error", (err) => finish(err));
+    proc.on("close", (code) => {
+      if (state.abortController.signal.aborted || code === 0) {
+        finish();
+      } else {
+        const sanitized = sanitizeRtmpSecrets(errTail, state.streamKey).slice(-360);
+        finish(new Error(sanitized || `Playlist track exited with code ${code}`));
+      }
+    });
+  });
+}
+
+async function runMultiTrackPlaylistFeeder(
+  items: LivePlaylistItem[],
+  rtmpDestination: string,
+  loopStream: boolean,
+  state: ActiveFeederState
+): Promise<void> {
+  const broadcasterArgs = buildPlaylistBroadcasterArgs(rtmpDestination);
+  let broadcasterRef: ChildProcess | null = null;
+  const broadcasterPromise = runSingleFfmpegFeederProcess(
+    broadcasterArgs,
+    state,
+    (proc) => {
+      broadcasterRef = proc;
+    }
+  );
+
+  // Give spawn callback one microtask so broadcasterRef is assigned synchronously before writing
+  if (!broadcasterRef) {
+    await new Promise<void>((r) => setTimeout(r, 20));
+  }
+  const broadcaster = broadcasterRef as ChildProcess | null;
+  if (!broadcaster || !broadcaster.stdin) {
+    throw new Error("Failed to initialize continuous RTMP broadcaster pipeline.");
+  }
+
+  let succeededTracks = 0;
+  try {
+    do {
+      if (state.abortController.signal.aborted) break;
+      state.loopCount += 1;
+      for (let i = 0; i < items.length; i++) {
+        if (state.abortController.signal.aborted) break;
+        const item = items[i];
+        state.currentTrackIndex = i + 1;
+        state.totalTracks = items.length;
+        state.currentTrackTitle =
+          item.title || (item.type === "cloud_job" ? `Mission #${item.jobId}` : item.url || `Track ${i + 1}`);
+
+        let resolvedTrack: Awaited<ReturnType<typeof resolveSingleTrackMediaSource>> | null = null;
+        try {
+          resolvedTrack = await resolveSingleTrackMediaSource(item, state.abortController.signal);
+          state.currentTrackTitle = resolvedTrack.title;
+          const workerArgs = buildPlaylistTrackMpegTsArgs({
+            input: resolvedTrack.input,
+            audioInput: resolvedTrack.audioInput,
+            hasAudio: resolvedTrack.hasAudio,
+            inputHeaders: resolvedTrack.inputHeaders,
+            audioHeaders: resolvedTrack.audioHeaders,
+            httpProxy: resolvedTrack.httpProxy,
+            reconnectHttp: resolvedTrack.reconnectHttp,
+          });
+          await runPlaylistTrackMpegTsWorker(workerArgs, broadcaster, state);
+          succeededTracks += 1;
+        } catch (trackErr) {
+          if (state.abortController.signal.aborted) throw trackErr;
+          logger.warn(
+            { broadcastId: state.broadcastId, trackIndex: i + 1, err: trackErr },
+            "Playlist track failed during playback"
+          );
+          if (succeededTracks === 0 && i === items.length - 1) {
+            throw trackErr;
+          }
+        } finally {
+          if (resolvedTrack) {
+            await resolvedTrack.cleanup().catch(() => {});
+          }
+        }
+      }
+    } while (loopStream && !state.abortController.signal.aborted);
+  } finally {
+    try {
+      if (broadcaster.stdin && !broadcaster.stdin.destroyed && !broadcaster.stdin.writableEnded) {
+        broadcaster.stdin.end();
+      }
+    } catch {
+      /* noop */
+    }
+  }
+
+  await broadcasterPromise;
+}
+
 export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBroadcast> {
   if (activeFeeder) {
     if (activeFeeder.broadcastId === broadcastId) {
@@ -884,35 +1445,51 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
   const ffmpegMode: LiveFfmpegMode = row.ffmpegMode === "transcode" ? "transcode" : "copy";
   const loopStream = Boolean(row.loopStream);
 
+  const playlistItems = normalizeLivePlaylistItems({
+    sourceMode: row.sourceMode as LiveSourceMode,
+    sourceJobId: row.sourceJobId,
+    sourceUrl: row.sourceUrl,
+    playlistItems: parsePlaylistItemsJson(row.playlistItemsJson),
+  });
+
+  if (playlistItems.length === 0) {
+    throw new Error("No video sources configured for this broadcast.");
+  }
+
+  // Pre-validate single-item mode upfront so API rejects invalid inputs synchronously
   let localInput: string | null = null;
   let externalUrlInput: string | null = null;
   let cloudRef: { provider: string; key: string } | null = null;
 
-  if (row.sourceMode === "cloud_job") {
-    if (!row.sourceJobId) {
-      throw new Error("Select a source job in the broadcast settings.");
+  if (playlistItems.length === 1) {
+    const only = playlistItems[0];
+    if (only.type === "cloud_job") {
+      if (!only.jobId) throw new Error("Select a source job in the broadcast settings.");
+      const [job] = await db
+        .select()
+        .from(videoJobsTable)
+        .where(eq(videoJobsTable.id, only.jobId))
+        .limit(1);
+      if (!job) throw new Error(`Source Mission #${only.jobId} was not found.`);
+      if (job.videoPath && existsSync(job.videoPath)) {
+        localInput = job.videoPath;
+      } else if (job.cloudStorageProvider && job.cloudStorageKey) {
+        cloudRef = { provider: job.cloudStorageProvider, key: job.cloudStorageKey };
+      } else {
+        throw new Error(`Mission #${only.jobId} has no saved cloud object or local video file.`);
+      }
+    } else if (only.type === "url") {
+      const check = validateLiveExternalUrl(only.url || "");
+      if (!check.ok) throw new Error(check.error);
+      externalUrlInput = check.url;
     }
-    const [job] = await db
-      .select()
-      .from(videoJobsTable)
-      .where(eq(videoJobsTable.id, row.sourceJobId))
-      .limit(1);
-    if (!job) {
-      throw new Error(`Source Mission #${row.sourceJobId} was not found.`);
+  } else {
+    for (const item of playlistItems) {
+      if (item.type === "url") {
+        const check = validateLiveExternalUrl(item.url || "");
+        if (!check.ok) throw new Error(check.error);
+      }
     }
-    if (job.videoPath && existsSync(job.videoPath)) {
-      localInput = job.videoPath;
-    } else if (job.cloudStorageProvider && job.cloudStorageKey) {
-      cloudRef = { provider: job.cloudStorageProvider, key: job.cloudStorageKey };
-    } else {
-      throw new Error(
-        `Mission #${row.sourceJobId} has no saved cloud object or local video file.`
-      );
-    }
-  } else if (row.sourceMode === "url") {
-    const check = validateLiveExternalUrl(row.sourceUrl || "");
-    if (!check.ok) throw new Error(check.error);
-    externalUrlInput = check.url;
   }
 
   const state: ActiveFeederState = {
@@ -923,8 +1500,16 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
     bitrateKbps: null,
     timeText: null,
     loopCount: 0,
+    currentTrackIndex: 1,
+    totalTracks: playlistItems.length,
+    currentTrackTitle:
+      playlistItems[0]?.title ||
+      (playlistItems[0]?.type === "cloud_job"
+        ? `Mission #${playlistItems[0].jobId}`
+        : playlistItems[0]?.url || null),
     abortController: new AbortController(),
     proc: null,
+    trackProc: null,
   };
   activeFeeder = state;
 
@@ -940,7 +1525,9 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
 
   void (async () => {
     try {
-      if (cloudRef) {
+      if (playlistItems.length > 1) {
+        await runMultiTrackPlaylistFeeder(playlistItems, rtmpDestination, loopStream, state);
+      } else if (cloudRef) {
         await runCloudStreamFeeder(
           cloudRef.provider,
           cloudRef.key,
@@ -1109,6 +1696,13 @@ export async function stopLiveFeeder(broadcastId: number): Promise<MaskedLiveBro
     const current = activeFeeder;
     activeFeeder = null;
     current.abortController.abort();
+    if (current.trackProc) {
+      try {
+        current.trackProc.kill("SIGTERM");
+      } catch {
+        /* noop */
+      }
+    }
     if (current.proc) {
       try {
         current.proc.kill("SIGTERM");
@@ -1162,30 +1756,67 @@ export async function createYouTubeLiveBroadcast(input: {
   sourceMode: LiveSourceMode;
   sourceJobId?: number | null;
   sourceUrl?: string | null;
+  playlistItems?: Array<{
+    id?: string;
+    type: "cloud_job" | "url";
+    jobId?: number | null;
+    url?: string | null;
+    title?: string | null;
+  }> | null;
   loopStream: boolean;
   ffmpegMode: LiveFfmpegMode;
   autoStartFeeder?: boolean;
+  autoThumbnail?: boolean;
+  thumbnailOffsetSecs?: number;
 }): Promise<MaskedLiveBroadcast> {
-  if (input.sourceMode === "url") {
-    const urlCheck = validateLiveExternalUrl(input.sourceUrl || "");
-    if (!urlCheck.ok) {
-      throw new Error(urlCheck.error);
+  const normalizedPlaylist = normalizeLivePlaylistItems({
+    sourceMode: input.sourceMode,
+    sourceJobId: input.sourceJobId,
+    sourceUrl: input.sourceUrl,
+    playlistItems: input.playlistItems,
+  });
+
+  if (input.sourceMode !== "external") {
+    if (normalizedPlaylist.length === 0) {
+      throw new Error(
+        input.sourceMode === "cloud_job"
+          ? "Please select at least one Cloud / Processed Mission video."
+          : "Please provide at least one video URL."
+      );
+    }
+
+    for (const item of normalizedPlaylist) {
+      if (item.type === "url") {
+        const urlCheck = validateLiveExternalUrl(item.url || "");
+        if (!urlCheck.ok) {
+          throw new Error(urlCheck.error);
+        }
+        item.url = urlCheck.url;
+      } else if (item.type === "cloud_job" && item.jobId) {
+        const [job] = await db
+          .select()
+          .from(videoJobsTable)
+          .where(eq(videoJobsTable.id, item.jobId))
+          .limit(1);
+        if (!job || (!job.cloudStorageKey && !job.videoPath)) {
+          throw new Error(`Mission #${item.jobId} does not have an active cloud or local video.`);
+        }
+        if (!item.title || item.title === `Mission #${item.jobId}`) {
+          item.title = job.title || job.originalTitle || `Mission #${job.id}`;
+        }
+      }
     }
   }
 
-  if (input.sourceMode === "cloud_job") {
-    if (!input.sourceJobId) {
-      throw new Error("Please select a Cloud / Processed Mission video.");
-    }
-    const [job] = await db
-      .select()
-      .from(videoJobsTable)
-      .where(eq(videoJobsTable.id, input.sourceJobId))
-      .limit(1);
-    if (!job || (!job.cloudStorageKey && !job.videoPath)) {
-      throw new Error("Selected Mission does not have an active cloud or local video.");
-    }
-  }
+  const firstItem = normalizedPlaylist[0];
+  const primaryJobId =
+    input.sourceMode !== "external" && firstItem?.type === "cloud_job"
+      ? firstItem.jobId ?? input.sourceJobId ?? null
+      : null;
+  const primaryUrl =
+    input.sourceMode !== "external" && firstItem?.type === "url"
+      ? firstItem.url ?? input.sourceUrl?.trim() ?? null
+      : null;
 
   let resolvedChannelId = input.channelId ?? null;
   if (!resolvedChannelId) {
@@ -1263,6 +1894,8 @@ export async function createYouTubeLiveBroadcast(input: {
   const ingestion = streamRes.data.cdn?.ingestionInfo;
   const rtmpUrl = ingestion?.ingestionAddress ?? "rtmp://a.rtmp.youtube.com/live2";
   const streamKey = ingestion?.streamName ?? null;
+  const wantsAutoThumb = Boolean(input.autoThumbnail) && input.sourceMode !== "external";
+  const thumbOffsetSecs = Math.max(0, Math.min(3600, Math.floor(input.thumbnailOffsetSecs ?? 10)));
 
   const [created] = await db
     .insert(liveBroadcastsTable)
@@ -1280,15 +1913,35 @@ export async function createYouTubeLiveBroadcast(input: {
       rtmpUrl,
       streamKey,
       sourceMode: input.sourceMode,
-      sourceJobId: input.sourceMode === "cloud_job" ? input.sourceJobId ?? null : null,
-      sourceUrl: input.sourceMode === "url" ? input.sourceUrl?.trim() ?? null : null,
+      sourceJobId: primaryJobId,
+      sourceUrl: primaryUrl,
       loopStream: input.loopStream,
       ffmpegMode: input.ffmpegMode,
+      autoThumbnail: wantsAutoThumb,
+      thumbnailOffsetSecs: thumbOffsetSecs,
+      thumbnailStatus: wantsAutoThumb ? "pending" : "none",
+      thumbnailDataUrl: null,
+      playlistItemsJson: normalizedPlaylist.length > 0 ? JSON.stringify(normalizedPlaylist) : null,
       status: mapYouTubeLifeCycleStatus(broadcastRes.data.status?.lifeCycleStatus),
       feederStatus: "idle",
       errorMessage: null,
     })
     .returning();
+
+  let latestRecord = maskBroadcastRecord(created);
+
+  if (wantsAutoThumb) {
+    try {
+      latestRecord = await captureAndUploadLiveThumbnail(created.id, {
+        offsetSecs: thumbOffsetSecs,
+      });
+    } catch (thumbErr) {
+      logger.warn(
+        { broadcastId: created.id, err: thumbErr },
+        "Optional auto-thumbnail capture failed after broadcast creation"
+      );
+    }
+  }
 
   const shouldAutoStart =
     input.sourceMode !== "external" && input.autoStartFeeder !== false;
@@ -1303,7 +1956,7 @@ export async function createYouTubeLiveBroadcast(input: {
     }
   }
 
-  return maskBroadcastRecord(created);
+  return latestRecord;
 }
 
 export async function syncYouTubeLiveBroadcast(broadcastId: number): Promise<MaskedLiveBroadcast> {
@@ -1463,4 +2116,388 @@ export async function deleteYouTubeLiveBroadcast(broadcastId: number): Promise<v
   }
 
   await db.delete(liveBroadcastsTable).where(eq(liveBroadcastsTable.id, broadcastId));
+  liveChatCache.delete(broadcastId);
+}
+
+// ── Auto-Captured Live Thumbnail & Live Chat Monitor ────────────────────────
+
+async function captureJpegFrameBuffer(
+  args: string[],
+  signal: AbortSignal
+): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    const proc = spawn("ffmpeg", args, {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const chunks: Buffer[] = [];
+    let errTail = "";
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        /* noop */
+      }
+      if (!settled) {
+        settled = true;
+        reject(new Error("Thumbnail frame capture timed out after 30s."));
+      }
+    }, 30_000);
+
+    const onAbort = () => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        /* noop */
+      }
+      clearTimeout(timer);
+      if (!settled) {
+        settled = true;
+        reject(new Error("Thumbnail capture cancelled."));
+      }
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    proc.stdout?.on("data", (d: Buffer) => {
+      chunks.push(d);
+    });
+    proc.stderr?.on("data", (d: Buffer) => {
+      errTail = (errTail + d.toString("utf8")).slice(-400);
+    });
+    proc.on("error", (err) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    proc.on("close", (code) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", onAbort);
+      if (settled) return;
+      settled = true;
+      const merged = Buffer.concat(chunks);
+      if (code === 0 && merged.length > 500) {
+        resolve(merged);
+      } else {
+        reject(new Error(errTail || `FFmpeg thumbnail extraction failed (code ${code}, ${merged.length} bytes)`));
+      }
+    });
+  });
+}
+
+export async function captureAndUploadLiveThumbnail(
+  broadcastId: number,
+  opts?: { offsetSecs?: number }
+): Promise<MaskedLiveBroadcast> {
+  const [row] = await db
+    .select()
+    .from(liveBroadcastsTable)
+    .where(eq(liveBroadcastsTable.id, broadcastId))
+    .limit(1);
+
+  if (!row) throw new Error("Broadcast not found.");
+  if (!row.youtubeBroadcastId) {
+    throw new Error("Broadcast is missing a YouTube Broadcast ID.");
+  }
+  if (row.sourceMode === "external") {
+    throw new Error("Auto-capture thumbnail requires a Cloud Video or Direct URL source.");
+  }
+
+  const playlist = normalizeLivePlaylistItems({
+    sourceMode: row.sourceMode as LiveSourceMode,
+    sourceJobId: row.sourceJobId,
+    sourceUrl: row.sourceUrl,
+    playlistItems: parsePlaylistItemsJson(row.playlistItemsJson),
+  });
+  const firstTrack = playlist[0];
+  if (!firstTrack) {
+    throw new Error("No video source is linked to capture a thumbnail frame.");
+  }
+
+  const offsetSecs = Math.max(
+    0,
+    Math.min(3600, Math.floor(opts?.offsetSecs ?? row.thumbnailOffsetSecs ?? 10))
+  );
+  const ac = new AbortController();
+  const resolved = await resolveSingleTrackMediaSource(firstTrack, ac.signal);
+
+  try {
+    let jpegBuf: Buffer;
+    try {
+      const args = buildThumbnailCaptureArgs({
+        input: resolved.input,
+        offsetSecs,
+        headers: resolved.inputHeaders,
+        httpProxy: resolved.httpProxy,
+      });
+      jpegBuf = await captureJpegFrameBuffer(args, ac.signal);
+    } catch (firstErr) {
+      if (offsetSecs > 0) {
+        const fallbackArgs = buildThumbnailCaptureArgs({
+          input: resolved.input,
+          offsetSecs: 0,
+          headers: resolved.inputHeaders,
+          httpProxy: resolved.httpProxy,
+        });
+        jpegBuf = await captureJpegFrameBuffer(fallbackArgs, ac.signal);
+      } else {
+        throw firstErr;
+      }
+    }
+
+    if (jpegBuf.length > 1_950_000) {
+      throw new Error("Captured JPEG thumbnail exceeded YouTube's 2 MB limit.");
+    }
+
+    const dataUrl = `data:image/jpeg;base64,${jpegBuf.toString("base64")}`;
+    const oauth2Client = await getYouTubeOAuth2Client(row.channelId);
+    const yt = google.youtube({ version: "v3", auth: oauth2Client });
+
+    await yt.thumbnails.set({
+      videoId: row.youtubeBroadcastId,
+      media: {
+        mimeType: "image/jpeg",
+        body: Readable.from(jpegBuf),
+      },
+    });
+
+    const [updated] = await db
+      .update(liveBroadcastsTable)
+      .set({
+        autoThumbnail: true,
+        thumbnailOffsetSecs: offsetSecs,
+        thumbnailStatus: "uploaded",
+        thumbnailDataUrl: dataUrl,
+        updatedAt: new Date(),
+      })
+      .where(eq(liveBroadcastsTable.id, broadcastId))
+      .returning();
+
+    return maskBroadcastRecord(updated);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Failed to capture/upload live thumbnail";
+    await db
+      .update(liveBroadcastsTable)
+      .set({
+        thumbnailStatus: "error",
+        updatedAt: new Date(),
+      })
+      .where(eq(liveBroadcastsTable.id, broadcastId))
+      .catch(() => {});
+    throw new Error(msg);
+  } finally {
+    await resolved.cleanup().catch(() => {});
+  }
+}
+
+const liveChatCache = new Map<
+  number,
+  {
+    liveChatId: string | null;
+    nextPageToken?: string;
+    messages: LiveChatMessageItem[];
+  }
+>();
+
+export async function getBroadcastLiveMonitor(
+  broadcastId: number
+): Promise<LiveMonitorSnapshot> {
+  const [row] = await db
+    .select()
+    .from(liveBroadcastsTable)
+    .where(eq(liveBroadcastsTable.id, broadcastId))
+    .limit(1);
+
+  if (!row) throw new Error("Broadcast not found.");
+  if (!row.youtubeBroadcastId) {
+    return {
+      broadcastId,
+      youtubeBroadcastId: null,
+      status: row.status,
+      concurrentViewers: null,
+      likeCount: null,
+      activeLiveChatId: null,
+      pollingIntervalMillis: 10_000,
+      chatMessages: [],
+      chatSupported: false,
+      note: "Broadcast does not have a YouTube video ID yet.",
+    };
+  }
+
+  const oauth2Client = await getYouTubeOAuth2Client(row.channelId);
+  const yt = google.youtube({ version: "v3", auth: oauth2Client });
+
+  const cached = liveChatCache.get(broadcastId) ?? {
+    liveChatId: null,
+    messages: [],
+  };
+
+  let concurrentViewers: number | null = null;
+  let likeCount: number | null = null;
+  let activeLiveChatId = cached.liveChatId;
+
+  const vRes = await yt.videos.list({
+    id: [row.youtubeBroadcastId],
+    part: ["liveStreamingDetails", "statistics"],
+  });
+  const ytVideo = vRes.data.items?.[0];
+  if (ytVideo?.liveStreamingDetails?.concurrentViewers) {
+    const v = parseInt(ytVideo.liveStreamingDetails.concurrentViewers, 10);
+    if (!Number.isNaN(v)) concurrentViewers = v;
+  }
+  if (ytVideo?.statistics?.likeCount) {
+    const l = parseInt(ytVideo.statistics.likeCount, 10);
+    if (!Number.isNaN(l)) likeCount = l;
+  }
+  if (ytVideo?.liveStreamingDetails?.activeLiveChatId) {
+    activeLiveChatId = ytVideo.liveStreamingDetails.activeLiveChatId;
+  }
+
+  if (!activeLiveChatId) {
+    const bRes = await yt.liveBroadcasts.list({
+      id: [row.youtubeBroadcastId],
+      part: ["snippet"],
+    });
+    const fromBroadcast = bRes.data.items?.[0]?.snippet?.liveChatId;
+    if (fromBroadcast) activeLiveChatId = fromBroadcast;
+  }
+
+  let pollingIntervalMillis = 10_000;
+  let note: string | null = null;
+  let chatSupported = Boolean(activeLiveChatId);
+
+  if (activeLiveChatId) {
+    try {
+      const chatRes = await yt.liveChatMessages.list({
+        liveChatId: activeLiveChatId,
+        part: ["id", "snippet", "authorDetails"],
+        maxResults: 40,
+        ...(cached.nextPageToken ? { pageToken: cached.nextPageToken } : {}),
+      });
+
+      if (chatRes.data.pollingIntervalMillis) {
+        pollingIntervalMillis = Math.max(5_000, Math.min(30_000, chatRes.data.pollingIntervalMillis));
+      }
+      if (chatRes.data.nextPageToken) {
+        cached.nextPageToken = chatRes.data.nextPageToken;
+      }
+
+      const incoming: LiveChatMessageItem[] = [];
+      for (const item of chatRes.data.items ?? []) {
+        const msgId = item.id || "";
+        const text =
+          item.snippet?.displayMessage ||
+          item.snippet?.textMessageDetails?.messageText ||
+          "";
+        if (!msgId || !text) continue;
+        incoming.push({
+          id: msgId,
+          authorName: item.authorDetails?.displayName || "Viewer",
+          authorProfileImageUrl: item.authorDetails?.profileImageUrl || null,
+          isOwner: Boolean(item.authorDetails?.isChatOwner),
+          isModerator: Boolean(item.authorDetails?.isChatModerator),
+          messageText: text,
+          publishedAt: item.snippet?.publishedAt || null,
+        });
+      }
+
+      const seen = new Set(cached.messages.map((m) => m.id));
+      const merged = [...cached.messages];
+      for (const msg of incoming) {
+        if (!seen.has(msg.id)) {
+          seen.add(msg.id);
+          merged.push(msg);
+        }
+      }
+      cached.liveChatId = activeLiveChatId;
+      cached.messages = merged.slice(-60);
+      liveChatCache.set(broadcastId, cached);
+    } catch (chatErr) {
+      const msg = extractYouTubeApiError(chatErr).message;
+      if (/disabled|not found|ended/i.test(msg)) {
+        chatSupported = false;
+        note = "YouTube Live Chat is closed or disabled for this broadcast.";
+      } else {
+        note = msg;
+      }
+    }
+  } else {
+    note =
+      row.status === "ready"
+        ? "Live chat activates once the broadcast enters Testing or Live."
+        : "No active YouTube Live Chat ID found on this broadcast.";
+  }
+
+  return {
+    broadcastId,
+    youtubeBroadcastId: row.youtubeBroadcastId,
+    status: row.status,
+    concurrentViewers,
+    likeCount,
+    activeLiveChatId,
+    pollingIntervalMillis,
+    chatMessages: cached.messages,
+    chatSupported,
+    note,
+  };
+}
+
+export async function postBroadcastLiveChatMessage(
+  broadcastId: number,
+  messageText: string
+): Promise<LiveChatMessageItem> {
+  const trimmed = messageText.trim();
+  if (!trimmed || trimmed.length > 200) {
+    throw new Error("Chat message must be between 1 and 200 characters.");
+  }
+
+  const [row] = await db
+    .select()
+    .from(liveBroadcastsTable)
+    .where(eq(liveBroadcastsTable.id, broadcastId))
+    .limit(1);
+  if (!row || !row.youtubeBroadcastId) {
+    throw new Error("Broadcast not found.");
+  }
+
+  const monitor = await getBroadcastLiveMonitor(broadcastId);
+  if (!monitor.activeLiveChatId) {
+    throw new Error("Live chat is not active yet for this broadcast.");
+  }
+
+  const oauth2Client = await getYouTubeOAuth2Client(row.channelId);
+  const yt = google.youtube({ version: "v3", auth: oauth2Client });
+
+  const inserted = await yt.liveChatMessages.insert({
+    part: ["snippet"],
+    requestBody: {
+      snippet: {
+        liveChatId: monitor.activeLiveChatId,
+        type: "textMessageEvent",
+        textMessageDetails: {
+          messageText: trimmed,
+        },
+      },
+    },
+  });
+
+  const item: LiveChatMessageItem = {
+    id: inserted.data.id || `host-${Date.now()}`,
+    authorName: inserted.data.authorDetails?.displayName || "Channel Host",
+    authorProfileImageUrl: inserted.data.authorDetails?.profileImageUrl || null,
+    isOwner: true,
+    isModerator: false,
+    messageText: inserted.data.snippet?.displayMessage || trimmed,
+    publishedAt: inserted.data.snippet?.publishedAt || new Date().toISOString(),
+  };
+
+  const cached = liveChatCache.get(broadcastId);
+  if (cached) {
+    cached.messages = [...cached.messages.filter((m) => m.id !== item.id), item].slice(-60);
+  }
+
+  return item;
 }

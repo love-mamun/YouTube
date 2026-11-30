@@ -2,12 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   buildLiveFfmpegArgs,
+  buildPlaylistBroadcasterArgs,
+  buildPlaylistTrackMpegTsArgs,
+  buildThumbnailCaptureArgs,
   canTransitionLiveState,
   extractYouTubeApiError,
   isDirectMediaStreamUrl,
   isInsufficientScopeError,
   maskBroadcastRecord,
   maskStreamKey,
+  normalizeLivePlaylistItems,
+  parsePlaylistItemsJson,
   sanitizeRtmpSecrets,
   selectFlvSafeEncoding,
   validateLiveExternalUrl,
@@ -126,6 +131,11 @@ test("maskBroadcastRecord strips raw streamKey and sanitizeRtmpSecrets scrubs ke
     sourceUrl: null,
     loopStream: false,
     ffmpegMode: "copy",
+    autoThumbnail: false,
+    thumbnailOffsetSecs: 10,
+    thumbnailStatus: "none",
+    thumbnailDataUrl: null,
+    playlistItemsJson: null,
     status: "ready",
     feederStatus: "idle",
     startedAt: null,
@@ -254,4 +264,81 @@ test("buildLiveFfmpegArgs handles dual audio tracks, hybrid AAC 44.1kHz, proxy/r
   assert.ok(silentArgs.includes("anullsrc=channel_layout=stereo:sample_rate=44100"));
   assert.ok(silentArgs.includes("-shortest"));
 });
+
+test("parsePlaylistItemsJson and normalizeLivePlaylistItems safely parse ordered playlists and fallbacks", () => {
+  assert.deepEqual(parsePlaylistItemsJson(null), []);
+  assert.deepEqual(parsePlaylistItemsJson("{invalid"), []);
+
+  const parsed = parsePlaylistItemsJson(
+    JSON.stringify([
+      { id: "a", type: "cloud_job", jobId: 42, title: "Part 1" },
+      { id: "bad", type: "cloud_job", jobId: -1 },
+      { id: "b", type: "url", url: "https://cdn.example.com/2.mp4" },
+    ])
+  );
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].jobId, 42);
+  assert.equal(parsed[1].url, "https://cdn.example.com/2.mp4");
+
+  const fallbackJob = normalizeLivePlaylistItems({
+    sourceMode: "cloud_job",
+    sourceJobId: 9,
+    playlistItems: [],
+  });
+  assert.equal(fallbackJob.length, 1);
+  assert.equal(fallbackJob[0].type, "cloud_job");
+  assert.equal(fallbackJob[0].jobId, 9);
+
+  const externalEmpty = normalizeLivePlaylistItems({
+    sourceMode: "external",
+    sourceJobId: 9,
+  });
+  assert.deepEqual(externalEmpty, []);
+});
+
+test("buildThumbnailCaptureArgs extracts a 1280x720 MJPEG frame at bounded offset", () => {
+  const args = buildThumbnailCaptureArgs({
+    input: "https://cdn.example.com/video.mp4",
+    offsetSecs: 30,
+    headers: "User-Agent: N3XUS\r\n",
+    httpProxy: "http://proxy.example.com:8080",
+  });
+  assert.ok(args.includes("-ss"));
+  assert.equal(args[args.indexOf("-ss") + 1], "30");
+  assert.ok(args.includes("-http_proxy"));
+  assert.ok(args.includes("-headers"));
+  assert.ok(args.includes("-frames:v"));
+  assert.ok(args.includes("mjpeg"));
+  assert.equal(args[args.length - 1], "pipe:1");
+
+  const zeroArgs = buildThumbnailCaptureArgs({
+    input: "http://127.0.0.1:41234/stream/tok",
+    offsetSecs: 0,
+    httpProxy: "http://proxy.example.com:8080",
+  });
+  assert.equal(zeroArgs.includes("-ss"), false);
+  assert.equal(zeroArgs.includes("-http_proxy"), false);
+});
+
+test("buildPlaylistTrackMpegTsArgs and buildPlaylistBroadcasterArgs wire continuous MPEG-TS -> FLV RTMP", () => {
+  const trackArgs = buildPlaylistTrackMpegTsArgs({
+    input: "https://cdn.example.com/track1.mp4",
+    hasAudio: false,
+    reconnectHttp: true,
+  });
+  assert.ok(trackArgs.includes("-re"));
+  assert.ok(trackArgs.includes("anullsrc=channel_layout=stereo:sample_rate=44100"));
+  assert.ok(trackArgs.includes("mpegts"));
+  assert.equal(trackArgs[trackArgs.length - 1], "pipe:1");
+
+  const broadcasterArgs = buildPlaylistBroadcasterArgs("rtmp://a.rtmp.youtube.com/live2/secret");
+  assert.ok(broadcasterArgs.includes("mpegts"));
+  assert.ok(broadcasterArgs.includes("pipe:0"));
+  assert.ok(broadcasterArgs.includes("aac_adtstoasc"));
+  assert.equal(
+    broadcasterArgs.slice(-3).join(" "),
+    "-f flv rtmp://a.rtmp.youtube.com/live2/secret"
+  );
+});
+
 

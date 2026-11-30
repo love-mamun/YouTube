@@ -4,10 +4,13 @@ import * as zod from "zod";
 import { desc, eq } from "drizzle-orm";
 import { db, liveBroadcastsTable, videoJobsTable } from "@workspace/db";
 import {
+  captureAndUploadLiveThumbnail,
   createYouTubeLiveBroadcast,
   deleteYouTubeLiveBroadcast,
   extractYouTubeApiError,
+  getBroadcastLiveMonitor,
   listLiveBroadcastsMasked,
+  postBroadcastLiveChatMessage,
   startLiveFeeder,
   stopLiveFeeder,
   syncYouTubeLiveBroadcast,
@@ -15,6 +18,14 @@ import {
 } from "../lib/youtube-live";
 
 const router: IRouter = Router();
+
+const PlaylistItemSchema = zod.object({
+  id: zod.string().max(64).optional(),
+  type: zod.enum(["cloud_job", "url"]),
+  jobId: zod.number().int().positive().nullable().optional(),
+  url: zod.string().trim().max(2048).nullable().optional(),
+  title: zod.string().trim().max(200).nullable().optional(),
+});
 
 const CreateBroadcastSchema = zod.object({
   channelId: zod.number().int().positive().nullable().optional(),
@@ -28,13 +39,24 @@ const CreateBroadcastSchema = zod.object({
   sourceMode: zod.enum(["external", "cloud_job", "url"]).default("external"),
   sourceJobId: zod.number().int().positive().nullable().optional(),
   sourceUrl: zod.string().trim().max(2048).nullable().optional(),
+  playlistItems: zod.array(PlaylistItemSchema).max(50).nullable().optional(),
   loopStream: zod.boolean().default(false),
   ffmpegMode: zod.enum(["copy", "transcode"]).default("copy"),
   autoStartFeeder: zod.boolean().optional(),
+  autoThumbnail: zod.boolean().default(false),
+  thumbnailOffsetSecs: zod.number().int().min(0).max(3600).default(10),
 });
 
 const TransitionSchema = zod.object({
   targetStatus: zod.enum(["testing", "live", "complete"]),
+});
+
+const CaptureThumbnailSchema = zod.object({
+  offsetSecs: zod.number().int().min(0).max(3600).optional(),
+});
+
+const ChatMessageSchema = zod.object({
+  message: zod.string().trim().min(1, "Message is required").max(200),
 });
 
 function parseIdParam(raw: string): number | null {
@@ -203,6 +225,63 @@ router.post("/live/broadcasts/:id/stop-feeder", async (req, res): Promise<void> 
   try {
     const updated = await stopLiveFeeder(id);
     res.json(updated);
+  } catch (err) {
+    sendLiveError(res, err, 400);
+  }
+});
+
+router.post("/live/broadcasts/:id/capture-thumbnail", async (req, res): Promise<void> => {
+  const id = parseIdParam(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: "Invalid broadcast ID." });
+    return;
+  }
+
+  const parsed = CaptureThumbnailSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid thumbnail capture offset." });
+    return;
+  }
+
+  try {
+    const updated = await captureAndUploadLiveThumbnail(id, parsed.data);
+    res.json(updated);
+  } catch (err) {
+    sendLiveError(res, err, 400);
+  }
+});
+
+router.get("/live/broadcasts/:id/monitor", async (req, res): Promise<void> => {
+  const id = parseIdParam(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: "Invalid broadcast ID." });
+    return;
+  }
+
+  try {
+    const snapshot = await getBroadcastLiveMonitor(id);
+    res.json(snapshot);
+  } catch (err) {
+    sendLiveError(res, err, 400);
+  }
+});
+
+router.post("/live/broadcasts/:id/chat", async (req, res): Promise<void> => {
+  const id = parseIdParam(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: "Invalid broadcast ID." });
+    return;
+  }
+
+  const parsed = ChatMessageSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid chat message." });
+    return;
+  }
+
+  try {
+    const item = await postBroadcastLiveChatMessage(id, parsed.data.message);
+    res.status(201).json(item);
   } catch (err) {
     sendLiveError(res, err, 400);
   }

@@ -48,6 +48,7 @@ import {
   HardDrive,
   RotateCcw,
   Cloud,
+  Clock,
 } from "lucide-react";
 import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
@@ -556,6 +557,26 @@ export default function Settings() {
   const [logoUploading, setLogoUploading] = useState(false);
   const [logoOk, setLogoOk] = useState(false);
   const [logoError, setLogoError] = useState<string | null>(null);
+
+  // Render keep-alive (10-min self-ping) state
+  const [keepAliveStatus, setKeepAliveStatus] = useState<{
+    enabled: boolean;
+    targetUrl: string | null;
+    intervalMinutes: number;
+    lastPingAt: string | null;
+    lastStatus: number | null;
+    lastLatencyMs: number | null;
+    lastError: string | null;
+    autoDetectedUrl: string | null;
+    effectiveTargetUrl: string | null;
+    timerActive: boolean;
+  } | null>(null);
+  const [keepAliveEnabled, setKeepAliveEnabled] = useState(false);
+  const [keepAliveUrlInput, setKeepAliveUrlInput] = useState("");
+  const [keepAliveSaving, setKeepAliveSaving] = useState(false);
+  const [keepAlivePinging, setKeepAlivePinging] = useState(false);
+  const [keepAliveSavedOk, setKeepAliveSavedOk] = useState(false);
+  const [keepAliveError, setKeepAliveError] = useState<string | null>(null);
 
   const queryClient = useQueryClient();
 
@@ -1351,6 +1372,83 @@ export default function Settings() {
     }
   };
 
+  const fetchKeepAliveStatus = async () => {
+    try {
+      const res = await fetch(`${BASE}/api/settings/keepalive`, {
+        credentials: "include",
+      });
+      if (res.ok) {
+        const data = (await res.json()) as NonNullable<typeof keepAliveStatus>;
+        setKeepAliveStatus(data);
+        setKeepAliveEnabled(Boolean(data.enabled));
+        setKeepAliveUrlInput(data.targetUrl ?? "");
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const saveKeepAlive = async (enabled: boolean, targetUrl: string) => {
+    setKeepAliveSaving(true);
+    setKeepAliveError(null);
+    setKeepAliveSavedOk(false);
+    try {
+      const res = await fetch(`${BASE}/api/settings/keepalive`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled,
+          targetUrl: targetUrl.trim() ? targetUrl.trim() : null,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as NonNullable<typeof keepAliveStatus> & {
+        error?: string;
+      };
+      if (!res.ok) {
+        setKeepAliveError(data.error ?? `Failed to save keep-alive (${res.status})`);
+        return;
+      }
+      setKeepAliveStatus(data);
+      setKeepAliveEnabled(Boolean(data.enabled));
+      setKeepAliveUrlInput(data.targetUrl ?? "");
+      setKeepAliveSavedOk(true);
+      setTimeout(() => setKeepAliveSavedOk(false), 3500);
+    } catch {
+      setKeepAliveError("Network error saving Render keep-alive configuration.");
+    } finally {
+      setKeepAliveSaving(false);
+    }
+  };
+
+  const handleToggleKeepAlive = async (next: boolean) => {
+    setKeepAliveEnabled(next);
+    await saveKeepAlive(next, keepAliveUrlInput);
+  };
+
+  const handlePingKeepAliveNow = async () => {
+    setKeepAlivePinging(true);
+    setKeepAliveError(null);
+    try {
+      const res = await fetch(`${BASE}/api/settings/keepalive/ping`, {
+        method: "POST",
+        credentials: "include",
+      });
+      const data = (await res.json().catch(() => ({}))) as NonNullable<typeof keepAliveStatus> & {
+        error?: string;
+      };
+      if (!res.ok) {
+        setKeepAliveError(data.error ?? `Ping failed (${res.status})`);
+        return;
+      }
+      setKeepAliveStatus(data);
+    } catch {
+      setKeepAliveError("Network error running self-ping.");
+    } finally {
+      setKeepAlivePinging(false);
+    }
+  };
+
   useEffect(() => {
     if (!authed) return;
     fetchYtChannels();
@@ -1362,6 +1460,7 @@ export default function Settings() {
     fetchStorageStatus();
     fetchCloudStorageStatus();
     fetchLogoStatus();
+    fetchKeepAliveStatus();
   }, [authed]);
 
   useEffect(() => {
@@ -1711,6 +1810,7 @@ export default function Settings() {
           {[
             { id: "section-cookies", label: "Diagnostics & Cookies" },
             { id: "section-storage", label: "Storage" },
+            { id: "section-keepalive", label: "Render Keep-Alive" },
             { id: "section-cloud-storage", label: "Cloud Offload" },
             { id: "section-proxy", label: "Proxy" },
             { id: "section-channels", label: "Channels & Pages" },
@@ -2307,6 +2407,160 @@ export default function Settings() {
               <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
               <span>
                 Downloader storage updated to <span className="font-mono">{storageInfo?.active.path}</span>. All new downloads will write here.
+              </span>
+            </div>
+          )}
+        </Card>
+
+        {/* ── Render Keep-Alive (10-Minute Self-Ping) ────────────────────── */}
+        <Card
+          id="section-keepalive"
+          className="p-4 sm:p-6 border-border bg-card space-y-5 scroll-mt-20"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-lg bg-primary/12 flex items-center justify-center shrink-0 mt-0.5">
+                <Clock className="w-4 h-4 text-primary" />
+              </div>
+              <div>
+                <h2 className="text-base font-display font-semibold text-foreground">
+                  Render Keep-Alive{" "}
+                  <span className="text-xs font-normal text-muted-foreground">
+                    · 10-Min Self-Ping
+                  </span>
+                </h2>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  Pings your public <span className="font-mono text-foreground">/api/healthz</span> URL every{" "}
+                  <span className="font-mono tabular-nums">{keepAliveStatus?.intervalMinutes ?? 10}</span> minutes so free Render web services stay awake during live streams and scheduled uploads.
+                </p>
+              </div>
+            </div>
+
+            {keepAliveStatus?.enabled && keepAliveStatus?.timerActive ? (
+              <span className="text-xs font-mono text-emerald-400 flex items-center gap-1 shrink-0">
+                <CheckCircle2 className="w-3.5 h-3.5" /> Active
+              </span>
+            ) : (
+              <span className="text-xs font-mono text-muted-foreground shrink-0">
+                Paused
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center justify-between gap-4 border-t border-border pt-4">
+            <div>
+              <p className="text-sm font-medium text-foreground">
+                Auto-Ping Every 10 Minutes
+              </p>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                Automatically runs background health checks without external cron monitors.
+              </p>
+            </div>
+            <Switch
+              checked={keepAliveEnabled}
+              onCheckedChange={handleToggleKeepAlive}
+              disabled={keepAliveSaving}
+              aria-label="Auto-Ping Every 10 Minutes"
+            />
+          </div>
+
+          <div className="space-y-2 border-t border-border pt-4">
+            <div className="flex items-center justify-between gap-2">
+              <Label className="text-xs font-medium text-muted-foreground">
+                Public App URL (optional override)
+              </Label>
+              {keepAliveStatus?.autoDetectedUrl && (
+                <span className="text-[11px] font-mono text-muted-foreground truncate max-w-[300px]">
+                  Auto: {keepAliveStatus.autoDetectedUrl}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-col sm:flex-row gap-2">
+              <Input
+                value={keepAliveUrlInput}
+                onChange={(e) => setKeepAliveUrlInput(e.target.value)}
+                placeholder={
+                  keepAliveStatus?.autoDetectedUrl ||
+                  "https://your-service.onrender.com/api/healthz"
+                }
+                className="flex-1 font-mono text-xs bg-muted/50 border-border focus:border-primary min-h-[44px] h-11"
+              />
+              <Button
+                type="button"
+                onClick={() => saveKeepAlive(keepAliveEnabled, keepAliveUrlInput)}
+                disabled={keepAliveSaving}
+                className="font-medium text-xs gap-1.5 min-h-[44px] h-11 bg-primary text-primary-foreground hover:bg-primary/90 whitespace-nowrap shrink-0"
+              >
+                {keepAliveSaving ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : keepAliveSavedOk ? (
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Save className="w-3.5 h-3.5" />
+                )}
+                {keepAliveSavedOk ? "Saved" : "Save URL"}
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={handlePingKeepAliveNow}
+                disabled={keepAlivePinging}
+                className="font-medium text-xs gap-1.5 min-h-[44px] h-11 border-border bg-muted/40 hover:bg-muted whitespace-nowrap shrink-0"
+              >
+                {keepAlivePinging ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" />
+                )}
+                Ping Now
+              </Button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 border-t border-border pt-4 text-xs">
+            <div>
+              <p className="text-muted-foreground">Last Ping</p>
+              <p className="font-mono text-foreground mt-0.5 tabular-nums">
+                {formatDateSafe(keepAliveStatus?.lastPingAt, "datetime") ?? "Never"}
+              </p>
+            </div>
+            <div>
+              <p className="text-muted-foreground">Last Status</p>
+              <p
+                className={`font-mono mt-0.5 tabular-nums ${
+                  keepAliveStatus?.lastStatus && keepAliveStatus.lastStatus < 400
+                    ? "text-emerald-400"
+                    : keepAliveStatus?.lastStatus
+                    ? "text-red-400"
+                    : "text-foreground"
+                }`}
+              >
+                {keepAliveStatus?.lastStatus ? `HTTP ${keepAliveStatus.lastStatus}` : "—"}
+              </p>
+            </div>
+            <div>
+              <p className="text-muted-foreground">Latency</p>
+              <p className="font-mono text-foreground mt-0.5 tabular-nums">
+                {keepAliveStatus?.lastLatencyMs !== null &&
+                keepAliveStatus?.lastLatencyMs !== undefined
+                  ? `${keepAliveStatus.lastLatencyMs} ms`
+                  : "—"}
+              </p>
+            </div>
+          </div>
+
+          {(keepAliveError || keepAliveStatus?.lastError) && (
+            <div className="flex items-start gap-2 text-xs text-red-300 bg-red-500/10 border border-red-500/25 rounded-lg p-3">
+              <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+              <span>{keepAliveError ?? keepAliveStatus?.lastError}</span>
+            </div>
+          )}
+
+          {keepAliveSavedOk && (
+            <div className="flex items-center gap-2 text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg p-3">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>
+                Render Keep-Alive settings saved{keepAliveEnabled ? " and 10-minute scheduler is active" : " (paused)"}.
               </span>
             </div>
           )}

@@ -524,6 +524,11 @@ const SCHEMA_STATEMENTS = [
     source_url TEXT,
     loop_stream BOOLEAN NOT NULL DEFAULT FALSE,
     ffmpeg_mode TEXT NOT NULL DEFAULT 'copy',
+    auto_thumbnail BOOLEAN NOT NULL DEFAULT FALSE,
+    thumbnail_offset_secs INTEGER NOT NULL DEFAULT 10,
+    thumbnail_status TEXT NOT NULL DEFAULT 'none',
+    thumbnail_data_url TEXT,
+    playlist_items_json TEXT,
     status TEXT NOT NULL DEFAULT 'ready',
     feeder_status TEXT NOT NULL DEFAULT 'idle',
     started_at TIMESTAMP,
@@ -532,6 +537,11 @@ const SCHEMA_STATEMENTS = [
     created_at TIMESTAMP NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMP DEFAULT NOW()
   );`,
+  `ALTER TABLE live_broadcasts ADD COLUMN IF NOT EXISTS auto_thumbnail BOOLEAN NOT NULL DEFAULT FALSE;`,
+  `ALTER TABLE live_broadcasts ADD COLUMN IF NOT EXISTS thumbnail_offset_secs INTEGER NOT NULL DEFAULT 10;`,
+  `ALTER TABLE live_broadcasts ADD COLUMN IF NOT EXISTS thumbnail_status TEXT NOT NULL DEFAULT 'none';`,
+  `ALTER TABLE live_broadcasts ADD COLUMN IF NOT EXISTS thumbnail_data_url TEXT;`,
+  `ALTER TABLE live_broadcasts ADD COLUMN IF NOT EXISTS playlist_items_json TEXT;`,
 ];
 
 let pool: pg.Pool | null = null;
