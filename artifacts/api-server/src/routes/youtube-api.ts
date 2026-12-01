@@ -1,5 +1,5 @@
 import { Router, type IRouter } from "express";
-import { google } from "googleapis";
+import { createYouTubeClient } from "../lib/google-clients";
 import { db, videoJobsTable } from "@workspace/db";
 import { getYouTubeOAuth2Client } from "../lib/youtube-publisher";
 import { startVideoProcessing } from "../lib/video-processor";
@@ -11,7 +11,7 @@ const router: IRouter = Router();
 router.get("/youtube/channel-info", async (_req, res): Promise<void> => {
   try {
     const auth = await getYouTubeOAuth2Client();
-    const yt = google.youtube({ version: "v3", auth });
+    const yt = createYouTubeClient(auth);
 
     const response = await yt.channels.list({
       part: ["snippet", "statistics", "brandingSettings"],
@@ -58,7 +58,7 @@ router.get("/youtube/channel-info", async (_req, res): Promise<void> => {
 router.get("/youtube/my-videos", async (req, res): Promise<void> => {
   try {
     const auth = await getYouTubeOAuth2Client();
-    const yt = google.youtube({ version: "v3", auth });
+    const yt = createYouTubeClient(auth);
     const maxResults = Math.min(50, parseInt(String(req.query.maxResults || "25"), 10));
     const pageToken = req.query.pageToken as string | undefined;
 
@@ -103,7 +103,7 @@ router.get("/youtube/video/:videoId/stats", async (req, res): Promise<void> => {
   try {
     const { videoId } = req.params;
     const auth = await getYouTubeOAuth2Client();
-    const yt = google.youtube({ version: "v3", auth });
+    const yt = createYouTubeClient(auth);
 
     const response = await yt.videos.list({ part: ["snippet", "statistics", "contentDetails", "status"], id: [videoId] });
     const video = response.data.items?.[0];
@@ -140,7 +140,7 @@ router.post("/youtube/video/:videoId/update-metadata", async (req, res): Promise
     };
 
     const auth = await getYouTubeOAuth2Client();
-    const yt = google.youtube({ version: "v3", auth });
+    const yt = createYouTubeClient(auth);
 
     const current = await yt.videos.list({ part: ["snippet"], id: [videoId] });
     const currentSnippet = current.data.items?.[0]?.snippet;
@@ -168,7 +168,7 @@ router.post("/youtube/video/:videoId/update-metadata", async (req, res): Promise
 router.get("/youtube/trending", async (req, res): Promise<void> => {
   try {
     const auth = await getYouTubeOAuth2Client();
-    const yt = google.youtube({ version: "v3", auth });
+    const yt = createYouTubeClient(auth);
     const categoryId = String(req.query.categoryId || "0");
     const regionCode = String(req.query.regionCode || "US");
     const maxResults = Math.min(25, parseInt(String(req.query.maxResults || "20"), 10));
@@ -212,7 +212,7 @@ router.get("/youtube/search", async (req, res): Promise<void> => {
     if (!q) { res.status(400).json({ error: "Query parameter q is required" }); return; }
 
     const auth = await getYouTubeOAuth2Client();
-    const yt = google.youtube({ version: "v3", auth });
+    const yt = createYouTubeClient(auth);
     const maxResults = Math.min(20, parseInt(String(req.query.maxResults || "15"), 10));
     const order = String(req.query.order || "relevance") as "relevance" | "viewCount" | "date" | "rating";
 
@@ -256,7 +256,7 @@ router.get("/youtube/video/:videoId/comments", async (req, res): Promise<void> =
     const { videoId } = req.params;
     const maxResults = Math.min(50, parseInt(String(req.query.maxResults || "20"), 10));
     const auth = await getYouTubeOAuth2Client();
-    const yt = google.youtube({ version: "v3", auth });
+    const yt = createYouTubeClient(auth);
 
     const response = await yt.commentThreads.list({ part: ["snippet"], videoId, maxResults, order: "relevance" });
     const comments = (response.data.items || []).map((item) => {
@@ -290,7 +290,7 @@ router.post("/youtube/video/:videoId/comment-reply", async (req, res): Promise<v
     if (!parentCommentId || !text?.trim()) { res.status(400).json({ error: "parentCommentId and text are required" }); return; }
 
     const auth = await getYouTubeOAuth2Client();
-    const yt = google.youtube({ version: "v3", auth });
+    const yt = createYouTubeClient(auth);
 
     const response = await yt.comments.insert({
       part: ["snippet"],
@@ -329,7 +329,7 @@ router.post("/youtube/import-video", async (req, res): Promise<void> => {
 router.get("/youtube/playlists", async (_req, res): Promise<void> => {
   try {
     const auth = await getYouTubeOAuth2Client();
-    const yt = google.youtube({ version: "v3", auth });
+    const yt = createYouTubeClient(auth);
 
     const response = await yt.playlists.list({ part: ["snippet", "contentDetails"], mine: true, maxResults: 50 });
     const playlists = (response.data.items || []).map((p) => ({
@@ -355,7 +355,7 @@ router.post("/youtube/video/:videoId/add-to-playlist", async (req, res): Promise
     if (!playlistId) { res.status(400).json({ error: "playlistId is required" }); return; }
 
     const auth = await getYouTubeOAuth2Client();
-    const yt = google.youtube({ version: "v3", auth });
+    const yt = createYouTubeClient(auth);
 
     await yt.playlistItems.insert({
       part: ["snippet"],
@@ -374,7 +374,7 @@ router.post("/youtube/video/:videoId/add-to-playlist", async (req, res): Promise
 router.get("/youtube/categories", async (req, res): Promise<void> => {
   try {
     const auth = await getYouTubeOAuth2Client();
-    const yt = google.youtube({ version: "v3", auth });
+    const yt = createYouTubeClient(auth);
 
     const response = await yt.videoCategories.list({ part: ["snippet"], regionCode: String(req.query.regionCode || "US"), hl: "en" });
     const categories = (response.data.items || [])

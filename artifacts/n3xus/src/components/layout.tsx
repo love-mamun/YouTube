@@ -12,6 +12,7 @@ import {
   MonitorPlay,
   Plus,
   Radio,
+  Link2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useState, useEffect } from "react";
@@ -27,6 +28,7 @@ const primaryNavItems = [
   { href: "/new", label: "New Mission", shortLabel: "New", icon: PlusSquare },
   { href: "/4k-mission", label: "4K Studio", shortLabel: "4K", icon: MonitorPlay },
   { href: "/live", label: "Live Stream", shortLabel: "Live", icon: Radio },
+  { href: "/direct-publish", label: "Direct URL", shortLabel: "Direct", icon: Link2 },
 ];
 
 const workspaceNavItems = [

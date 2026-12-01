@@ -4,7 +4,7 @@
   "license": "MIT",
   "scripts": {
     "dev": "sh -c '[ -d artifacts/n3xus/dist/public ] || npm run build --workspace=artifacts/n3xus; PORT=3000 exec tsx artifacts/api-server/src/index.ts'",
-    "start": "node --enable-source-maps artifacts/api-server/dist/index.mjs",
+    "start": "node --max-old-space-size=256 artifacts/api-server/dist/index.mjs",
     "build": "npm run typecheck:libs && npm run build --workspace=artifacts/n3xus && npm run build --workspace=artifacts/api-server",
     "typecheck:libs": "tsc --build",
     "typecheck": "npm run typecheck:libs && npm run typecheck --workspaces --if-present"

@@ -1,4 +1,4 @@
-import { google } from "googleapis";
+import { createOAuth2Client, createYouTubeClient } from "./google-clients";
 import { eq, and } from "drizzle-orm";
 import { db, apiTokensTable, publishLogsTable, videoJobsTable, thumbnailsTable, channelsTable } from "@workspace/db";
 import { logger } from "./logger";
@@ -134,7 +134,7 @@ export async function getYouTubeOAuth2Client(channelId?: number | null) {
     throw new Error("YouTube Client ID and Secret are not configured — add them in Settings.");
   }
 
-  const oauth2Client = new google.auth.OAuth2(clientId, clientSecret);
+  const oauth2Client = createOAuth2Client(clientId, clientSecret);
   oauth2Client.setCredentials({
     access_token: token.accessToken,
     refresh_token: token.refreshToken ?? undefined,
@@ -213,7 +213,7 @@ async function getYouTubeClient(channelId?: number | null) {
     throw new Error("YouTube Client ID and Secret are not configured — add them in Settings.");
   }
 
-  const oauth2Client = new google.auth.OAuth2(clientId, clientSecret);
+  const oauth2Client = createOAuth2Client(clientId, clientSecret);
 
   oauth2Client.setCredentials({
     access_token: token.accessToken,
@@ -230,7 +230,7 @@ async function getYouTubeClient(channelId?: number | null) {
     }
   });
 
-  return google.youtube({ version: "v3", auth: oauth2Client });
+  return createYouTubeClient(oauth2Client);
 }
 
 async function updateJobProgressThrottled(

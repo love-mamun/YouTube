@@ -1,5 +1,5 @@
 import { Router, type IRouter } from "express";
-import { google } from "googleapis";
+import { createOAuth2Client, createYouTubeClient } from "../lib/google-clients";
 import { eq, and } from "drizzle-orm";
 import { db, apiTokensTable, channelsTable } from "@workspace/db";
 import { logger } from "../lib/logger";
@@ -46,7 +46,7 @@ async function getOAuthClient(req?: {
     (primaryDomain ? `https://${primaryDomain}` : "http://localhost:3000");
   const redirectBase = rawBase.replace(/\/+$/, "");
 
-  return new google.auth.OAuth2(
+  return createOAuth2Client(
     clientId,
     clientSecret,
     `${redirectBase}/api/auth/youtube/callback`,
@@ -116,7 +116,7 @@ router.get("/auth/youtube/callback", async (req, res): Promise<void> => {
     }
     oauth2Client.setCredentials(tokens);
 
-    const yt = google.youtube({ version: "v3", auth: oauth2Client });
+    const yt = createYouTubeClient(oauth2Client);
     const channelRes = await yt.channels.list({
       part: ["snippet", "statistics"],
       mine: true,

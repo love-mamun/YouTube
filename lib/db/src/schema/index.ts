@@ -5,3 +5,4 @@ export * from "./channels";
 export * from "./publishLogs";
 export * from "./appConfig";
 export * from "./liveBroadcasts";
+export * from "./directPublishes";

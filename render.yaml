@@ -12,6 +12,12 @@ services:
         value: production
       - key: PORT
         value: "10000"
+      - key: FFMPEG_LOW_RAM
+        value: "true"
+      - key: MALLOC_ARENA_MAX
+        value: "2"
+      - key: UV_THREADPOOL_SIZE
+        value: "2"
       - key: SESSION_SECRET
         generateValue: true
       - key: SETTINGS_PASSWORD

@@ -13,6 +13,7 @@ import * as net from "net";
 import { eq } from "drizzle-orm";
 import { db, appConfigTable } from "@workspace/db";
 import { logger } from "./logger";
+import { getYtDlpChildNodeHeapLimitMB } from "./resource-guard";
 
 export const YT_COOKIES_DB_KEY = "yt_cookies";
 export const YT_PROXY_DB_KEY = "YTDLP_PROXY_URL";
@@ -307,10 +308,14 @@ export function getStorageCandidatesAndStatus(): {
 }
 
 const YTDLP_PYTHONPATH = "/home/runner/workspace/.pythonlibs/lib/python3.12/site-packages";
-const BASE_YTDLP_ENV = {
+const CHILD_NODE_HEAP_MB = getYtDlpChildNodeHeapLimitMB();
+const BASE_YTDLP_ENV: NodeJS.ProcessEnv = {
   ...process.env,
   NO_PROXY: "127.0.0.1,localhost",
   no_proxy: "127.0.0.1,localhost",
+  MALLOC_ARENA_MAX: "2",
+  UV_THREADPOOL_SIZE: "2",
+  NODE_OPTIONS: `--max-old-space-size=${CHILD_NODE_HEAP_MB} --max-semi-space-size=4`,
 };
 export const YTDLP_ENV = existsSync(YTDLP_PYTHONPATH)
   ? { ...BASE_YTDLP_ENV, PYTHONPATH: YTDLP_PYTHONPATH }

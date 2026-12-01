@@ -1,15 +1,8 @@
 import { eq } from "drizzle-orm";
 import { db, appConfigTable } from "@workspace/db";
-import {
-  S3Client,
-  HeadBucketCommand,
-  HeadObjectCommand,
-  PutObjectCommand,
-  GetObjectCommand,
-  DeleteObjectCommand,
-} from "@aws-sdk/client-s3";
-import { Upload } from "@aws-sdk/lib-storage";
-import { google } from "googleapis";
+import type { S3Client } from "@aws-sdk/client-s3";
+import { createDriveClient, createJwtClient, createOAuth2Client } from "./google-clients";
+import { isLowRamMode } from "./resource-guard";
 import { createReadStream, createWriteStream, statSync } from "fs";
 import { pipeline } from "stream/promises";
 import { PassThrough, Readable } from "stream";
@@ -17,6 +10,23 @@ import * as net from "net";
 import * as path from "path";
 import { getConfig } from "./app-config";
 import { logger } from "./logger";
+
+let s3ModPromise: Promise<typeof import("@aws-sdk/client-s3")> | null = null;
+let libStorageModPromise: Promise<typeof import("@aws-sdk/lib-storage")> | null = null;
+
+function getS3Mod() {
+  if (!s3ModPromise) {
+    s3ModPromise = import("@aws-sdk/client-s3");
+  }
+  return s3ModPromise;
+}
+
+function getLibStorageMod() {
+  if (!libStorageModPromise) {
+    libStorageModPromise = import("@aws-sdk/lib-storage");
+  }
+  return libStorageModPromise;
+}
 
 export const CLOUD_STORAGE_CONFIG_KEY = "CLOUD_STORAGE_CONFIG";
 export const CLOUD_STORAGE_GDRIVE_TOKENS_KEY = "CLOUD_STORAGE_GDRIVE_TOKENS";
@@ -566,7 +576,7 @@ export async function getGDriveOAuthUrl(req?: {
   const cfg = await getCloudStorageConfig();
   const { clientId, clientSecret } = await resolveGDriveOAuthCredentials(cfg);
   const redirectBase = resolveOriginFromRequest(req);
-  const oauth2 = new google.auth.OAuth2(
+  const oauth2 = createOAuth2Client(
     clientId,
     clientSecret,
     `${redirectBase}/api/auth/gdrive/callback`
@@ -585,7 +595,7 @@ export async function handleGDriveOAuthCallback(
   const cfg = await getCloudStorageConfig();
   const { clientId, clientSecret } = await resolveGDriveOAuthCredentials(cfg);
   const redirectBase = resolveOriginFromRequest(req);
-  const oauth2 = new google.auth.OAuth2(
+  const oauth2 = createOAuth2Client(
     clientId,
     clientSecret,
     `${redirectBase}/api/auth/gdrive/callback`
@@ -596,7 +606,7 @@ export async function handleGDriveOAuthCallback(
   }
   oauth2.setCredentials(tokens);
 
-  const drive = google.drive({ version: "v3", auth: oauth2 });
+  const drive = createDriveClient(oauth2);
   let email: string | null = null;
   try {
     const about = await drive.about.get({ fields: "user(emailAddress)" });
@@ -626,12 +636,12 @@ async function getDriveClient(cfg: CloudStorageConfig) {
   if (cfg.gdriveAuthMode === "service_account") {
     const parsed = parseServiceAccountJson(cfg.gdriveServiceAccountJson);
     if (!parsed.ok) throw new Error(parsed.error);
-    const jwt = new google.auth.JWT({
+    const jwt = createJwtClient({
       email: parsed.clientEmail,
       key: parsed.privateKey,
       scopes: ["https://www.googleapis.com/auth/drive"],
     });
-    return google.drive({ version: "v3", auth: jwt });
+    return createDriveClient(jwt);
   }
 
   const stored = await getGDriveOAuthTokens();
@@ -639,7 +649,7 @@ async function getDriveClient(cfg: CloudStorageConfig) {
     throw new Error("Google Drive is not connected. Click 'Connect Google Drive' in Settings.");
   }
   const { clientId, clientSecret } = await resolveGDriveOAuthCredentials(cfg);
-  const oauth2 = new google.auth.OAuth2(clientId, clientSecret);
+  const oauth2 = createOAuth2Client(clientId, clientSecret);
   oauth2.setCredentials({
     access_token: stored.accessToken,
     refresh_token: stored.refreshToken ?? undefined,
@@ -654,11 +664,12 @@ async function getDriveClient(cfg: CloudStorageConfig) {
       }).catch(() => {});
     }
   });
-  return google.drive({ version: "v3", auth: oauth2 });
+  return createDriveClient(oauth2);
 }
 
-function buildS3Client(cfg: CloudStorageConfig): S3Client {
-  return new S3Client({
+async function buildS3Client(cfg: CloudStorageConfig): Promise<S3Client> {
+  const { S3Client: S3ClientCtor } = await getS3Mod();
+  return new S3ClientCtor({
     region: cfg.region || (cfg.provider === "r2" ? "auto" : "us-east-1"),
     endpoint: cfg.endpoint,
     forcePathStyle: cfg.provider === "s3" ? cfg.forcePathStyle : false,
@@ -700,7 +711,8 @@ export async function testCloudStorageConnection(
   const startedAt = Date.now();
 
   if (cfg.provider === "r2" || cfg.provider === "s3") {
-    const client = buildS3Client(cfg);
+    const { HeadBucketCommand, PutObjectCommand, DeleteObjectCommand } = await getS3Mod();
+    const client = await buildS3Client(cfg);
     await client.send(new HeadBucketCommand({ Bucket: cfg.bucket }));
     const probeKey = `${cfg.prefix ? `${cfg.prefix.replace(/\/+$/, "")}/` : ""}_n3xus_probe_${Date.now()}.txt`;
     await client.send(
@@ -788,8 +800,10 @@ export async function uploadLocalFileToCloudStorage(
   const filename = path.basename(filePath);
 
   if (cfg.provider === "r2" || cfg.provider === "s3") {
-    const client = buildS3Client(cfg);
+    const { Upload } = await getLibStorageMod();
+    const client = await buildS3Client(cfg);
     const key = buildCloudObjectKey(cfg.prefix, jobId, filename);
+    const s3PartSize = isLowRamMode() ? 5 * 1024 * 1024 : 10 * 1024 * 1024;
     const upload = new Upload({
       client,
       params: {
@@ -798,8 +812,8 @@ export async function uploadLocalFileToCloudStorage(
         Body: createReadStream(filePath),
         ContentType: "video/mp4",
       },
-      // Low-RAM bounds: 10 MB parts, 1 concurrent part at a time
-      partSize: 10 * 1024 * 1024,
+      // Low-RAM bounds: 5 MB parts in low-RAM mode, 1 concurrent part at a time
+      partSize: s3PartSize,
       queueSize: 1,
       leavePartsOnError: false,
     });
@@ -862,7 +876,8 @@ export async function openCloudVideoReadableStream(
   const cfg = await getCloudStorageConfig();
 
   if (provider === "r2" || provider === "s3") {
-    const client = buildS3Client({
+    const { GetObjectCommand } = await getS3Mod();
+    const client = await buildS3Client({
       ...cfg,
       provider: provider as "r2" | "s3",
     });
@@ -921,7 +936,8 @@ export async function deleteCloudVideoObject(provider: string, key: string): Pro
   const cfg = await getCloudStorageConfig();
   if (provider === "r2" || provider === "s3") {
     if (!cfg.endpoint || !cfg.bucket || !cfg.accessKeyId || !cfg.secretAccessKey) return;
-    const client = buildS3Client({ ...cfg, provider: provider as "r2" | "s3" });
+    const { DeleteObjectCommand } = await getS3Mod();
+    const client = await buildS3Client({ ...cfg, provider: provider as "r2" | "s3" });
     await client.send(new DeleteObjectCommand({ Bucket: cfg.bucket, Key: key }));
     return;
   }
@@ -965,8 +981,10 @@ export async function uploadStreamToCloudStorage(
   inputStream.pipe(meter);
 
   if (cfg.provider === "r2" || cfg.provider === "s3") {
-    const client = buildS3Client(cfg);
+    const { Upload } = await getLibStorageMod();
+    const client = await buildS3Client(cfg);
     const key = buildCloudObjectKey(cfg.prefix, jobId, filename);
+    const s3PartSize = isLowRamMode() ? 5 * 1024 * 1024 : 10 * 1024 * 1024;
     const upload = new Upload({
       client,
       params: {
@@ -975,8 +993,8 @@ export async function uploadStreamToCloudStorage(
         Body: meter,
         ContentType: contentType,
       },
-      // Low-RAM streaming bounds: 10 MB parts, 1 concurrent part
-      partSize: 10 * 1024 * 1024,
+      // Low-RAM streaming bounds: 5 MB parts in low-RAM mode, 1 concurrent part
+      partSize: s3PartSize,
       queueSize: 1,
       leavePartsOnError: false,
     });
@@ -1044,7 +1062,8 @@ export async function getCloudVideoSize(
   const cfg = await getCloudStorageConfig();
 
   if (provider === "r2" || provider === "s3") {
-    const client = buildS3Client({ ...cfg, provider: provider as "r2" | "s3" });
+    const { HeadObjectCommand } = await getS3Mod();
+    const client = await buildS3Client({ ...cfg, provider: provider as "r2" | "s3" });
     const head = await client.send(new HeadObjectCommand({ Bucket: cfg.bucket, Key: key }));
     return typeof head.ContentLength === "number" && head.ContentLength > 0
       ? head.ContentLength
@@ -1076,7 +1095,8 @@ export async function readCloudVideoRange(
   const rangeHeader = `bytes=${start}-${endInclusive}`;
 
   if (provider === "r2" || provider === "s3") {
-    const client = buildS3Client({ ...cfg, provider: provider as "r2" | "s3" });
+    const { GetObjectCommand } = await getS3Mod();
+    const client = await buildS3Client({ ...cfg, provider: provider as "r2" | "s3" });
     const obj = await client.send(
       new GetObjectCommand({ Bucket: cfg.bucket, Key: key, Range: rangeHeader }),
       signal ? { abortSignal: signal } : undefined

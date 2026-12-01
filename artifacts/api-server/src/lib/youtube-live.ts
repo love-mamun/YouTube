@@ -5,7 +5,7 @@ import * as http from "http";
 import * as net from "net";
 import { Readable } from "stream";
 import { promisify } from "util";
-import { google } from "googleapis";
+import { createYouTubeClient } from "./google-clients";
 import { eq, desc } from "drizzle-orm";
 import {
   db,
@@ -1829,7 +1829,7 @@ export async function createYouTubeLiveBroadcast(input: {
   }
 
   const oauth2Client = await getYouTubeOAuth2Client(resolvedChannelId);
-  const yt = google.youtube({ version: "v3", auth: oauth2Client });
+  const yt = createYouTubeClient(oauth2Client);
 
   const scheduledStartTime = input.scheduledStartAt
     ? new Date(input.scheduledStartAt).toISOString()
@@ -1970,7 +1970,7 @@ export async function syncYouTubeLiveBroadcast(broadcastId: number): Promise<Mas
   if (!row.youtubeBroadcastId) return maskBroadcastRecord(row);
 
   const oauth2Client = await getYouTubeOAuth2Client(row.channelId);
-  const yt = google.youtube({ version: "v3", auth: oauth2Client });
+  const yt = createYouTubeClient(oauth2Client);
 
   const bRes = await yt.liveBroadcasts.list({
     id: [row.youtubeBroadcastId],
@@ -2026,7 +2026,7 @@ export async function transitionYouTubeLiveBroadcast(
   }
 
   const oauth2Client = await getYouTubeOAuth2Client(row.channelId);
-  const yt = google.youtube({ version: "v3", auth: oauth2Client });
+  const yt = createYouTubeClient(oauth2Client);
 
   if ((targetStatus === "testing" || targetStatus === "live") && row.youtubeStreamId) {
     if (row.sourceMode !== "external" && (!activeFeeder || activeFeeder.broadcastId !== broadcastId)) {
@@ -2108,7 +2108,7 @@ export async function deleteYouTubeLiveBroadcast(broadcastId: number): Promise<v
   if (row.youtubeBroadcastId) {
     try {
       const oauth2Client = await getYouTubeOAuth2Client(row.channelId);
-      const yt = google.youtube({ version: "v3", auth: oauth2Client });
+      const yt = createYouTubeClient(oauth2Client);
       await yt.liveBroadcasts.delete({ id: row.youtubeBroadcastId });
     } catch (err) {
       logger.warn({ broadcastId, err }, "Best-effort YouTube broadcast deletion failed");
@@ -2254,7 +2254,7 @@ export async function captureAndUploadLiveThumbnail(
 
     const dataUrl = `data:image/jpeg;base64,${jpegBuf.toString("base64")}`;
     const oauth2Client = await getYouTubeOAuth2Client(row.channelId);
-    const yt = google.youtube({ version: "v3", auth: oauth2Client });
+    const yt = createYouTubeClient(oauth2Client);
 
     await yt.thumbnails.set({
       videoId: row.youtubeBroadcastId,
@@ -2328,7 +2328,7 @@ export async function getBroadcastLiveMonitor(
   }
 
   const oauth2Client = await getYouTubeOAuth2Client(row.channelId);
-  const yt = google.youtube({ version: "v3", auth: oauth2Client });
+  const yt = createYouTubeClient(oauth2Client);
 
   const cached = liveChatCache.get(broadcastId) ?? {
     liveChatId: null,
@@ -2469,7 +2469,7 @@ export async function postBroadcastLiveChatMessage(
   }
 
   const oauth2Client = await getYouTubeOAuth2Client(row.channelId);
-  const yt = google.youtube({ version: "v3", auth: oauth2Client });
+  const yt = createYouTubeClient(oauth2Client);
 
   const inserted = await yt.liveChatMessages.insert({
     part: ["snippet"],

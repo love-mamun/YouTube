@@ -7,6 +7,7 @@ import { resumeStuckJobs } from "./lib/video-processor";
 import { seedSettingsPassword } from "./routes/auth";
 import { syncCookiesFromDb, syncVideoStoreDirFromDb } from "./lib/ytdlp-config";
 import { startRenderKeepAliveScheduler } from "./lib/render-keepalive";
+import { startDirectPublishSchedulers } from "./lib/direct-publisher";
 
 const rawPort = process.env["PORT"] || "3000";
 const port = Number(rawPort);
@@ -42,6 +43,9 @@ async function startServer() {
     startScheduledPublishLoop();
     startRenderKeepAliveScheduler().catch((err) =>
       logger.error({ err }, "startRenderKeepAliveScheduler failed on startup")
+    );
+    startDirectPublishSchedulers().catch((err) =>
+      logger.error({ err }, "startDirectPublishSchedulers failed on startup")
     );
     resumeStuckJobs().catch((err) =>
       logger.error({ err }, "resumeStuckJobs failed on startup")

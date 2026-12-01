@@ -1,6 +1,6 @@
 import { spawn, execFile } from "child_process";
 import { promisify } from "util";
-import { existsSync, unlinkSync, statSync, readdirSync } from "fs";
+import { existsSync, unlinkSync, statSync, readdirSync, mkdirSync, writeFileSync, chmodSync, renameSync } from "fs";
 import * as path from "path";
 import * as net from "net";
 import { logger } from "./logger";
@@ -28,7 +28,12 @@ import {
   uploadStreamToCloudStorage,
   type CloudUploadResult,
 } from "./cloud-storage";
-import type { FormatSizeCandidate } from "./resource-guard";
+import {
+  appendBoundedTail,
+  getYtDlpLowRamArgs,
+  isLowRamMode,
+  type FormatSizeCandidate,
+} from "./resource-guard";
 
 export interface YtDlpMeta {
   title?: string;
@@ -285,7 +290,7 @@ export async function pruneAndRankProxyPool(proxyList: string[]): Promise<ProxyP
     return { total: 0, workingCount: 0, removedCount: 0, workingProxies: [], results: [] };
   }
 
-  const batchSize = 15;
+  const batchSize = 8;
   const checked: Array<{
     proxy: string;
     maskedHost: string;
@@ -466,9 +471,10 @@ interface SpawnYtDlpOptions {
   stallTimeoutMs?: number;
   watchOutputPath?: string;
   signal?: AbortSignal;
+  captureStdout?: "all" | "progress_only";
 }
 
-function resolveYtDlpCommand(): { bin: string; prefixArgs: string[]; extraPythonPath?: string } {
+export function resolveYtDlpCommand(): { bin: string; prefixArgs: string[]; extraPythonPath?: string } {
   const pkgDir = "/tmp/ytdlp-pkg";
   const zipBin = "/tmp/ytdlp-bin/yt-dlp";
   if (existsSync("/usr/local/bin/yt-dlp")) {
@@ -488,7 +494,90 @@ function resolveYtDlpCommand(): { bin: string; prefixArgs: string[]; extraPython
   return { bin: "python3", prefixArgs: ["-m", "yt_dlp"] };
 }
 
-function spawnYtDlpRaw(
+export function isMissingYtDlpBinaryError(rawMessage: string): boolean {
+  return /No module named yt_dlp|spawn .*yt-dlp.*ENOENT|yt-dlp not found/i.test(rawMessage);
+}
+
+const YTDLP_STANDALONE_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp";
+let cachedSystemPythonHasYtDlp: boolean | null = null;
+let ytDlpBootstrapPromise: Promise<void> | null = null;
+
+function hasLocalYtDlpArtifact(): boolean {
+  if (existsSync("/usr/local/bin/yt-dlp")) return true;
+  if (existsSync("/usr/bin/yt-dlp")) return true;
+  if (existsSync("/tmp/ytdlp-pkg/yt_dlp/__main__.py")) return true;
+  try {
+    const zipBin = "/tmp/ytdlp-bin/yt-dlp";
+    if (existsSync(zipBin) && statSync(zipBin).size > 100_000) {
+      return true;
+    }
+  } catch {
+    // noop
+  }
+  return false;
+}
+
+export async function ensureYtDlpAvailable(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw new Error("Stopped by user");
+  }
+  if (hasLocalYtDlpArtifact()) {
+    return;
+  }
+
+  if (cachedSystemPythonHasYtDlp === null) {
+    try {
+      await execFileAsync("python3", ["-c", "import yt_dlp"], {
+        env: YTDLP_ENV,
+        timeout: 5_000,
+        signal,
+      });
+      cachedSystemPythonHasYtDlp = true;
+      return;
+    } catch {
+      cachedSystemPythonHasYtDlp = false;
+    }
+  } else if (cachedSystemPythonHasYtDlp) {
+    return;
+  }
+
+  if (!ytDlpBootstrapPromise) {
+    ytDlpBootstrapPromise = (async () => {
+      const binDir = "/tmp/ytdlp-bin";
+      const zipBin = path.join(binDir, "yt-dlp");
+      const tmpBin = `${zipBin}.tmp-${process.pid}`;
+      mkdirSync(binDir, { recursive: true });
+      logger.info({ target: zipBin }, "yt-dlp binary missing — bootstrapping standalone yt-dlp release");
+
+      const res = await fetch(YTDLP_STANDALONE_URL, {
+        redirect: "follow",
+        headers: { "User-Agent": "N3XUS-Video-Studio/1.0" },
+        signal: AbortSignal.timeout(45_000),
+      });
+      if (!res.ok) {
+        throw new Error(`Failed to download yt-dlp (${res.status} ${res.statusText})`);
+      }
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.byteLength < 100_000) {
+        throw new Error(`Downloaded yt-dlp binary was unexpectedly small (${buf.byteLength} bytes)`);
+      }
+      writeFileSync(tmpBin, buf, { mode: 0o755 });
+      chmodSync(tmpBin, 0o755);
+      renameSync(tmpBin, zipBin);
+      logger.info({ bytes: buf.byteLength, target: zipBin }, "Bootstrapped standalone yt-dlp binary");
+    })().finally(() => {
+      ytDlpBootstrapPromise = null;
+    });
+  }
+
+  await ytDlpBootstrapPromise;
+}
+
+const YTDLP_STDERR_CAP = 64 * 1024;
+const YTDLP_JSON_STDOUT_CAP = 12 * 1024 * 1024;
+const YTDLP_PROGRESS_STDOUT_CAP = 16 * 1024;
+
+async function spawnYtDlpRaw(
   args: string[],
   opts: SpawnYtDlpOptions = {}
 ): Promise<{ stdout: string; stderr: string }> {
@@ -498,11 +587,14 @@ function spawnYtDlpRaw(
     stallTimeoutMs = 90_000,
     watchOutputPath,
     signal,
+    captureStdout = "all",
   } = opts;
 
   if (signal?.aborted) {
     return Promise.reject(new Error("Stopped by user"));
   }
+
+  await ensureYtDlpAvailable(signal);
 
   return new Promise((resolve, reject) => {
     let stdout = "";
@@ -569,7 +661,13 @@ function spawnYtDlpRaw(
     proc.stdout.on("data", (chunk: Buffer) => {
       lastActivityAt = Date.now();
       const text = chunk.toString();
-      stdout += text;
+      if (captureStdout === "progress_only") {
+        stdout = appendBoundedTail(stdout, text, YTDLP_PROGRESS_STDOUT_CAP);
+      } else {
+        if (stdout.length + text.length <= YTDLP_JSON_STDOUT_CAP) {
+          stdout += text;
+        }
+      }
       if (onProgress) {
         const lines = text.split(/[\r\n]+/);
         for (const line of lines) {
@@ -586,7 +684,7 @@ function spawnYtDlpRaw(
 
     proc.stderr.on("data", (chunk: Buffer) => {
       lastActivityAt = Date.now();
-      stderr += chunk.toString();
+      stderr = appendBoundedTail(stderr, chunk.toString(), YTDLP_STDERR_CAP);
     });
 
     proc.on("close", (code) => {
@@ -815,6 +913,7 @@ export async function downloadVideoWithResilience(options: {
       if (maskedActiveProxy) lastMaskedProxy = maskedActiveProxy;
       const hasMoreProxies = pIdx < activeProxyPool.length - 1;
 
+      const lowRam = isLowRamMode();
       const commonArgs = [
         ...sortArgs,
         "--merge-output-format", "mp4",
@@ -826,7 +925,7 @@ export async function downloadVideoWithResilience(options: {
         "--newline",
         "--progress",
         "--socket-timeout", "40",
-        "--concurrent-fragments", activeProxy ? "1" : "2",
+        ...getYtDlpLowRamArgs(lowRam, Boolean(activeProxy)),
         "--retries", "2",
         "--extractor-retries", "2",
         "--paths", `temp:${storeDir}`,
@@ -889,6 +988,7 @@ export async function downloadVideoWithResilience(options: {
                 stallTimeoutMs: perAttemptStallMs,
                 watchOutputPath: outputPath,
                 signal,
+                captureStdout: "progress_only",
               }
             );
 
@@ -934,6 +1034,18 @@ export async function downloadVideoWithResilience(options: {
               },
               "yt-dlp strategy failed"
             );
+
+            if (isMissingYtDlpBinaryError(lastError)) {
+              throw new Error(
+                classifyYtDlpError(lastError, {
+                  quality,
+                  usedCookies: cookieCopy.hasCookies,
+                  usedProxy: Boolean(activeProxy),
+                  proxyMaskedHost: maskedActiveProxy,
+                  potMode: pot.mode,
+                }).formattedMessage
+              );
+            }
 
             if (/ENOSPC|No space left on device|Disk quota exceeded|\[DISK_FULL\]|larger than max-filesize/i.test(lastError)) {
               const normalizedDiskMsg = /larger than max-filesize/i.test(lastError)
@@ -1680,6 +1792,7 @@ export async function streamVideoToCloudDirect(opts: {
                   ? ["--cookies", cookieCopy.path, "--user-agent", CHROME_UA]
                   : ["--cookies", cookieCopy.path]
                 : []),
+              ...getYtDlpLowRamArgs(isLowRamMode(), Boolean(activeProxy)),
               ...JS_RUNTIME_ARGS,
               ...(activeProxy ? ["--proxy", activeProxy] : []),
               "-o", "-",

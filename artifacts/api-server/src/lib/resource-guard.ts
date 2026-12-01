@@ -77,6 +77,59 @@ export function getLowRamFfmpegOptions(lowRam = isLowRamMode()): LowRamFfmpegOpt
   };
 }
 
+export function getFacebookChunkSizeBytes(lowRam = isLowRamMode()): number {
+  return lowRam ? 4 * 1024 * 1024 : 16 * 1024 * 1024;
+}
+
+export function getFacebookResumableThresholdBytes(lowRam = isLowRamMode()): number {
+  return lowRam ? 4 * 1024 * 1024 : 20 * 1024 * 1024;
+}
+
+export function getDirectPassThroughHighWaterMark(lowRam = isLowRamMode()): number {
+  return lowRam ? 512 * 1024 : 1024 * 1024;
+}
+
+export function getMaxConcurrentDirectUploads(lowRam = isLowRamMode()): number {
+  return lowRam ? 1 : 2;
+}
+
+export function getYtDlpChildNodeHeapLimitMB(containerMB = detectContainerMemoryMB()): number {
+  return containerMB <= 1536 ? 160 : 256;
+}
+
+export function getMainServerOldSpaceLimitMB(containerMB = detectContainerMemoryMB()): number {
+  if (containerMB <= 600) return 160;
+  if (containerMB <= 1536) return 256;
+  return 512;
+}
+
+export function getYtDlpLowRamArgs(lowRam = isLowRamMode(), hasProxy = false): string[] {
+  const fragments = lowRam || hasProxy ? "1" : "2";
+  if (lowRam) {
+    return [
+      "--concurrent-fragments",
+      fragments,
+      "--buffer-size",
+      "16K",
+      "--http-chunk-size",
+      "4M",
+    ];
+  }
+  return ["--concurrent-fragments", fragments];
+}
+
+export function appendBoundedTail(current: string, addition: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  if (addition.length >= maxChars) {
+    return addition.slice(addition.length - maxChars);
+  }
+  const combinedLen = current.length + addition.length;
+  if (combinedLen <= maxChars) {
+    return current + addition;
+  }
+  return current.slice(combinedLen - maxChars) + addition;
+}
+
 const QUALITY_TARGET_HEIGHT: Record<string, number> = {
   "360p": 360,
   "480p": 480,
@@ -216,8 +269,8 @@ export function getProcessingQueueInfo(): {
   queuedJobIds: number[];
 } {
   return {
-    activeJobId: activeSlotJobId,
-    queuedJobIds: slotWaiters.map((w) => w.jobId),
+    activeJobId: activeSlotJobId !== null && activeSlotJobId > 0 ? activeSlotJobId : null,
+    queuedJobIds: slotWaiters.map((w) => w.jobId).filter((id) => id > 0),
   };
 }
 
@@ -272,4 +325,20 @@ export function acquireProcessingSlot(
     signal?.addEventListener("abort", onAbort, { once: true });
     slotWaiters.push(waiter);
   });
+}
+
+/**
+ * Share the single memory-heavy processing lock with Direct URL streaming jobs
+ * when running in low-RAM containers (using negative slot keys so Job IDs never collide).
+ */
+export function acquireDirectUploadSlot(
+  directId: number,
+  signal?: AbortSignal,
+  lowRam = isLowRamMode()
+): Promise<() => void> {
+  if (!lowRam) {
+    return Promise.resolve(() => {});
+  }
+  const slotKey = -Math.abs(directId) - 1_000_000;
+  return acquireProcessingSlot(slotKey, signal);
 }

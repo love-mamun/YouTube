@@ -10,13 +10,19 @@ import {
   getCloudVideoSize,
   readCloudVideoRange,
 } from "./cloud-storage";
+import {
+  getFacebookChunkSizeBytes,
+  getFacebookResumableThresholdBytes,
+} from "./resource-guard";
 
 const FB_VIDEO_API = "https://graph-video.facebook.com/v19.0";
 const FB_API = "https://graph.facebook.com/v19.0";
-const CHUNK_SIZE = 50 * 1024 * 1024; // 50 MB chunks for local disk resumable upload
-const CLOUD_CHUNK_SIZE = 16 * 1024 * 1024; // 16 MB bounded RAM chunks for zero-disk cloud upload
 
-async function getFacebookPageToken(channelId?: number | null): Promise<{ token: string; pageId: string; pageName: string }> {
+function toZeroCopyBlobPart(buf: Buffer): Uint8Array<ArrayBuffer> {
+  return new Uint8Array(buf.buffer as ArrayBuffer, buf.byteOffset, buf.byteLength);
+}
+
+export async function getFacebookPageToken(channelId?: number | null): Promise<{ token: string; pageId: string; pageName: string }> {
   let channel = null;
 
   if (channelId) {
@@ -80,7 +86,7 @@ async function uploadSmall(
   form.append("title", title.slice(0, 255));
   form.append("description", description.slice(0, 10000));
   form.append("published", "true");
-  form.append("source", new globalThis.Blob([fileBuffer], { type: "video/mp4" }), "video.mp4");
+  form.append("source", new globalThis.Blob([toZeroCopyBlobPart(fileBuffer)], { type: "video/mp4" }), "video.mp4");
 
   const res = await fetch(`${FB_VIDEO_API}/${pageId}/videos`, { method: "POST", body: form });
   if (!res.ok) {
@@ -121,11 +127,13 @@ async function uploadResumable(
 
   logger.info({ upload_session_id, startOffset }, "Facebook upload session started");
 
+  const localChunkSize = getFacebookChunkSizeBytes();
+
   // Phase 2: transfer chunks — read one chunk at a time to keep memory bounded
   const fh = await open(filePath, "r");
   try {
     while (startOffset < fileSize) {
-      const chunkSize = Math.min(CHUNK_SIZE, fileSize - startOffset);
+      const chunkSize = Math.min(localChunkSize, fileSize - startOffset);
       const chunkBuf = Buffer.allocUnsafe(chunkSize);
       await fh.read(chunkBuf, 0, chunkSize, startOffset);
 
@@ -134,7 +142,7 @@ async function uploadResumable(
       chunkForm.append("upload_phase", "transfer");
       chunkForm.append("upload_session_id", upload_session_id);
       chunkForm.append("start_offset", String(startOffset));
-      chunkForm.append("video_file_chunk", new globalThis.Blob([chunkBuf], { type: "video/mp4" }), "chunk.mp4");
+      chunkForm.append("video_file_chunk", new globalThis.Blob([toZeroCopyBlobPart(chunkBuf)], { type: "video/mp4" }), "chunk.mp4");
 
       const chunkRes = await fetch(`${FB_VIDEO_API}/${pageId}/videos`, { method: "POST", body: chunkForm });
       if (!chunkRes.ok) throw new Error(`Facebook chunk upload failed at offset ${startOffset}: ${await chunkRes.text()}`);
@@ -193,11 +201,13 @@ async function uploadResumableFromCloud(
   const { upload_session_id } = startData;
   let startOffset = parseInt(startData.start_offset, 10);
 
+  const cloudChunkSize = getFacebookChunkSizeBytes();
+
   while (startOffset < fileSize) {
     const serverEnd = parseInt(startData.end_offset, 10);
     const maxStep = !Number.isNaN(serverEnd) && serverEnd > startOffset
-      ? Math.min(CLOUD_CHUNK_SIZE, serverEnd - startOffset)
-      : CLOUD_CHUNK_SIZE;
+      ? Math.min(cloudChunkSize, serverEnd - startOffset)
+      : cloudChunkSize;
     const chunkBytes = Math.min(maxStep, fileSize - startOffset);
     const endInclusive = startOffset + chunkBytes - 1;
 
@@ -207,7 +217,7 @@ async function uploadResumableFromCloud(
     chunkForm.append("upload_phase", "transfer");
     chunkForm.append("upload_session_id", upload_session_id);
     chunkForm.append("start_offset", String(startOffset));
-    chunkForm.append("video_file_chunk", new globalThis.Blob([new Uint8Array(chunkBuf)], { type: "video/mp4" }), "chunk.mp4");
+    chunkForm.append("video_file_chunk", new globalThis.Blob([toZeroCopyBlobPart(chunkBuf)], { type: "video/mp4" }), "chunk.mp4");
 
     const chunkRes = await fetch(`${FB_VIDEO_API}/${pageId}/videos`, { method: "POST", body: chunkForm });
     if (!chunkRes.ok) throw new Error(`Facebook cloud chunk upload failed at offset ${startOffset}: ${await chunkRes.text()}`);
@@ -294,9 +304,8 @@ export async function publishToFacebook(jobId: number): Promise<{ videoId: strin
     }
 
     const fileSize = statSync(resolvedPath).size;
-    // Facebook's non-resumable endpoint rejects payloads over ~100 MB.
-    // Use chunked resumable upload for anything over 25 MB to stay safe.
-    const RESUMABLE_THRESHOLD = 25 * 1024 * 1024; // 25 MB
+    // Use chunked resumable upload early in low-RAM mode (> 4 MB) so even small videos avoid buffering whole files in RAM.
+    const RESUMABLE_THRESHOLD = getFacebookResumableThresholdBytes();
 
     let videoId: string;
     if (fileSize < RESUMABLE_THRESHOLD) {
