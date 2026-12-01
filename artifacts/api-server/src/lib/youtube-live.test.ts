@@ -14,9 +14,21 @@ import {
   normalizeLivePlaylistItems,
   parsePlaylistItemsJson,
   sanitizeRtmpSecrets,
+  selectAutoResumeBroadcastCandidate,
   selectFlvSafeEncoding,
   validateLiveExternalUrl,
 } from "./youtube-live";
+import {
+  buildAmbientAudioFilter,
+  buildWorldClockFfmpegArgs,
+  computePomodoroState,
+  formatWorldClockLines,
+  isDirectAudioStreamUrl,
+  isValidIanaTimeZone,
+  normalizePomodoroConfig,
+  normalizeWorldClockConfig,
+  wrapStudyQuoteLines,
+} from "./world-clock-live";
 import type { LiveBroadcast } from "@workspace/db";
 
 test("maskStreamKey hides stream secret while keeping short tail suffix", () => {
@@ -136,6 +148,8 @@ test("maskBroadcastRecord strips raw streamKey and sanitizeRtmpSecrets scrubs ke
     thumbnailStatus: "none",
     thumbnailDataUrl: null,
     playlistItemsJson: null,
+    worldClockConfigJson: null,
+    autoResume: false,
     status: "ready",
     feederStatus: "idle",
     startedAt: null,
@@ -340,5 +354,166 @@ test("buildPlaylistTrackMpegTsArgs and buildPlaylistBroadcasterArgs wire continu
     "-f flv rtmp://a.rtmp.youtube.com/live2/secret"
   );
 });
+
+test("world-clock-live normalizes config, validates timezones, formats cities, and builds low-RAM FFmpeg args", () => {
+  assert.equal(isValidIanaTimeZone("Asia/Dhaka"), true);
+  assert.equal(isValidIanaTimeZone("America/New_York"), true);
+  assert.equal(isValidIanaTimeZone("Mars/Olympus_Mons"), false);
+
+  const normalized = normalizeWorldClockConfig({
+    theme: "emerald",
+    timeFormat: "24h",
+    audioMode: "url",
+    audioUrl: "https://example.com/music/rain.mp3",
+    cities: [
+      { id: "1", label: "Dhaka", timeZone: "Asia/Dhaka" },
+      { id: "bad", label: "Invalid", timeZone: "Not/A_Zone" },
+      { id: "2", label: "Tokyo", timeZone: "Asia/Tokyo" },
+    ],
+  });
+  assert.equal(normalized.theme, "emerald");
+  assert.equal(normalized.timeFormat, "24h");
+  assert.equal(normalized.cities.length, 2);
+  assert.equal(normalized.cities[0].timeZone, "Asia/Dhaka");
+  assert.equal(normalized.cities[1].timeZone, "Asia/Tokyo");
+  assert.equal(normalized.audioUrl, "https://example.com/music/rain.mp3");
+
+  // Private/loopback URLs must be stripped
+  const stripped = normalizeWorldClockConfig({
+    audioMode: "url",
+    audioUrl: "http://127.0.0.1:8080/local.mp3",
+  });
+  assert.equal(stripped.audioUrl, null);
+
+  const formatted = formatWorldClockLines(normalized, new Date("2026-12-01T12:30:45Z"));
+  assert.match(formatted.heroTime, /18:30:45/); // Asia/Dhaka is UTC+6
+  assert.match(formatted.utcTime, /12:30:45 UTC/);
+  assert.equal(formatted.secondary.length, 1);
+  assert.match(formatted.secondary[0].timeText, /21:30:45/); // Asia/Tokyo is UTC+9
+
+  assert.equal(isDirectAudioStreamUrl("https://cdn.example.com/lofi.mp3"), true);
+  assert.equal(isDirectAudioStreamUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), false);
+
+  const ambientArgs = buildWorldClockFfmpegArgs({
+    backdropPngPath: "/tmp/backdrop.png",
+    liveFilterScriptPath: "/tmp/live.vf",
+    rtmpDestination: "rtmp://a.rtmp.youtube.com/live2/secret-key",
+    audio: {
+      kind: "lavfi",
+      lavfiInput: buildAmbientAudioFilter("warm_drone"),
+      displayLabel: "Warm Analog Drone",
+      isInfinite: true,
+      httpProxy: null,
+      audioHeaders: null,
+    },
+  });
+  assert.ok(ambientArgs.includes("-tune"));
+  assert.ok(ambientArgs.includes("stillimage"));
+  assert.ok(ambientArgs.includes("-threads"));
+  assert.ok(ambientArgs.includes("1"));
+  assert.ok(ambientArgs.includes("300k"));
+  assert.ok(ambientArgs.includes("-filter_script:v"));
+  assert.equal(ambientArgs.slice(-3).join(" "), "-f flv rtmp://a.rtmp.youtube.com/live2/secret-key");
+
+  const fileLoopArgs = buildWorldClockFfmpegArgs({
+    backdropPngPath: "/tmp/backdrop.png",
+    liveFilterScriptPath: "/tmp/live.vf",
+    rtmpDestination: "rtmp://a.rtmp.youtube.com/live2/secret-key",
+    audio: {
+      kind: "file",
+      filePath: "/tmp/audio.m4a",
+      displayLabel: "Cached Audio",
+      isInfinite: false,
+      httpProxy: null,
+      audioHeaders: null,
+    },
+  });
+  assert.equal(fileLoopArgs.filter((x) => x === "-loop").length, 1);
+  assert.equal(fileLoopArgs.filter((x) => x === "-stream_loop").length, 1);
+});
+
+test("pomodoro mode normalizes settings, cycles focus/short/long breaks, and rotates quotes", () => {
+  const pomoCfg = normalizeWorldClockConfig({
+    screenMode: "pomodoro",
+    pomodoro: {
+      focusMinutes: 25,
+      breakMinutes: 5,
+      longBreakMinutes: 15,
+      cyclesBeforeLongBreak: 2,
+      quoteRotateSeconds: 30,
+      quotes: ["Quote One", "Quote Two"],
+      localTimeZone: "Asia/Dhaka",
+      localCityLabel: "Dhaka",
+    },
+  });
+  assert.equal(pomoCfg.screenMode, "pomodoro");
+  assert.equal(pomoCfg.pomodoro.cyclesBeforeLongBreak, 2);
+  assert.deepEqual(pomoCfg.pomodoro.quotes, ["Quote One", "Quote Two"]);
+
+  const badPomo = normalizePomodoroConfig({
+    focusMinutes: 999,
+    localTimeZone: "Not/ATimezone",
+    quotes: [],
+  });
+  assert.equal(badPomo.focusMinutes, 120);
+  assert.equal(badPomo.localTimeZone, "Asia/Dhaka");
+  assert.ok(badPomo.quotes.length >= 5);
+
+  const startedAtMs = 1_700_000_000_000;
+  // At 0s: Cycle 1 Focus
+  const s0 = computePomodoroState(pomoCfg, { startedAtMs, nowMs: startedAtMs });
+  assert.equal(s0.phase, "focus");
+  assert.equal(s0.cycleNumber, 1);
+  assert.equal(s0.remainingText, "25:00");
+  assert.equal(s0.quoteIndex, 0);
+
+  // At 25m + 10s: Cycle 1 Short Break
+  const s1 = computePomodoroState(pomoCfg, {
+    startedAtMs,
+    nowMs: startedAtMs + (25 * 60 + 10) * 1000,
+  });
+  assert.equal(s1.phase, "short_break");
+  assert.equal(s1.cycleNumber, 1);
+  assert.equal(s1.remainingText, "04:50");
+
+  // At 25+5+25 = 55m + 5s: Cycle 2 Long Break (since cyclesBeforeLongBreak=2)
+  const s2 = computePomodoroState(pomoCfg, {
+    startedAtMs,
+    nowMs: startedAtMs + (55 * 60 + 5) * 1000,
+  });
+  assert.equal(s2.phase, "long_break");
+  assert.equal(s2.cycleNumber, 2);
+  assert.equal(s2.remainingText, "14:55");
+
+  // Quote rotation wraps modulo quotes.length
+  const q1 = computePomodoroState(pomoCfg, {
+    startedAtMs,
+    nowMs: startedAtMs + 35 * 1000,
+  });
+  assert.equal(q1.quoteIndex, 1);
+  assert.equal(q1.quoteText, "Quote Two");
+
+  const wrapped = wrapStudyQuoteLines("Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu", 22, 3);
+  assert.equal(wrapped.length, 3);
+  assert.ok(wrapped[0].length <= 22);
+});
+
+test("selectAutoResumeBroadcastCandidate skips complete/non-24x7 rows and returns newest eligible broadcast", () => {
+  const picked = selectAutoResumeBroadcastCandidate([
+    { id: 10, sourceMode: "external", autoResume: true, status: "ready" },
+    { id: 11, sourceMode: "world_clock", autoResume: true, status: "complete" },
+    { id: 12, sourceMode: "world_clock", autoResume: false, status: "live" },
+    { id: 13, sourceMode: "world_clock", autoResume: true, status: "live" },
+    { id: 14, sourceMode: "world_clock", autoResume: true, status: "ready" },
+  ]);
+  assert.equal(picked?.id, 13);
+
+  const none = selectAutoResumeBroadcastCandidate([
+    { id: 1, sourceMode: "world_clock", autoResume: true, status: "complete" },
+    { id: 2, sourceMode: "cloud_job", autoResume: true, status: "ready" },
+  ]);
+  assert.equal(none, null);
+});
+
 
 

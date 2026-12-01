@@ -1,0 +1,1407 @@
+import { spawn } from "child_process";
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "fs";
+import * as net from "net";
+import * as path from "path";
+import { resolveBestAudioStream } from "./ytdlp-downloader";
+import { logger } from "./logger";
+
+export type WorldClockScreenMode = "world_clock" | "pomodoro";
+export type WorldClockTheme = "obsidian" | "observatory" | "emerald";
+export type WorldClockAudioMode = "ambient" | "url";
+export type WorldClockAmbientPreset = "warm_drone" | "soft_rain" | "harmonic_chord";
+
+export interface WorldClockCity {
+  id: string;
+  label: string;
+  timeZone: string;
+}
+
+export interface PomodoroConfig {
+  focusMinutes: number;
+  breakMinutes: number;
+  longBreakMinutes: number;
+  cyclesBeforeLongBreak: number;
+  quoteRotateSeconds: number;
+  quotes: string[];
+  showLocalClock: boolean;
+  localTimeZone: string;
+  localCityLabel: string;
+}
+
+export interface WorldClockConfig {
+  screenMode: WorldClockScreenMode;
+  theme: WorldClockTheme;
+  headline: string;
+  tagline: string;
+  timeFormat: "12h" | "24h";
+  showSeconds: boolean;
+  cities: WorldClockCity[];
+  audioMode: WorldClockAudioMode;
+  audioUrl: string | null;
+  audioTitle: string | null;
+  ambientPreset: WorldClockAmbientPreset;
+  backgroundImageUrl: string | null;
+  pomodoro: PomodoroConfig;
+}
+
+export interface WorldClockThemePalette {
+  id: WorldClockTheme;
+  name: string;
+  bg: string;
+  card: string;
+  border: string;
+  accent: string;
+  text: string;
+  muted: string;
+}
+
+export const WORLD_CLOCK_THEMES: Record<WorldClockTheme, WorldClockThemePalette> = {
+  obsidian: {
+    id: "obsidian",
+    name: "Obsidian Studio",
+    bg: "#0B111E",
+    card: "#111A2E",
+    border: "#23304C",
+    accent: "#2DD4BF",
+    text: "#F8FAFC",
+    muted: "#94A3B8",
+  },
+  observatory: {
+    id: "observatory",
+    name: "Observatory Indigo",
+    bg: "#090D18",
+    card: "#121829",
+    border: "#29324D",
+    accent: "#60A5FA",
+    text: "#F8FAFC",
+    muted: "#94A3B8",
+  },
+  emerald: {
+    id: "emerald",
+    name: "Emerald Meridian",
+    bg: "#081312",
+    card: "#0F201D",
+    border: "#1E3D37",
+    accent: "#34D399",
+    text: "#F4FBF9",
+    muted: "#87AEA6",
+  },
+};
+
+export const WORLD_CLOCK_DEFAULT_CITIES: WorldClockCity[] = [
+  { id: "dhaka", label: "Dhaka", timeZone: "Asia/Dhaka" },
+  { id: "london", label: "London", timeZone: "Europe/London" },
+  { id: "new-york", label: "New York", timeZone: "America/New_York" },
+  { id: "dubai", label: "Dubai", timeZone: "Asia/Dubai" },
+  { id: "tokyo", label: "Tokyo", timeZone: "Asia/Tokyo" },
+  { id: "sydney", label: "Sydney", timeZone: "Australia/Sydney" },
+  { id: "singapore", label: "Singapore", timeZone: "Asia/Singapore" },
+];
+
+export const POMODORO_DEFAULT_QUOTES: string[] = [
+  "Small daily progress builds extraordinary long-term mastery.",
+  "Deep focus is a quiet superpower in a noisy world.",
+  "Do one meaningful block well before checking the clock.",
+  "Consistency beats intensity when you show up every session.",
+  "Protect this 25-minute window like an unbreakable appointment.",
+  "Rest intentionally so your next focus cycle starts sharp.",
+  "Clarity comes from action, not from waiting to feel ready.",
+  "Every completed timer is proof you kept a promise to yourself.",
+  "Breathe slowly, clear distractions, finish what matters first.",
+  "Slow, steady attention turns hard topics into second nature.",
+];
+
+export const WORLD_CLOCK_AMBIENT_PRESETS: Array<{
+  id: WorldClockAmbientPreset;
+  label: string;
+  description: string;
+}> = [
+  {
+    id: "warm_drone",
+    label: "Warm Analog Drone",
+    description: "Gentle stereo harmonic A-minor fifth pad (~44.1 kHz, zero download)",
+  },
+  {
+    id: "soft_rain",
+    label: "Soft Filtered Rain",
+    description: "Band-passed pink breeze for calm 24/7 study & clock background",
+  },
+  {
+    id: "harmonic_chord",
+    label: "Celestial Harmonic Pad",
+    description: "Slowly breathing Cmaj7 ambient sine sustain with stereo drift",
+  },
+];
+
+function isPrivateHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!host) return true;
+  if (
+    host === "localhost" ||
+    host === "::1" ||
+    host === "::" ||
+    host === "0.0.0.0" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal")
+  ) {
+    return true;
+  }
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [, a, b] = ipv4Match.map(Number);
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  if (net.isIPv6(host)) {
+    if (
+      host === "::1" ||
+      host === "::" ||
+      host.startsWith("fe80:") ||
+      host.startsWith("fc") ||
+      host.startsWith("fd") ||
+      host.startsWith("::ffff:127.") ||
+      host.startsWith("::ffff:10.") ||
+      host.startsWith("::ffff:192.168.")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function validatePublicHttpUrl(
+  raw: string
+): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, error: "URL is required." };
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "Invalid URL format." };
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return { ok: false, error: "Only https:// and http:// URLs are allowed." };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: "Embedded URL credentials are not allowed." };
+  }
+  if (isPrivateHost(parsed.hostname)) {
+    return { ok: false, error: "Private or loopback hosts are not allowed." };
+  }
+  return { ok: true, url: parsed.toString() };
+}
+
+export function isValidIanaTimeZone(tz: string): boolean {
+  const clean = tz.trim();
+  if (!clean) return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: clean }).format(new Date());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function clampInt(val: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof val === "number" ? val : Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+export function normalizePomodoroConfig(input: unknown): PomodoroConfig {
+  const raw = (input && typeof input === "object" ? input : {}) as Partial<PomodoroConfig>;
+  const focusMinutes = clampInt(raw.focusMinutes, 1, 120, 25);
+  const breakMinutes = clampInt(raw.breakMinutes, 1, 60, 5);
+  const longBreakMinutes = clampInt(raw.longBreakMinutes, 1, 90, 15);
+  const cyclesBeforeLongBreak = clampInt(raw.cyclesBeforeLongBreak, 1, 8, 4);
+  const quoteRotateSeconds = clampInt(raw.quoteRotateSeconds, 10, 600, 45);
+
+  const quotes: string[] = [];
+  if (Array.isArray(raw.quotes)) {
+    for (const q of raw.quotes) {
+      if (typeof q !== "string") continue;
+      const trimmed = q.trim().replace(/\s+/g, " ").slice(0, 140);
+      if (trimmed) quotes.push(trimmed);
+      if (quotes.length >= 30) break;
+    }
+  }
+  if (quotes.length === 0) {
+    quotes.push(...POMODORO_DEFAULT_QUOTES);
+  }
+
+  const rawTz = typeof raw.localTimeZone === "string" ? raw.localTimeZone.trim() : "";
+  const localTimeZone = rawTz && isValidIanaTimeZone(rawTz) ? rawTz : "Asia/Dhaka";
+  const localCityLabel =
+    typeof raw.localCityLabel === "string" && raw.localCityLabel.trim()
+      ? raw.localCityLabel.trim().slice(0, 28)
+      : localTimeZone.split("/").pop()?.replace(/_/g, " ") || "Dhaka";
+
+  return {
+    focusMinutes,
+    breakMinutes,
+    longBreakMinutes,
+    cyclesBeforeLongBreak,
+    quoteRotateSeconds,
+    quotes,
+    showLocalClock: raw.showLocalClock !== false,
+    localTimeZone,
+    localCityLabel,
+  };
+}
+
+export function normalizeWorldClockConfig(input: unknown): WorldClockConfig {
+  const raw = (input && typeof input === "object" ? input : {}) as Partial<WorldClockConfig>;
+  const screenMode: WorldClockScreenMode = raw.screenMode === "pomodoro" ? "pomodoro" : "world_clock";
+  const theme: WorldClockTheme =
+    raw.theme === "observatory" || raw.theme === "emerald" ? raw.theme : "obsidian";
+  const timeFormat: "12h" | "24h" = raw.timeFormat === "24h" ? "24h" : "12h";
+  const showSeconds = raw.showSeconds !== false;
+  const defaultHeadline =
+    screenMode === "pomodoro" ? "24/7 FOCUS STUDY · POMODORO LIVE" : "WORLD TIME · 24/7 LIVE";
+  const defaultTagline =
+    screenMode === "pomodoro"
+      ? "Deep Work Cycles, Break Timer & Ambient Soundscape"
+      : "Synchronized Global Clock & Continuous Ambient Audio";
+  const headline =
+    typeof raw.headline === "string" && raw.headline.trim()
+      ? raw.headline.trim().slice(0, 60)
+      : defaultHeadline;
+  const tagline =
+    typeof raw.tagline === "string" && raw.tagline.trim()
+      ? raw.tagline.trim().slice(0, 90)
+      : defaultTagline;
+
+  const audioMode: WorldClockAudioMode = raw.audioMode === "url" ? "url" : "ambient";
+  const ambientPreset: WorldClockAmbientPreset =
+    raw.ambientPreset === "soft_rain" || raw.ambientPreset === "harmonic_chord"
+      ? raw.ambientPreset
+      : "warm_drone";
+
+  let audioUrl: string | null = null;
+  if (typeof raw.audioUrl === "string" && raw.audioUrl.trim()) {
+    const check = validatePublicHttpUrl(raw.audioUrl);
+    if (check.ok) audioUrl = check.url;
+  }
+
+  let backgroundImageUrl: string | null = null;
+  if (typeof raw.backgroundImageUrl === "string" && raw.backgroundImageUrl.trim()) {
+    const check = validatePublicHttpUrl(raw.backgroundImageUrl);
+    if (check.ok) backgroundImageUrl = check.url;
+  }
+
+  const audioTitle =
+    typeof raw.audioTitle === "string" && raw.audioTitle.trim()
+      ? raw.audioTitle.trim().slice(0, 120)
+      : null;
+
+  const cities: WorldClockCity[] = [];
+  const seenZones = new Set<string>();
+  if (Array.isArray(raw.cities)) {
+    for (let i = 0; i < raw.cities.length && cities.length < 7; i++) {
+      const c = raw.cities[i];
+      if (!c || typeof c !== "object") continue;
+      const tz = typeof c.timeZone === "string" ? c.timeZone.trim() : "";
+      if (!tz || !isValidIanaTimeZone(tz)) continue;
+      const label =
+        typeof c.label === "string" && c.label.trim()
+          ? c.label.trim().slice(0, 28)
+          : tz.split("/").pop()?.replace(/_/g, " ") || tz;
+      const dedupeKey = `${label.toLowerCase()}::${tz.toLowerCase()}`;
+      if (seenZones.has(dedupeKey)) continue;
+      seenZones.add(dedupeKey);
+      cities.push({
+        id:
+          typeof c.id === "string" && c.id.trim()
+            ? c.id.trim().slice(0, 32)
+            : `city-${cities.length + 1}`,
+        label,
+        timeZone: tz,
+      });
+    }
+  }
+
+  if (cities.length === 0) {
+    for (const def of WORLD_CLOCK_DEFAULT_CITIES) {
+      cities.push({ ...def });
+    }
+  }
+
+  return {
+    screenMode,
+    theme,
+    headline,
+    tagline,
+    timeFormat,
+    showSeconds,
+    cities,
+    audioMode,
+    audioUrl,
+    audioTitle,
+    ambientPreset,
+    backgroundImageUrl,
+    pomodoro: normalizePomodoroConfig(raw.pomodoro),
+  };
+}
+
+export function parseWorldClockConfigJson(raw: string | null | undefined): WorldClockConfig | null {
+  if (!raw || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return normalizeWorldClockConfig(parsed);
+  } catch {
+    return null;
+  }
+}
+
+export function formatWorldClockCityDisplay(
+  city: WorldClockCity,
+  opts?: { date?: Date; timeFormat?: "12h" | "24h"; showSeconds?: boolean }
+): { timeText: string; dateText: string; offsetText: string } {
+  const now = opts?.date ?? new Date();
+  const is24 = opts?.timeFormat === "24h";
+  const showSeconds = opts?.showSeconds !== false;
+
+  const timeFmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: city.timeZone,
+    hour: "2-digit",
+    minute: "2-digit",
+    ...(showSeconds ? { second: "2-digit" } : {}),
+    hour12: !is24,
+  });
+
+  const dateFmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: city.timeZone,
+    weekday: "short",
+    month: "short",
+    day: "2-digit",
+    year: "numeric",
+  });
+
+  const fullDateFmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: city.timeZone,
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+    year: "numeric",
+  });
+
+  let offsetText = "UTC";
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: city.timeZone,
+      timeZoneName: "shortOffset",
+    }).formatToParts(now);
+    offsetText = parts.find((p) => p.type === "timeZoneName")?.value || "UTC";
+  } catch {
+    offsetText = city.timeZone;
+  }
+
+  const timeText = timeFmt.format(now).replace(/\u202f/g, " ");
+  const dateText = opts?.showSeconds === false ? dateFmt.format(now) : fullDateFmt.format(now);
+  return {
+    timeText,
+    dateText,
+    offsetText,
+  };
+}
+
+export interface FormattedWorldClockFrameLines {
+  heroTime: string;
+  heroDate: string;
+  utcTime: string;
+  utcDate: string;
+  footerStatus: string;
+  secondary: Array<{ id: string; timeText: string; dateLine: string }>;
+}
+
+export function formatWorldClockLines(
+  config: WorldClockConfig,
+  date: Date = new Date()
+): FormattedWorldClockFrameLines {
+  const heroCity = config.cities[0] ?? WORLD_CLOCK_DEFAULT_CITIES[0];
+  const hero = formatWorldClockCityDisplay(heroCity, {
+    date,
+    timeFormat: config.timeFormat,
+    showSeconds: config.showSeconds,
+  });
+
+  const utcCity: WorldClockCity = { id: "utc", label: "UTC", timeZone: "UTC" };
+  const utc = formatWorldClockCityDisplay(utcCity, {
+    date,
+    timeFormat: "24h",
+    showSeconds: config.showSeconds,
+  });
+
+  const utcShortDate = new Intl.DateTimeFormat("en-US", {
+    timeZone: "UTC",
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  }).format(date);
+
+  const secondaryCities = config.cities.slice(1, 7);
+  const secondary = secondaryCities.map((city) => {
+    const shortDate = new Intl.DateTimeFormat("en-US", {
+      timeZone: city.timeZone,
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+    }).format(date);
+    const disp = formatWorldClockCityDisplay(city, {
+      date,
+      timeFormat: config.timeFormat,
+      showSeconds: config.showSeconds,
+    });
+    return {
+      id: city.id,
+      timeText: disp.timeText,
+      dateLine: `${shortDate}  ·  ${disp.offsetText}`,
+    };
+  });
+
+  const isoStamp = date.toISOString().slice(0, 19).replace("T", " ") + " UTC";
+
+  return {
+    heroTime: hero.timeText,
+    heroDate: `${hero.dateText}  ·  ${hero.offsetText}`,
+    utcTime: `${utc.timeText} UTC`,
+    utcDate: utcShortDate,
+    footerStatus: `SYNC ${isoStamp}`,
+    secondary,
+  };
+}
+
+export type PomodoroPhase = "focus" | "short_break" | "long_break";
+
+export interface PomodoroFrameState {
+  phase: PomodoroPhase;
+  phaseLabel: string;
+  phaseSubLabel: string;
+  remainingSecs: number;
+  remainingText: string;
+  progressPct: number;
+  progressBarText: string;
+  cycleNumber: number;
+  totalCyclesBeforeLong: number;
+  cycleMetaText: string;
+  quoteIndex: number;
+  quoteText: string;
+  quoteLines: string[];
+  localClockLine: string;
+  footerStatus: string;
+}
+
+export function wrapStudyQuoteLines(quote: string, maxChars = 58, maxLines = 3): string[] {
+  const words = quote.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [""];
+  const lines: string[] = [];
+  let current = "";
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (candidate.length <= maxChars) {
+      current = candidate;
+    } else {
+      if (current) lines.push(current);
+      current = word;
+      if (lines.length >= maxLines - 1) break;
+    }
+  }
+  const usedCount = lines.join(" ").split(/\s+/).filter(Boolean).length + (current ? current.split(/\s+/).filter(Boolean).length : 0);
+  if (current) {
+    if (usedCount < words.length && current.length > maxChars - 3) {
+      current = `${current.slice(0, maxChars - 3)}...`;
+    } else if (usedCount < words.length) {
+      current = `${current} ${words.slice(usedCount).join(" ")}`.slice(0, maxChars);
+    }
+    lines.push(current);
+  }
+  while (lines.length < maxLines) lines.push("");
+  return lines.slice(0, maxLines);
+}
+
+function formatCountdownClock(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  if (hrs > 0) {
+    return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+export function computePomodoroState(
+  config: WorldClockConfig,
+  opts: { startedAtMs: number; nowMs?: number }
+): PomodoroFrameState {
+  const pomo = config.pomodoro ?? normalizePomodoroConfig({});
+  const nowMs = opts.nowMs ?? Date.now();
+  const focusSecs = Math.max(60, pomo.focusMinutes * 60);
+  const breakSecs = Math.max(60, pomo.breakMinutes * 60);
+  const longBreakSecs = Math.max(60, pomo.longBreakMinutes * 60);
+  const totalCycles = Math.max(1, pomo.cyclesBeforeLongBreak);
+
+  const superCycleSecs =
+    (totalCycles - 1) * (focusSecs + breakSecs) + (focusSecs + longBreakSecs);
+  const elapsedSecs = Math.max(0, Math.floor((nowMs - opts.startedAtMs) / 1000));
+  let cursor = elapsedSecs % Math.max(1, superCycleSecs);
+
+  let phase: PomodoroPhase = "focus";
+  let cycleNumber = 1;
+  let phaseTotalSecs = focusSecs;
+  let phaseElapsedSecs = 0;
+
+  for (let i = 0; i < totalCycles; i++) {
+    const isLast = i === totalCycles - 1;
+    if (cursor < focusSecs) {
+      phase = "focus";
+      cycleNumber = i + 1;
+      phaseTotalSecs = focusSecs;
+      phaseElapsedSecs = cursor;
+      break;
+    }
+    cursor -= focusSecs;
+    const brkLen = isLast ? longBreakSecs : breakSecs;
+    if (cursor < brkLen) {
+      phase = isLast ? "long_break" : "short_break";
+      cycleNumber = i + 1;
+      phaseTotalSecs = brkLen;
+      phaseElapsedSecs = cursor;
+      break;
+    }
+    cursor -= brkLen;
+  }
+
+  const remainingSecs = Math.max(0, phaseTotalSecs - phaseElapsedSecs);
+  const progressPct = Math.max(
+    0,
+    Math.min(100, Math.round((phaseElapsedSecs / Math.max(1, phaseTotalSecs)) * 100))
+  );
+  const barSlots = 28;
+  const filledSlots = Math.max(0, Math.min(barSlots, Math.round((progressPct / 100) * barSlots)));
+  const progressBarText = `${"█".repeat(filledSlots)}${"░".repeat(barSlots - filledSlots)}  ${String(progressPct).padStart(3, " ")}%`;
+
+  const phaseLabel =
+    phase === "focus"
+      ? `DEEP FOCUS  ·  CYCLE ${cycleNumber} OF ${totalCycles}`
+      : phase === "short_break"
+        ? `SHORT BREAK  ·  CYCLE ${cycleNumber} OF ${totalCycles}`
+        : `LONG BREAK  ·  ROUND COMPLETE`;
+
+  const phaseSubLabel =
+    phase === "focus"
+      ? `NEXT: ${cycleNumber === totalCycles ? `${pomo.longBreakMinutes}M LONG BREAK` : `${pomo.breakMinutes}M SHORT BREAK`}`
+      : `NEXT: FOCUS CYCLE ${cycleNumber === totalCycles ? 1 : cycleNumber + 1}`;
+
+  const cycleMetaText = `TARGET ${pomo.focusMinutes}M / ${pomo.breakMinutes}M · LONG ${pomo.longBreakMinutes}M`;
+
+  const quotes = pomo.quotes.length > 0 ? pomo.quotes : POMODORO_DEFAULT_QUOTES;
+  const quoteIndex = Math.floor(elapsedSecs / Math.max(10, pomo.quoteRotateSeconds)) % quotes.length;
+  const quoteText = quotes[quoteIndex];
+  const quoteLines = wrapStudyQuoteLines(`"${quoteText}"`, 58, 3);
+
+  const nowDate = new Date(nowMs);
+  let localClockLine = "";
+  if (pomo.showLocalClock) {
+    const loc = formatWorldClockCityDisplay(
+      { id: "local", label: pomo.localCityLabel, timeZone: pomo.localTimeZone },
+      { date: nowDate, timeFormat: config.timeFormat, showSeconds: false }
+    );
+    localClockLine = `${pomo.localCityLabel.toUpperCase()}  ·  ${loc.timeText}`;
+  }
+
+  const isoStamp = nowDate.toISOString().slice(0, 19).replace("T", " ") + " UTC";
+
+  return {
+    phase,
+    phaseLabel,
+    phaseSubLabel,
+    remainingSecs,
+    remainingText: formatCountdownClock(remainingSecs),
+    progressPct,
+    progressBarText,
+    cycleNumber,
+    totalCyclesBeforeLong: totalCycles,
+    cycleMetaText,
+    quoteIndex,
+    quoteText,
+    quoteLines,
+    localClockLine,
+    footerStatus: `SYNC ${isoStamp}`,
+  };
+}
+
+export function buildAmbientAudioFilter(preset: WorldClockAmbientPreset): string {
+  switch (preset) {
+    case "soft_rain":
+      return "anoisesrc=color=pink:amplitude=0.06:sample_rate=44100,lowpass=f=1150,highpass=f=120,pan=stereo|c0=c0|c1=c0";
+    case "harmonic_chord":
+      return "aevalsrc=0.07*sin(2*PI*130.81*t)+0.05*sin(2*PI*196*t)+0.04*sin(2*PI*246.94*t)+0.03*sin(2*PI*329.63*t)*(0.75+0.25*sin(2*PI*0.12*t))|0.07*sin(2*PI*131.0*t)+0.05*sin(2*PI*195.8*t)+0.04*sin(2*PI*247.1*t)+0.03*sin(2*PI*329.9*t)*(0.75+0.25*cos(2*PI*0.12*t)):s=44100:c=stereo";
+    case "warm_drone":
+    default:
+      return "aevalsrc=0.09*sin(2*PI*110*t)+0.06*sin(2*PI*165*t)+0.04*sin(2*PI*220*t)+0.03*sin(2*PI*277.18*t)|0.09*sin(2*PI*110.3*t)+0.06*sin(2*PI*164.8*t)+0.04*sin(2*PI*220.4*t)+0.03*sin(2*PI*277.5*t):s=44100:c=stereo";
+  }
+}
+
+export function isDirectAudioStreamUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host.includes("youtube.com") ||
+      host === "youtu.be" ||
+      host.includes("facebook.com") ||
+      host === "fb.watch" ||
+      host.includes("soundcloud.com") ||
+      host.includes("vimeo.com") ||
+      host.includes("twitch.tv")
+    ) {
+      return false;
+    }
+    const pathname = parsed.pathname.toLowerCase();
+    return /\.(mp3|m4a|aac|ogg|opus|wav|flac|m3u8|pls|m3u)$/i.test(pathname);
+  } catch {
+    return false;
+  }
+}
+
+export type PreparedWorldClockAudio =
+  | {
+      kind: "lavfi";
+      lavfiInput: string;
+      displayLabel: string;
+      isInfinite: true;
+      httpProxy: null;
+      audioHeaders: null;
+    }
+  | {
+      kind: "file";
+      filePath: string;
+      displayLabel: string;
+      isInfinite: false;
+      httpProxy: null;
+      audioHeaders: null;
+    }
+  | {
+      kind: "url";
+      url: string;
+      displayLabel: string;
+      isInfinite: boolean;
+      loopAudio: boolean;
+      httpProxy: string | null;
+      audioHeaders: string | null;
+    };
+
+export function buildWorldClockFfmpegArgs(opts: {
+  backdropPngPath: string;
+  liveFilterScriptPath: string;
+  rtmpDestination: string;
+  audio: PreparedWorldClockAudio;
+}): string[] {
+  const args: string[] = [
+    "-hide_banner",
+    "-loglevel",
+    "info",
+    "-nostdin",
+    "-re",
+    "-loop",
+    "1",
+    "-framerate",
+    "10",
+    "-i",
+    opts.backdropPngPath,
+  ];
+
+  if (opts.audio.kind === "lavfi") {
+    args.push("-f", "lavfi", "-i", opts.audio.lavfiInput);
+  } else if (opts.audio.kind === "file") {
+    args.push("-stream_loop", "-1", "-i", opts.audio.filePath);
+  } else {
+    if (opts.audio.loopAudio && !/\.m3u8(\?|$)/i.test(opts.audio.url)) {
+      args.push("-stream_loop", "-1");
+    }
+    if (opts.audio.httpProxy && /^https?:\/\//i.test(opts.audio.httpProxy)) {
+      args.push("-http_proxy", opts.audio.httpProxy);
+    }
+    if (!/\.m3u8(\?|$)/i.test(opts.audio.url)) {
+      args.push("-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5");
+    }
+    if (opts.audio.audioHeaders) {
+      args.push("-headers", opts.audio.audioHeaders);
+    }
+    args.push("-i", opts.audio.url);
+  }
+
+  args.push(
+    "-filter_script:v",
+    opts.liveFilterScriptPath,
+    "-map",
+    "0:v:0",
+    "-map",
+    "1:a:0",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "ultrafast",
+    "-tune",
+    "stillimage",
+    "-threads",
+    "1",
+    "-b:v",
+    "300k",
+    "-maxrate",
+    "450k",
+    "-bufsize",
+    "900k",
+    "-g",
+    "20",
+    "-pix_fmt",
+    "yuv420p",
+    "-c:a",
+    "aac",
+    "-b:a",
+    "128k",
+    "-ar",
+    "44100",
+    "-ac",
+    "2",
+    "-flvflags",
+    "no_duration_filesize",
+    "-f",
+    "flv",
+    opts.rtmpDestination
+  );
+
+  return args;
+}
+
+interface StudioFontPaths {
+  sansBold: string;
+  sansRegular: string;
+  monoBold: string;
+  monoRegular: string;
+}
+
+function resolveStudioFonts(): StudioFontPaths {
+  const base = "/usr/share/fonts/truetype/dejavu";
+  const sansBold = `${base}/DejaVuSans-Bold.ttf`;
+  const sansRegular = `${base}/DejaVuSans.ttf`;
+  const monoBold = `${base}/DejaVuSansMono-Bold.ttf`;
+  const monoRegular = `${base}/DejaVuSansMono.ttf`;
+  return {
+    sansBold: existsSync(sansBold) ? sansBold : sansRegular,
+    sansRegular: existsSync(sansRegular) ? sansRegular : sansBold,
+    monoBold: existsSync(monoBold) ? monoBold : sansBold,
+    monoRegular: existsSync(monoRegular) ? monoRegular : sansRegular,
+  };
+}
+
+interface CardSlotLayout {
+  index: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  compact: boolean;
+}
+
+function computeSecondaryCardSlots(count: number): CardSlotLayout[] {
+  const safeCount = Math.max(0, Math.min(6, count));
+  if (safeCount === 0) return [];
+  const totalW = 1168;
+  const startX = 56;
+  const gapX = 20;
+
+  if (safeCount <= 3) {
+    const cols = safeCount;
+    const cardW = Math.floor((totalW - (cols - 1) * gapX) / cols);
+    return Array.from({ length: safeCount }, (_, i) => ({
+      index: i,
+      x: startX + i * (cardW + gapX),
+      y: 374,
+      w: cardW,
+      h: 244,
+      compact: false,
+    }));
+  }
+
+  const cols = 3;
+  const cardW = Math.floor((totalW - (cols - 1) * gapX) / cols);
+  return Array.from({ length: safeCount }, (_, i) => {
+    const row = Math.floor(i / 3);
+    const col = i % 3;
+    return {
+      index: i,
+      x: startX + col * (cardW + gapX),
+      y: row === 0 ? 364 : 504,
+      w: cardW,
+      h: 124,
+      compact: true,
+    };
+  });
+}
+
+function atomicWriteTextFile(filePath: string, content: string): void {
+  const tmpPath = `${filePath}.tmp`;
+  writeFileSync(tmpPath, content, "utf8");
+  renameSync(tmpPath, filePath);
+}
+
+async function runFfmpegOneShot(args: string[], captureStdout = false, signal?: AbortSignal): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    const proc = spawn("ffmpeg", args, {
+      stdio: ["ignore", captureStdout ? "pipe" : "ignore", "pipe"],
+    });
+    const chunks: Buffer[] = [];
+    let errTail = "";
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      try { proc.kill("SIGKILL"); } catch { /* noop */ }
+      if (!settled) {
+        settled = true;
+        reject(new Error("FFmpeg world clock render timed out."));
+      }
+    }, 25_000);
+
+    const onAbort = () => {
+      try { proc.kill("SIGKILL"); } catch { /* noop */ }
+      clearTimeout(timer);
+      if (!settled) {
+        settled = true;
+        reject(new Error("Cancelled"));
+      }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    proc.stdout?.on("data", (d: Buffer) => chunks.push(d));
+    proc.stderr?.on("data", (d: Buffer) => {
+      errTail = (errTail + d.toString("utf8")).slice(-500);
+    });
+    proc.on("error", (err) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    proc.on("close", (code) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      if (settled) return;
+      settled = true;
+      if (code === 0) {
+        resolve(Buffer.concat(chunks));
+      } else {
+        reject(new Error(errTail || `FFmpeg exited with code ${code}`));
+      }
+    });
+  });
+}
+
+async function downloadBackgroundImageIfProvided(
+  url: string | null,
+  destPath: string,
+  signal?: AbortSignal
+): Promise<boolean> {
+  if (!url) return false;
+  try {
+    const check = validatePublicHttpUrl(url);
+    if (!check.ok) return false;
+    const res = await fetch(check.url, {
+      redirect: "follow",
+      headers: { "User-Agent": "N3XUS-Studio/1.0" },
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(12_000)]) : AbortSignal.timeout(12_000),
+    });
+    if (!res.ok) return false;
+    const contentType = res.headers.get("content-type") || "";
+    if (!contentType.startsWith("image/")) return false;
+    const arr = new Uint8Array(await res.arrayBuffer());
+    if (arr.byteLength < 100 || arr.byteLength > 6 * 1024 * 1024) return false;
+    writeFileSync(destPath, arr);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface WorldClockWorkspace {
+  workDir: string;
+  backdropPngPath: string;
+  liveFilterScriptPath: string;
+  updateTick: (now?: Date) => void;
+  cleanup: () => void;
+}
+
+export async function createWorldClockWorkspace(
+  workId: string,
+  config: WorldClockConfig,
+  audioDisplayLabel: string,
+  signal?: AbortSignal,
+  startedAtMs?: number
+): Promise<WorldClockWorkspace> {
+  const workDir = path.join("/tmp", `n3xus-247-${workId}`);
+  rmSync(workDir, { recursive: true, force: true });
+  mkdirSync(workDir, { recursive: true });
+
+  const fonts = resolveStudioFonts();
+  const palette = WORLD_CLOCK_THEMES[config.theme] ?? WORLD_CLOCK_THEMES.obsidian;
+  const headlineFile = path.join(workDir, "label-headline.txt");
+  const taglineFile = path.join(workDir, "label-tagline.txt");
+  const footerLeftFile = path.join(workDir, "label-footer.txt");
+  writeFileSync(headlineFile, config.headline.toUpperCase(), "utf8");
+  writeFileSync(taglineFile, config.tagline, "utf8");
+  writeFileSync(footerLeftFile, `24/7 LIVE AUDIO  ·  ${audioDisplayLabel}`, "utf8");
+
+  const customBgPath = path.join(workDir, "custom-bg");
+  const hasCustomBg = await downloadBackgroundImageIfProvided(config.backgroundImageUrl, customBgPath, signal);
+
+  const backdropFilters: string[] = [];
+  if (hasCustomBg) {
+    backdropFilters.push(
+      `scale=1280:720:force_original_aspect_ratio=increase`,
+      `crop=1280:720`,
+      `drawbox=x=0:y=0:w=1280:h=720:color=${palette.bg}@0.78:t=fill`
+    );
+  }
+
+  backdropFilters.push(
+    `drawtext=fontfile=${fonts.sansBold}:textfile=${headlineFile}:fontsize=20:fontcolor=${palette.accent}:x=56:y=46`,
+    `drawtext=fontfile=${fonts.sansRegular}:textfile=${taglineFile}:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=49`,
+    `drawbox=x=56:y=88:w=1168:h=1:color=${palette.border}:t=fill`
+  );
+
+  const footerStatusFile = path.join(workDir, "footer-status.txt");
+  const bgInputArgs = hasCustomBg
+    ? ["-i", customBgPath]
+    : ["-f", "lavfi", "-i", `color=c=${palette.bg}:s=1280x720:r=1`];
+
+  if (config.screenMode === "pomodoro") {
+    const anchorMs = startedAtMs ?? Date.now();
+    const quoteBoardLabelFile = path.join(workDir, "label-quote-hdr.txt");
+    writeFileSync(quoteBoardLabelFile, "STUDY QUOTE BOARD", "utf8");
+
+    const phaseLabelFile = path.join(workDir, "pomo-phase.txt");
+    const phaseSubFile = path.join(workDir, "pomo-sub.txt");
+    const countdownFile = path.join(workDir, "pomo-countdown.txt");
+    const progressBarFile = path.join(workDir, "pomo-bar.txt");
+    const cycleMetaFile = path.join(workDir, "pomo-meta.txt");
+    const localClockFile = path.join(workDir, "pomo-local-clock.txt");
+    const quoteLineFiles = [
+      path.join(workDir, "pomo-quote-1.txt"),
+      path.join(workDir, "pomo-quote-2.txt"),
+      path.join(workDir, "pomo-quote-3.txt"),
+    ];
+
+    backdropFilters.push(
+      // Main Pomodoro countdown studio card
+      `drawbox=x=56:y=114:w=1168:h=344:color=${palette.card}@0.94:t=fill`,
+      `drawbox=x=56:y=114:w=1168:h=344:color=${palette.border}:t=2`,
+      `drawbox=x=56:y=114:w=4:h=344:color=${palette.accent}:t=fill`,
+      `drawbox=x=96:y=184:w=1088:h=1:color=${palette.border}:t=fill`,
+      // Quote board card
+      `drawbox=x=56:y=476:w=1168:h=158:color=${palette.card}@0.92:t=fill`,
+      `drawbox=x=56:y=476:w=1168:h=158:color=${palette.border}:t=2`,
+      `drawbox=x=56:y=476:w=1168:h=3:color=${palette.accent}@0.7:t=fill`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${quoteBoardLabelFile}:fontsize=14:fontcolor=${palette.accent}:x=96:y=496`,
+      // Footer hairline + audio status
+      `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${footerLeftFile}:fontsize=15:fontcolor=${palette.muted}:x=56:y=672`
+    );
+
+    const backdropVfPath = path.join(workDir, "backdrop.vf");
+    const backdropPngPath = path.join(workDir, "backdrop.png");
+    writeFileSync(backdropVfPath, backdropFilters.join(",\n"), "utf8");
+
+    await runFfmpegOneShot(
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        ...bgInputArgs,
+        "-filter_script:v",
+        backdropVfPath,
+        "-frames:v",
+        "1",
+        "-y",
+        backdropPngPath,
+      ],
+      false,
+      signal
+    );
+
+    const updateTick = (now: Date = new Date()) => {
+      const state = computePomodoroState(config, {
+        startedAtMs: anchorMs,
+        nowMs: now.getTime(),
+      });
+      atomicWriteTextFile(phaseLabelFile, state.phaseLabel);
+      atomicWriteTextFile(phaseSubFile, state.phaseSubLabel);
+      atomicWriteTextFile(countdownFile, state.remainingText);
+      atomicWriteTextFile(progressBarFile, state.progressBarText);
+      atomicWriteTextFile(cycleMetaFile, state.cycleMetaText);
+      atomicWriteTextFile(localClockFile, state.localClockLine);
+      atomicWriteTextFile(footerStatusFile, state.footerStatus);
+      for (let i = 0; i < 3; i++) {
+        atomicWriteTextFile(quoteLineFiles[i], state.quoteLines[i] || "");
+      }
+    };
+
+    updateTick(new Date());
+
+    const liveFilters: string[] = [
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${phaseLabelFile}:reload=1:fontsize=20:fontcolor=${palette.accent}:x=96:y=144`,
+      `drawtext=fontfile=${fonts.monoRegular}:textfile=${phaseSubFile}:reload=1:fontsize=16:fontcolor=${palette.muted}:x=1184-tw:y=147`,
+      `drawtext=fontfile=${fonts.monoBold}:textfile=${countdownFile}:reload=1:fontsize=124:fontcolor=${palette.text}:x=(w-tw)/2:y=204`,
+      `drawtext=fontfile=${fonts.monoRegular}:textfile=${progressBarFile}:reload=1:fontsize=24:fontcolor=${palette.accent}:x=(w-tw)/2:y=358`,
+      `drawtext=fontfile=${fonts.monoRegular}:textfile=${cycleMetaFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=(w-tw)/2:y=404`,
+      `drawtext=fontfile=${fonts.monoRegular}:textfile=${localClockFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1184-tw:y=496`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${quoteLineFiles[0]}:reload=1:fontsize=23:fontcolor=${palette.text}:x=96:y=534`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${quoteLineFiles[1]}:reload=1:fontsize=23:fontcolor=${palette.text}:x=96:y=568`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${quoteLineFiles[2]}:reload=1:fontsize=21:fontcolor=${palette.muted}:x=96:y=602`,
+      `drawtext=fontfile=${fonts.monoRegular}:textfile=${footerStatusFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=672`,
+    ];
+
+    const liveFilterScriptPath = path.join(workDir, "live.vf");
+    writeFileSync(liveFilterScriptPath, liveFilters.join(",\n"), "utf8");
+
+    return {
+      workDir,
+      backdropPngPath,
+      liveFilterScriptPath,
+      updateTick,
+      cleanup: () => {
+        rmSync(workDir, { recursive: true, force: true });
+      },
+    };
+  }
+
+  // World Clock mode
+  const heroCity = config.cities[0] ?? WORLD_CLOCK_DEFAULT_CITIES[0];
+  const secondaryCities = config.cities.slice(1, 7);
+  const slots = computeSecondaryCardSlots(secondaryCities.length);
+
+  // Dynamic text files (updated atomically every 1s)
+  const heroTimeFile = path.join(workDir, "hero-time.txt");
+  const heroDateFile = path.join(workDir, "hero-date.txt");
+  const utcTimeFile = path.join(workDir, "utc-time.txt");
+  const utcDateFile = path.join(workDir, "utc-date.txt");
+  const secondaryTimeFiles = secondaryCities.map((_, idx) => path.join(workDir, `city-${idx}-time.txt`));
+  const secondaryDateFiles = secondaryCities.map((_, idx) => path.join(workDir, `city-${idx}-date.txt`));
+
+  // Static label files written once (eliminates FFmpeg drawtext escaping hazards)
+  const heroLabelFile = path.join(workDir, "label-hero.txt");
+  const utcLabelFile = path.join(workDir, "label-utc.txt");
+  writeFileSync(heroLabelFile, `${heroCity.label.toUpperCase()}  ·  ${heroCity.timeZone.toUpperCase()}`, "utf8");
+  writeFileSync(utcLabelFile, "COORDINATED UNIVERSAL TIME", "utf8");
+
+  const secondaryLabelFiles = secondaryCities.map((city, idx) => {
+    const f = path.join(workDir, `label-city-${idx}.txt`);
+    writeFileSync(f, `${city.label.toUpperCase()}  ·  ${city.timeZone}`, "utf8");
+    return f;
+  });
+
+  backdropFilters.push(
+    // Hero featured city card
+    `drawbox=x=56:y=114:w=1168:h=226:color=${palette.card}@0.94:t=fill`,
+    `drawbox=x=56:y=114:w=1168:h=226:color=${palette.border}:t=2`,
+    `drawbox=x=56:y=114:w=4:h=226:color=${palette.accent}:t=fill`,
+    `drawtext=fontfile=${fonts.sansBold}:textfile=${heroLabelFile}:fontsize=17:fontcolor=${palette.accent}:x=94:y=142`,
+    // Vertical separator inside Hero card before UTC panel
+    `drawbox=x=832:y=146:w=1:h=162:color=${palette.border}:t=fill`,
+    `drawtext=fontfile=${fonts.sansBold}:textfile=${utcLabelFile}:fontsize=13:fontcolor=${palette.muted}:x=864:y=148`
+  );
+
+  // Secondary city cards
+  for (let i = 0; i < slots.length; i++) {
+    const s = slots[i];
+    backdropFilters.push(
+      `drawbox=x=${s.x}:y=${s.y}:w=${s.w}:h=${s.h}:color=${palette.card}@0.92:t=fill`,
+      `drawbox=x=${s.x}:y=${s.y}:w=${s.w}:h=${s.h}:color=${palette.border}:t=2`,
+      `drawbox=x=${s.x}:y=${s.y}:w=${s.w}:h=3:color=${palette.accent}@0.65:t=fill`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${secondaryLabelFiles[i]}:fontsize=14:fontcolor=${palette.accent}:x=${s.x + 22}:y=${s.y + 20}`
+    );
+  }
+
+  // Footer hairline + audio status
+  backdropFilters.push(
+    `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`,
+    `drawtext=fontfile=${fonts.sansRegular}:textfile=${footerLeftFile}:fontsize=15:fontcolor=${palette.muted}:x=56:y=672`
+  );
+
+  const backdropVfPath = path.join(workDir, "backdrop.vf");
+  const backdropPngPath = path.join(workDir, "backdrop.png");
+  writeFileSync(backdropVfPath, backdropFilters.join(",\n"), "utf8");
+
+  await runFfmpegOneShot(
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      ...bgInputArgs,
+      "-filter_script:v",
+      backdropVfPath,
+      "-frames:v",
+      "1",
+      "-y",
+      backdropPngPath,
+    ],
+    false,
+    signal
+  );
+
+  // Live dynamic drawtext filtergraph with reload=1
+  const updateTick = (now: Date = new Date()) => {
+    const formatted = formatWorldClockLines(config, now);
+    atomicWriteTextFile(heroTimeFile, formatted.heroTime);
+    atomicWriteTextFile(heroDateFile, formatted.heroDate);
+    atomicWriteTextFile(utcTimeFile, formatted.utcTime);
+    atomicWriteTextFile(utcDateFile, formatted.utcDate);
+    atomicWriteTextFile(footerStatusFile, formatted.footerStatus);
+    for (let i = 0; i < secondaryCities.length; i++) {
+      const line = formatted.secondary[i];
+      if (!line) continue;
+      atomicWriteTextFile(secondaryTimeFiles[i], line.timeText);
+      atomicWriteTextFile(secondaryDateFiles[i], line.dateLine);
+    }
+  };
+
+  // Seed initial tick synchronously before FFmpeg opens textfiles
+  updateTick(new Date());
+
+  const liveFilters: string[] = [
+    `drawtext=fontfile=${fonts.monoBold}:textfile=${heroTimeFile}:reload=1:fontsize=82:fontcolor=${palette.text}:x=94:y=184`,
+    `drawtext=fontfile=${fonts.sansRegular}:textfile=${heroDateFile}:reload=1:fontsize=22:fontcolor=${palette.muted}:x=94:y=288`,
+    `drawtext=fontfile=${fonts.monoBold}:textfile=${utcTimeFile}:reload=1:fontsize=34:fontcolor=${palette.accent}:x=864:y=194`,
+    `drawtext=fontfile=${fonts.sansRegular}:textfile=${utcDateFile}:reload=1:fontsize=18:fontcolor=${palette.muted}:x=864:y=248`,
+    `drawtext=fontfile=${fonts.monoRegular}:textfile=${footerStatusFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=672`,
+  ];
+
+  for (let i = 0; i < slots.length; i++) {
+    const s = slots[i];
+    const timeSize = s.compact ? 32 : 42;
+    const timeY = s.compact ? s.y + 48 : s.y + 72;
+    const dateSize = s.compact ? 14 : 17;
+    const dateY = s.compact ? s.y + 92 : s.y + 144;
+    liveFilters.push(
+      `drawtext=fontfile=${fonts.monoBold}:textfile=${secondaryTimeFiles[i]}:reload=1:fontsize=${timeSize}:fontcolor=${palette.text}:x=${s.x + 22}:y=${timeY}`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${secondaryDateFiles[i]}:reload=1:fontsize=${dateSize}:fontcolor=${palette.muted}:x=${s.x + 22}:y=${dateY}`
+    );
+  }
+
+  const liveFilterScriptPath = path.join(workDir, "live.vf");
+  writeFileSync(liveFilterScriptPath, liveFilters.join(",\n"), "utf8");
+
+  return {
+    workDir,
+    backdropPngPath,
+    liveFilterScriptPath,
+    updateTick,
+    cleanup: () => {
+      rmSync(workDir, { recursive: true, force: true });
+    },
+  };
+}
+
+export async function generateWorldClockThumbnailBuffer(
+  config: WorldClockConfig,
+  signal?: AbortSignal
+): Promise<Buffer> {
+  const thumbId = `thumb-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const audioLabel =
+    config.audioMode === "ambient"
+      ? WORLD_CLOCK_AMBIENT_PRESETS.find((p) => p.id === config.ambientPreset)?.label ?? "Ambient Audio"
+      : config.audioTitle || "Looping Audio Stream";
+
+  const ws = await createWorldClockWorkspace(thumbId, config, audioLabel, signal, Date.now() - 42_000);
+  try {
+    const jpegBuf = await runFfmpegOneShot(
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        ws.backdropPngPath,
+        "-filter_script:v",
+        ws.liveFilterScriptPath,
+        "-frames:v",
+        "1",
+        "-q:v",
+        "3",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "pipe:1",
+      ],
+      true,
+      signal
+    );
+    return jpegBuf;
+  } finally {
+    ws.cleanup();
+  }
+}
+
+async function downloadSmallAudioToWorkDir(
+  url: string,
+  destPath: string,
+  headers: string | null,
+  maxBytes: number,
+  signal?: AbortSignal
+): Promise<boolean> {
+  try {
+    const headerMap: Record<string, string> = { "User-Agent": "N3XUS-Studio/1.0" };
+    if (headers) {
+      for (const line of headers.split(/\r?\n/)) {
+        const idx = line.indexOf(":");
+        if (idx > 0) {
+          const k = line.slice(0, idx).trim();
+          const v = line.slice(idx + 1).trim();
+          if (k && v) headerMap[k] = v;
+        }
+      }
+    }
+
+    const res = await fetch(url, {
+      redirect: "follow",
+      headers: headerMap,
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(45_000)]) : AbortSignal.timeout(45_000),
+    });
+    if (!res.ok || !res.body) return false;
+    const cl = res.headers.get("content-length");
+    if (cl && parseInt(cl, 10) > maxBytes) return false;
+
+    const reader = res.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch { /* noop */ }
+          return false;
+        }
+        chunks.push(Buffer.from(value));
+      }
+    }
+    if (total < 4096) return false;
+    writeFileSync(destPath, Buffer.concat(chunks));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function prepareWorldClockAudioSource(
+  config: WorldClockConfig,
+  workDir: string,
+  signal?: AbortSignal
+): Promise<PreparedWorldClockAudio> {
+  if (config.audioMode === "ambient" || !config.audioUrl) {
+    const presetMeta = WORLD_CLOCK_AMBIENT_PRESETS.find((p) => p.id === config.ambientPreset);
+    return {
+      kind: "lavfi",
+      lavfiInput: buildAmbientAudioFilter(config.ambientPreset),
+      displayLabel: presetMeta?.label ?? "Built-in Ambient Soundscape",
+      isInfinite: true,
+      httpProxy: null,
+      audioHeaders: null,
+    };
+  }
+
+  const urlCheck = validatePublicHttpUrl(config.audioUrl);
+  if (!urlCheck.ok) {
+    throw new Error(`Invalid audio URL: ${urlCheck.error}`);
+  }
+  const targetUrl = urlCheck.url;
+  const MAX_LOCAL_CACHE_BYTES = 28 * 1024 * 1024;
+
+  if (isDirectAudioStreamUrl(targetUrl)) {
+    const isHlsOrPlaylist = /\.(m3u8|pls|m3u)(\?|$)/i.test(targetUrl);
+    if (!isHlsOrPlaylist) {
+      const localAudioPath = path.join(workDir, "loop-audio.bin");
+      const cached = await downloadSmallAudioToWorkDir(
+        targetUrl,
+        localAudioPath,
+        null,
+        MAX_LOCAL_CACHE_BYTES,
+        signal
+      );
+      if (cached) {
+        logger.info({ targetUrl }, "Cached finite direct audio track locally for zero-drop 24/7 loop");
+        return {
+          kind: "file",
+          filePath: localAudioPath,
+          displayLabel: config.audioTitle || path.basename(new URL(targetUrl).pathname) || "Looping Audio",
+          isInfinite: false,
+          httpProxy: null,
+          audioHeaders: null,
+        };
+      }
+    }
+
+    return {
+      kind: "url",
+      url: targetUrl,
+      displayLabel: config.audioTitle || "Live Audio Stream",
+      isInfinite: true,
+      loopAudio: !isHlsOrPlaylist,
+      httpProxy: null,
+      audioHeaders: null,
+    };
+  }
+
+  // Platform / YouTube URL -> extract lightest audio-only stream via yt-dlp
+  const resolved = await resolveBestAudioStream(targetUrl, { signal });
+  const label = config.audioTitle || resolved.title || "Extracted Stream Audio";
+
+  // Cache finite short/medium audio locally (up to 28 MB) when direct fetch works (no HTTP proxy needed),
+  // avoiding YouTube signed CDN URL 6-hour expiration during 24/7 loops.
+  if (
+    !resolved.isLive &&
+    !resolved.httpProxy &&
+    (resolved.filesizeApproxBytes === null || resolved.filesizeApproxBytes <= MAX_LOCAL_CACHE_BYTES)
+  ) {
+    const localAudioPath = path.join(workDir, `loop-audio.${resolved.ext || "m4a"}`);
+    const cached = await downloadSmallAudioToWorkDir(
+      resolved.audioUrl,
+      localAudioPath,
+      resolved.audioHeaders,
+      MAX_LOCAL_CACHE_BYTES,
+      signal
+    );
+    if (cached) {
+      logger.info({ label, ext: resolved.ext }, "Cached yt-dlp audio track locally for endless 24/7 loop");
+      return {
+        kind: "file",
+        filePath: localAudioPath,
+        displayLabel: label,
+        isInfinite: false,
+        httpProxy: null,
+        audioHeaders: null,
+      };
+    }
+  }
+
+  return {
+    kind: "url",
+    url: resolved.audioUrl,
+    displayLabel: label,
+    isInfinite: resolved.isLive,
+    loopAudio: !resolved.isLive,
+    httpProxy: resolved.httpProxy,
+    audioHeaders: resolved.audioHeaders,
+  };
+}

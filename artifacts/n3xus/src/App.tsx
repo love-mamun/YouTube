@@ -53,6 +53,7 @@ const Channel = lazyWithRetry(() => import("@/pages/channel"));
 const Discover = lazyWithRetry(() => import("@/pages/discover"));
 const FourKMission = lazyWithRetry(() => import("@/pages/4k-mission"));
 const LiveStream = lazyWithRetry(() => import("@/pages/live-stream"));
+const TwentyFourSevenLive = lazyWithRetry(() => import("@/pages/twenty-four-seven-live"));
 const DirectPublish = lazyWithRetry(() => import("@/pages/direct-publish"));
 
 const queryClient = new QueryClient({
@@ -129,6 +130,7 @@ function Router() {
           <Route path="/new" component={NewJob} />
           <Route path="/4k-mission" component={FourKMission} />
           <Route path="/live" component={LiveStream} />
+          <Route path="/24-7-live" component={TwentyFourSevenLive} />
           <Route path="/direct-publish" component={DirectPublish} />
           <Route path="/channel" component={Channel} />
           <Route path="/discover" component={Discover} />

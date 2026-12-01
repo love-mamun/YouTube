@@ -229,6 +229,22 @@ export function formatFreeDiskMB(freeDiskMB: number): string {
   return `${Math.round(freeDiskMB)} MB`;
 }
 
+export interface RuntimeMemoryStats {
+  containerLimitMB: number;
+  containerUsedMB: number;
+  usagePct: number;
+  pressureLevel: "nominal" | "elevated" | "critical";
+  processRssMB: number;
+  heapUsedMB: number;
+  source: "cgroup" | "process_rss";
+}
+
+export interface AutoCleanupPolicy {
+  enabled: boolean;
+  ramThresholdPct: number;
+  intervalMinutes: number;
+}
+
 export interface RuntimeStatusResponse {
   activeJobId: number | null;
   queuedJobIds: number[];
@@ -240,4 +256,8 @@ export interface RuntimeStatusResponse {
   cloudStorageProvider: string | null;
   cloudStorageLabel: string | null;
   cloudStorageOffload: boolean;
+  memory?: RuntimeMemoryStats;
+  activeLiveBroadcastId?: number | null;
+  activeLiveStreamTitle?: string | null;
+  autoCleanup?: AutoCleanupPolicy;
 }

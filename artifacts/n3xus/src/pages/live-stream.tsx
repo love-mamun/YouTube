@@ -99,7 +99,7 @@ interface LiveBroadcastItem {
   rtmpUrl: string | null;
   maskedStreamKey: string | null;
   hasStreamKey: boolean;
-  sourceMode: "external" | "cloud_job" | "url";
+  sourceMode: "external" | "cloud_job" | "url" | "world_clock";
   sourceJobId: number | null;
   sourceUrl: string | null;
   playlistItems: LivePlaylistItem[];
@@ -1094,6 +1094,8 @@ export default function LiveStream() {
                               <span>
                                 {b.sourceMode === "external"
                                   ? "OBS / External"
+                                  : b.sourceMode === "world_clock"
+                                  ? "24/7 World Clock"
                                   : trackCount > 1
                                   ? `Playlist (${trackCount} tracks)`
                                   : b.sourceMode === "cloud_job"

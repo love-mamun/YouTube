@@ -19,9 +19,11 @@ import { publishToFacebook } from "../lib/facebook-publisher";
 import { registerJobAbort, clearJobAbort, abortActiveJob } from "../lib/job-registry";
 import { extractPlaylistEntries } from "../lib/ytdlp-downloader";
 import { getDiskSpaceInfo, getVideoStoreDir } from "../lib/ytdlp-config";
-import { getProcessingQueueInfo, isLowRamMode } from "../lib/resource-guard";
+import { getProcessingQueueInfo, getLiveMemoryStats, isLowRamMode } from "../lib/resource-guard";
 import { findDueScheduledJobs } from "../lib/publish-scheduler";
 import { getActiveCloudOffloadSummary } from "../lib/cloud-storage";
+import { getAutoCleanupConfig } from "../lib/cleanup-scheduler";
+import { getLiveFeederTelemetry } from "../lib/youtube-live";
 import { existsSync } from "fs";
 
 const router: IRouter = Router();
@@ -50,7 +52,7 @@ router.get("/jobs/runtime", async (_req, res): Promise<void> => {
   const storeDir = getVideoStoreDir();
   const disk = getDiskSpaceInfo(storeDir);
 
-  const [scheduledRows, cloud] = await Promise.all([
+  const [scheduledRows, cloud, autoCleanup] = await Promise.all([
     db
       .select({
         id: videoJobsTable.id,
@@ -62,12 +64,15 @@ router.get("/jobs/runtime", async (_req, res): Promise<void> => {
       .from(videoJobsTable)
       .where(eq(videoJobsTable.publishMode, "scheduled")),
     getActiveCloudOffloadSummary(),
+    getAutoCleanupConfig(),
   ]);
 
   const activeScheduled = scheduledRows.filter((j) =>
     ["pending", "downloading", "processing", "generating", "ready", "approved"].includes(j.status)
   );
   const dueNow = findDueScheduledJobs(activeScheduled, Date.now());
+  const feeder = getLiveFeederTelemetry();
+  const memory = getLiveMemoryStats();
 
   res.json({
     activeJobId: queue.activeJobId,
@@ -80,6 +85,10 @@ router.get("/jobs/runtime", async (_req, res): Promise<void> => {
     cloudStorageProvider: cloud.provider,
     cloudStorageLabel: cloud.label,
     cloudStorageOffload: cloud.offloadAfterProcess,
+    memory,
+    activeLiveBroadcastId: feeder?.active ? feeder.broadcastId : null,
+    activeLiveStreamTitle: feeder?.active ? feeder.currentTrackTitle : null,
+    autoCleanup,
   });
 });
 

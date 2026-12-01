@@ -2043,4 +2043,128 @@ export async function resolveDirectMediaStreams(
   }
 }
 
+export interface ResolvedAudioStream {
+  audioUrl: string;
+  audioHeaders: string | null;
+  httpProxy: string | null;
+  acodec: string | null;
+  ext: string | null;
+  title: string | null;
+  durationSecs: number | null;
+  filesizeApproxBytes: number | null;
+  isLive: boolean;
+}
+
+export async function resolveBestAudioStream(
+  url: string,
+  opts?: { signal?: AbortSignal }
+): Promise<ResolvedAudioStream> {
+  const formatSelectors = [
+    "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best",
+    "bestaudio/best",
+  ];
+
+  const cookieCopy = await acquireJobCookieCopy("live-audio-resolve");
+  const proxyList = await getStoredProxyList();
+  const pot = await detectPotProvider();
+  const strategies = buildStrategies(cookieCopy.hasCookies, pot.mode !== "none");
+  const rankedProxies = rankAndFilterHealthyProxies(proxyList);
+  const proxyCandidates: Array<string | null> = rankedProxies.length > 0 ? [rankedProxies[0], null] : [null];
+
+  let lastErr = "Could not extract audio stream from URL.";
+  try {
+    for (const activeProxy of proxyCandidates) {
+      for (const strat of strategies) {
+        const extractorArgs = buildExtractorArgsForStrategy(strat);
+        for (const fmt of formatSelectors) {
+          if (opts?.signal?.aborted) {
+            throw new Error("[CANCELLED] Stopped by user");
+          }
+          try {
+            const { stdout } = await spawnYtDlpRaw(
+              [
+                "--dump-single-json",
+                "--no-playlist",
+                "--no-warnings",
+                "-f", fmt,
+                ...extractorArgs,
+                ...(strat.usePot ? pot.extractorArgs : []),
+                ...(strat.useCookies && cookieCopy.path
+                  ? strat.client === "web"
+                    ? ["--cookies", cookieCopy.path, "--user-agent", CHROME_UA]
+                    : ["--cookies", cookieCopy.path]
+                  : []),
+                ...JS_RUNTIME_ARGS,
+                ...(activeProxy ? ["--proxy", activeProxy] : []),
+                url,
+              ],
+              { timeoutMs: 45_000, stallTimeoutMs: 35_000, signal: opts?.signal }
+            );
+            const metaJson = JSON.parse(stdout.trim()) as {
+              url?: string;
+              title?: string;
+              duration?: number;
+              is_live?: boolean;
+              ext?: string;
+              acodec?: string;
+              filesize?: number;
+              filesize_approx?: number;
+              http_headers?: Record<string, string>;
+              requested_formats?: Array<{
+                url?: string;
+                ext?: string;
+                acodec?: string;
+                filesize?: number;
+                filesize_approx?: number;
+                http_headers?: Record<string, string>;
+              }>;
+            };
+
+            const reqFmts = Array.isArray(metaJson.requested_formats) ? metaJson.requested_formats : [];
+            const audioCandidate =
+              reqFmts.find((f) => f?.url && f.acodec && f.acodec !== "none") ??
+              reqFmts[reqFmts.length - 1];
+
+            const resolvedUrl = audioCandidate?.url || metaJson.url;
+            if (!resolvedUrl || !isSafeHttpStreamUrl(resolvedUrl)) {
+              continue;
+            }
+
+            if (activeProxy) {
+              recordProxySuccess(activeProxy, null);
+            }
+
+            return {
+              audioUrl: resolvedUrl,
+              audioHeaders: formatFfmpegHeaders(audioCandidate?.http_headers ?? metaJson.http_headers),
+              httpProxy: activeProxy && /^https?:\/\//i.test(activeProxy) ? activeProxy : null,
+              acodec: audioCandidate?.acodec ?? metaJson.acodec ?? null,
+              ext: audioCandidate?.ext ?? metaJson.ext ?? null,
+              title: typeof metaJson.title === "string" && metaJson.title.trim() ? metaJson.title.trim() : null,
+              durationSecs: typeof metaJson.duration === "number" && Number.isFinite(metaJson.duration)
+                ? Math.round(metaJson.duration)
+                : null,
+              filesizeApproxBytes:
+                audioCandidate?.filesize ??
+                audioCandidate?.filesize_approx ??
+                metaJson.filesize ??
+                metaJson.filesize_approx ??
+                null,
+              isLive: Boolean(metaJson.is_live),
+            };
+          } catch (err) {
+            lastErr = err instanceof Error ? err.message : String(err);
+            if (activeProxy) recordProxyFailure(activeProxy);
+            if (opts?.signal?.aborted) throw err;
+          }
+        }
+      }
+    }
+    throw new Error(`Could not resolve audio stream via yt-dlp: ${lastErr.slice(0, 260)}`);
+  } finally {
+    cookieCopy.cleanup();
+  }
+}
+
+
 

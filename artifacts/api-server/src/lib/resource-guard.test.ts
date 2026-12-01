@@ -4,14 +4,17 @@ import {
   acquireDirectUploadSlot,
   acquireProcessingSlot,
   appendBoundedTail,
+  classifyMemoryPressure,
   getDirectPassThroughHighWaterMark,
   getFacebookChunkSizeBytes,
   getFacebookResumableThresholdBytes,
+  getLiveMemoryStats,
   getMainServerOldSpaceLimitMB,
   getMaxConcurrentDirectUploads,
   getProcessingQueueInfo,
   getYtDlpChildNodeHeapLimitMB,
   getYtDlpLowRamArgs,
+  parseCgroupMemoryValue,
 } from "./resource-guard";
 import { isMissingYtDlpBinaryError } from "./ytdlp-downloader";
 
@@ -90,5 +93,27 @@ test("isMissingYtDlpBinaryError detects missing python module or binary without 
   assert.equal(isMissingYtDlpBinaryError("/usr/bin/python3: No module named yt_dlp"), true);
   assert.equal(isMissingYtDlpBinaryError("spawn yt-dlp ENOENT"), true);
   assert.equal(isMissingYtDlpBinaryError("ERROR: [youtube] Sign in to confirm you're not a bot"), false);
+});
+
+test("parseCgroupMemoryValue and classifyMemoryPressure handle cgroup limits and pressure bands", () => {
+  assert.equal(parseCgroupMemoryValue("536870912\n"), 512);
+  assert.equal(parseCgroupMemoryValue("max\n"), null);
+  assert.equal(parseCgroupMemoryValue(""), null);
+  assert.equal(parseCgroupMemoryValue("0"), null);
+  assert.equal(parseCgroupMemoryValue(String(64 * 1024 * 1024 * 1024)), null);
+
+  assert.equal(classifyMemoryPressure(0), "nominal");
+  assert.equal(classifyMemoryPressure(64), "nominal");
+  assert.equal(classifyMemoryPressure(65), "elevated");
+  assert.equal(classifyMemoryPressure(81), "elevated");
+  assert.equal(classifyMemoryPressure(82), "critical");
+  assert.equal(classifyMemoryPressure(100), "critical");
+
+  const stats = getLiveMemoryStats();
+  assert.ok(stats.containerLimitMB >= 1);
+  assert.ok(stats.containerUsedMB >= stats.processRssMB);
+  assert.ok(stats.usagePct >= 0 && stats.usagePct <= 100);
+  assert.ok(["nominal", "elevated", "critical"].includes(stats.pressureLevel));
+  assert.ok(["cgroup", "process_rss"].includes(stats.source));
 });
 

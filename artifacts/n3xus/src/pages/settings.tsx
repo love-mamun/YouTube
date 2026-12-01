@@ -49,6 +49,8 @@ import {
   RotateCcw,
   Cloud,
   Clock,
+  Gauge,
+  Sparkles,
 } from "lucide-react";
 import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
@@ -577,6 +579,53 @@ export default function Settings() {
   const [keepAlivePinging, setKeepAlivePinging] = useState(false);
   const [keepAliveSavedOk, setKeepAliveSavedOk] = useState(false);
   const [keepAliveError, setKeepAliveError] = useState<string | null>(null);
+
+  // Live Server RAM Monitor & Auto-Cleanup state
+  interface RuntimeCleanupSnapshot {
+    memory: {
+      containerLimitMB: number;
+      containerUsedMB: number;
+      usagePct: number;
+      pressureLevel: "nominal" | "elevated" | "critical";
+      processRssMB: number;
+      heapUsedMB: number;
+      source: "cgroup" | "process_rss";
+    };
+    disk: {
+      availableMB: number | null;
+      totalMB: number | null;
+      usedMB: number | null;
+      persistentConfigured: boolean;
+    };
+    policy: {
+      enabled: boolean;
+      ramThresholdPct: number;
+      intervalMinutes: number;
+    };
+    lastReport: {
+      trigger: string;
+      ranAt: string;
+      deletedFiles: number;
+      deletedDirs: number;
+      reclaimedMB: number;
+      availableDiskMB: number | null;
+    } | null;
+    locks: {
+      activeJobId: number | null;
+      queuedCount: number;
+      activeLiveBroadcastId: number | null;
+      activeLiveTitle: string | null;
+    };
+  }
+  const [runtimeCleanup, setRuntimeCleanup] = useState<RuntimeCleanupSnapshot | null>(null);
+  const [autoCleanupEnabled, setAutoCleanupEnabled] = useState(true);
+  const [autoCleanupRamPct, setAutoCleanupRamPct] = useState(82);
+  const [autoCleanupIntervalMins, setAutoCleanupIntervalMins] = useState(15);
+  const [cleanupPolicySaving, setCleanupPolicySaving] = useState(false);
+  const [cleanupPolicySavedOk, setCleanupPolicySavedOk] = useState(false);
+  const [cleanupRunningNow, setCleanupRunningNow] = useState(false);
+  const [cleanupActionResult, setCleanupActionResult] = useState<string | null>(null);
+  const [cleanupActionError, setCleanupActionError] = useState<string | null>(null);
 
   const queryClient = useQueryClient();
 
@@ -1449,6 +1498,93 @@ export default function Settings() {
     }
   };
 
+  const fetchRuntimeCleanupStatus = async (syncInputs = false) => {
+    try {
+      const res = await fetch(`${BASE}/api/settings/runtime-cleanup`, {
+        credentials: "include",
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as RuntimeCleanupSnapshot;
+      setRuntimeCleanup(data);
+      if (syncInputs && data.policy) {
+        setAutoCleanupEnabled(Boolean(data.policy.enabled));
+        setAutoCleanupRamPct(data.policy.ramThresholdPct);
+        setAutoCleanupIntervalMins(data.policy.intervalMinutes);
+      }
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const handleSaveAutoCleanupPolicy = async (overrideEnabled?: boolean) => {
+    const nextEnabled = typeof overrideEnabled === "boolean" ? overrideEnabled : autoCleanupEnabled;
+    if (typeof overrideEnabled === "boolean") setAutoCleanupEnabled(overrideEnabled);
+    setCleanupPolicySaving(true);
+    setCleanupActionError(null);
+    setCleanupPolicySavedOk(false);
+    try {
+      const res = await fetch(`${BASE}/api/settings/runtime-cleanup`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: nextEnabled,
+          ramThresholdPct: autoCleanupRamPct,
+          intervalMinutes: autoCleanupIntervalMins,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as RuntimeCleanupSnapshot & { error?: string };
+      if (!res.ok) {
+        setCleanupActionError(data.error ?? `Failed to save auto-cleanup policy (${res.status})`);
+        return;
+      }
+      setRuntimeCleanup(data);
+      setCleanupPolicySavedOk(true);
+      setTimeout(() => setCleanupPolicySavedOk(false), 3500);
+    } catch {
+      setCleanupActionError("Network error saving auto-cleanup policy.");
+    } finally {
+      setCleanupPolicySaving(false);
+    }
+  };
+
+  const handleRunCleanupNow = async (evictCachedVideos: boolean) => {
+    setCleanupRunningNow(true);
+    setCleanupActionError(null);
+    setCleanupActionResult(null);
+    try {
+      const res = await fetch(`${BASE}/api/settings/cleanup-now`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ evictCachedVideos }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        report?: RuntimeCleanupSnapshot["lastReport"];
+        snapshot?: RuntimeCleanupSnapshot;
+      };
+      if (!res.ok) {
+        setCleanupActionError(data.error ?? `Cleanup failed (${res.status})`);
+        return;
+      }
+      if (data.snapshot) setRuntimeCleanup(data.snapshot);
+      if (data.report) {
+        const items = (data.report.deletedFiles ?? 0) + (data.report.deletedDirs ?? 0);
+        setCleanupActionResult(
+          items > 0
+            ? `Removed ${items} orphan/cached items · Freed ${data.report.reclaimedMB} MB.`
+            : "Temp workspace already clean · V8/container stats refreshed."
+        );
+      }
+      await queryClient.invalidateQueries({ queryKey: ["jobs-runtime"] });
+    } catch {
+      setCleanupActionError("Network error while executing server cleanup.");
+    } finally {
+      setCleanupRunningNow(false);
+    }
+  };
+
   useEffect(() => {
     if (!authed) return;
     fetchYtChannels();
@@ -1461,6 +1597,15 @@ export default function Settings() {
     fetchCloudStorageStatus();
     fetchLogoStatus();
     fetchKeepAliveStatus();
+    fetchRuntimeCleanupStatus(true);
+  }, [authed]);
+
+  useEffect(() => {
+    if (!authed) return;
+    const timer = setInterval(() => {
+      void fetchRuntimeCleanupStatus(false);
+    }, 5000);
+    return () => clearInterval(timer);
   }, [authed]);
 
   useEffect(() => {
@@ -1810,6 +1955,7 @@ export default function Settings() {
           {[
             { id: "section-cookies", label: "Diagnostics & Cookies" },
             { id: "section-storage", label: "Storage" },
+            { id: "section-ram-cleanup", label: "RAM & Auto-Cleanup" },
             { id: "section-keepalive", label: "Render Keep-Alive" },
             { id: "section-cloud-storage", label: "Cloud Offload" },
             { id: "section-proxy", label: "Proxy" },
@@ -2408,6 +2554,201 @@ export default function Settings() {
               <span>
                 Downloader storage updated to <span className="font-mono">{storageInfo?.active.path}</span>. All new downloads will write here.
               </span>
+            </div>
+          )}
+        </Card>
+
+        {/* ── Live Server RAM Monitor & Auto-Cleanup Controls ─────────────── */}
+        <Card
+          id="section-ram-cleanup"
+          className="p-4 sm:p-6 border-border bg-card space-y-5 scroll-mt-20"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-lg bg-primary/12 flex items-center justify-center shrink-0 mt-0.5">
+                <Gauge className="w-4 h-4 text-primary" />
+              </div>
+              <div>
+                <h2 className="text-base font-display font-semibold text-foreground">
+                  Server Memory &amp; Auto-Cleanup
+                </h2>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  Live container RAM telemetry, active 24/7 stream / job protection, and automatic orphan workspace cleanup before 512 MB pressure hits.
+                </p>
+              </div>
+            </div>
+
+            {runtimeCleanup && (
+              <span
+                className={`text-xs font-mono tabular-nums shrink-0 ${
+                  runtimeCleanup.memory.pressureLevel === "critical"
+                    ? "text-destructive font-semibold"
+                    : runtimeCleanup.memory.pressureLevel === "elevated"
+                      ? "text-amber-400 font-medium"
+                      : "text-emerald-400 font-medium"
+                }`}
+              >
+                {runtimeCleanup.memory.containerUsedMB} / {runtimeCleanup.memory.containerLimitMB} MB ·{" "}
+                {runtimeCleanup.memory.usagePct}%
+              </span>
+            )}
+          </div>
+
+          {runtimeCleanup && (
+            <div className="space-y-3">
+              <div className="w-full h-2.5 rounded-sm bg-muted overflow-hidden border border-border">
+                <div
+                  className={`h-full transition-all duration-300 ${
+                    runtimeCleanup.memory.pressureLevel === "critical"
+                      ? "bg-destructive"
+                      : runtimeCleanup.memory.pressureLevel === "elevated"
+                        ? "bg-amber-400"
+                        : "bg-emerald-400"
+                  }`}
+                  style={{ width: `${Math.min(100, Math.max(2, runtimeCleanup.memory.usagePct))}%` }}
+                />
+              </div>
+
+              <div className="divide-y divide-border border-t border-b border-border text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                  <span className="text-muted-foreground">Container Pressure &amp; Process Breakdown</span>
+                  <span className="font-mono tabular-nums text-foreground">
+                    {runtimeCleanup.memory.pressureLevel === "critical"
+                      ? "Critical"
+                      : runtimeCleanup.memory.pressureLevel === "elevated"
+                        ? "Elevated"
+                        : "Nominal"}{" "}
+                    · Node RSS {runtimeCleanup.memory.processRssMB} MB · V8 Heap{" "}
+                    {runtimeCleanup.memory.heapUsedMB} MB
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                  <span className="text-muted-foreground">Active Protection Locks</span>
+                  <span className="font-mono tabular-nums text-foreground">
+                    {runtimeCleanup.locks.activeJobId != null
+                      ? `Job #${runtimeCleanup.locks.activeJobId}`
+                      : "No active video job"}
+                    {runtimeCleanup.locks.activeLiveBroadcastId != null
+                      ? ` · 24/7 Live #${runtimeCleanup.locks.activeLiveBroadcastId} shielded`
+                      : " · 24/7 feeder idle"}
+                  </span>
+                </div>
+                {runtimeCleanup.lastReport && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                    <span className="text-muted-foreground">Last Sweep ({runtimeCleanup.lastReport.trigger})</span>
+                    <span className="font-mono tabular-nums text-foreground">
+                      {formatDateSafe(runtimeCleanup.lastReport.ranAt, "datetime") ?? runtimeCleanup.lastReport.ranAt} ·{" "}
+                      {runtimeCleanup.lastReport.reclaimedMB} MB freed
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => void handleRunCleanupNow(false)}
+              disabled={cleanupRunningNow}
+              className="text-xs font-medium gap-1.5 min-h-[40px] border-border bg-muted/40 hover:bg-muted"
+            >
+              {cleanupRunningNow ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5 text-primary" />
+              )}
+              Clean Orphan Temps Now
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => void handleRunCleanupNow(true)}
+              disabled={cleanupRunningNow}
+              className="text-xs font-medium gap-1.5 min-h-[40px] border-border bg-muted/40 hover:bg-muted"
+            >
+              <Trash2 className="w-3.5 h-3.5 text-amber-400" />
+              Purge Cached Ready Videos
+            </Button>
+          </div>
+
+          <div className="border-t border-border pt-4 space-y-4">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <p className="text-xs font-medium text-foreground">
+                  Automatic RAM-Pressure &amp; Orphan Cleanup
+                </p>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  Automatically sweeps stale temp renders and expired 24/7 folders whenever container RAM crosses your threshold or on schedule.
+                </p>
+              </div>
+              <Switch
+                checked={autoCleanupEnabled}
+                onCheckedChange={(v) => void handleSaveAutoCleanupPolicy(v)}
+                disabled={cleanupPolicySaving}
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <Label htmlFor="cleanup-ram-pct" className="text-xs text-muted-foreground">
+                  RAM Trigger Threshold (%)
+                </Label>
+                <Input
+                  id="cleanup-ram-pct"
+                  type="number"
+                  min={50}
+                  max={95}
+                  value={autoCleanupRamPct}
+                  onChange={(e) => setAutoCleanupRamPct(Number(e.target.value) || 82)}
+                  className="font-mono text-xs bg-muted/50 border-border min-h-[42px]"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="cleanup-interval-mins" className="text-xs text-muted-foreground">
+                  Background Sweep Interval (minutes)
+                </Label>
+                <Input
+                  id="cleanup-interval-mins"
+                  type="number"
+                  min={5}
+                  max={180}
+                  value={autoCleanupIntervalMins}
+                  onChange={(e) => setAutoCleanupIntervalMins(Number(e.target.value) || 15)}
+                  className="font-mono text-xs bg-muted/50 border-border min-h-[42px]"
+                />
+              </div>
+            </div>
+
+            <Button
+              type="button"
+              onClick={() => void handleSaveAutoCleanupPolicy()}
+              disabled={cleanupPolicySaving}
+              className="font-medium text-xs gap-1.5 min-h-[42px] bg-primary text-primary-foreground hover:bg-primary/90"
+            >
+              {cleanupPolicySaving ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : cleanupPolicySavedOk ? (
+                <CheckCircle2 className="w-3.5 h-3.5" />
+              ) : (
+                <Save className="w-3.5 h-3.5" />
+              )}
+              {cleanupPolicySavedOk ? "Auto-Cleanup Saved" : "Save Auto-Cleanup Policy"}
+            </Button>
+          </div>
+
+          {cleanupActionError && (
+            <div className="flex items-center gap-2 text-xs text-red-300 bg-red-500/10 border border-red-500/25 rounded-lg p-3">
+              <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+              <span>{cleanupActionError}</span>
+            </div>
+          )}
+
+          {cleanupActionResult && (
+            <div className="flex items-center gap-2 text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg p-3">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span>{cleanupActionResult}</span>
             </div>
           )}
         </Card>

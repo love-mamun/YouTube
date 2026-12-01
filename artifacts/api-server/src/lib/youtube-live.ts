@@ -21,13 +21,24 @@ import {
   readCloudVideoRange,
 } from "./cloud-storage";
 import { resolveDirectMediaStreams } from "./ytdlp-downloader";
+import {
+  buildWorldClockFfmpegArgs,
+  createWorldClockWorkspace,
+  generateWorldClockThumbnailBuffer,
+  normalizeWorldClockConfig,
+  parseWorldClockConfigJson,
+  prepareWorldClockAudioSource,
+  validatePublicHttpUrl,
+  WORLD_CLOCK_AMBIENT_PRESETS,
+  type WorldClockConfig,
+} from "./world-clock-live";
 import { logger } from "./logger";
 
 const execFileAsync = promisify(execFile);
 
 export type LivePrivacyStatus = "public" | "unlisted" | "private";
 export type LiveLatencyPreference = "normal" | "low" | "ultraLow";
-export type LiveSourceMode = "external" | "cloud_job" | "url";
+export type LiveSourceMode = "external" | "cloud_job" | "url" | "world_clock";
 export type LiveFfmpegMode = "copy" | "transcode";
 export type LiveBroadcastStatus = "ready" | "testing" | "live" | "complete";
 export type LiveFeederStatus = "idle" | "starting" | "streaming" | "stopped" | "error";
@@ -60,6 +71,7 @@ export interface MaskedLiveBroadcast
   watchUrl: string | null;
   telemetry: LiveFeederTelemetry | null;
   playlistItems: LivePlaylistItem[];
+  worldClockConfig: WorldClockConfig | null;
 }
 
 export interface LiveChatMessageItem {
@@ -430,7 +442,7 @@ export function normalizeLivePlaylistItems(opts: {
     title?: string | null;
   }> | null;
 }): LivePlaylistItem[] {
-  if (opts.sourceMode === "external") return [];
+  if (opts.sourceMode === "external" || opts.sourceMode === "world_clock") return [];
   const normalized: LivePlaylistItem[] = [];
   if (Array.isArray(opts.playlistItems)) {
     for (let i = 0; i < opts.playlistItems.length; i++) {
@@ -825,6 +837,10 @@ export function maskBroadcastRecord(row: LiveBroadcast): MaskedLiveBroadcast {
     sourceUrl: row.sourceUrl,
     playlistItems: parsePlaylistItemsJson(row.playlistItemsJson),
   });
+  const worldClockConfig =
+    row.sourceMode === "world_clock" || row.worldClockConfigJson
+      ? parseWorldClockConfigJson(row.worldClockConfigJson)
+      : null;
   return {
     ...rest,
     maskedStreamKey: maskStreamKey(streamKey),
@@ -832,6 +848,7 @@ export function maskBroadcastRecord(row: LiveBroadcast): MaskedLiveBroadcast {
     watchUrl: buildWatchUrl(row.youtubeBroadcastId),
     telemetry: getLiveFeederTelemetry(row.id),
     playlistItems,
+    worldClockConfig,
   };
 }
 
@@ -1445,6 +1462,19 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
   const ffmpegMode: LiveFfmpegMode = row.ffmpegMode === "transcode" ? "transcode" : "copy";
   const loopStream = Boolean(row.loopStream);
 
+  const isWorldClock = row.sourceMode === "world_clock";
+  const worldClockConfig = isWorldClock
+    ? normalizeWorldClockConfig(parseWorldClockConfigJson(row.worldClockConfigJson) ?? {})
+    : null;
+
+  if (isWorldClock && worldClockConfig?.audioMode === "url") {
+    const audioCheck = validatePublicHttpUrl(worldClockConfig.audioUrl || "");
+    if (!audioCheck.ok) {
+      throw new Error(`Invalid 24/7 audio URL: ${audioCheck.error}`);
+    }
+    worldClockConfig.audioUrl = audioCheck.url;
+  }
+
   const playlistItems = normalizeLivePlaylistItems({
     sourceMode: row.sourceMode as LiveSourceMode,
     sourceJobId: row.sourceJobId,
@@ -1452,7 +1482,7 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
     playlistItems: parsePlaylistItemsJson(row.playlistItemsJson),
   });
 
-  if (playlistItems.length === 0) {
+  if (!isWorldClock && playlistItems.length === 0) {
     throw new Error("No video sources configured for this broadcast.");
   }
 
@@ -1461,7 +1491,7 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
   let externalUrlInput: string | null = null;
   let cloudRef: { provider: string; key: string } | null = null;
 
-  if (playlistItems.length === 1) {
+  if (!isWorldClock && playlistItems.length === 1) {
     const only = playlistItems[0];
     if (only.type === "cloud_job") {
       if (!only.jobId) throw new Error("Select a source job in the broadcast settings.");
@@ -1483,7 +1513,7 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
       if (!check.ok) throw new Error(check.error);
       externalUrlInput = check.url;
     }
-  } else {
+  } else if (!isWorldClock) {
     for (const item of playlistItems) {
       if (item.type === "url") {
         const check = validateLiveExternalUrl(item.url || "");
@@ -1492,21 +1522,32 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
     }
   }
 
+  const ambientLabel = worldClockConfig
+    ? worldClockConfig.audioMode === "ambient"
+      ? WORLD_CLOCK_AMBIENT_PRESETS.find((p) => p.id === worldClockConfig.ambientPreset)?.label ?? "Built-in Ambient"
+      : worldClockConfig.audioTitle || worldClockConfig.audioUrl || "24/7 Audio Stream"
+    : null;
+
+  const startedAtAnchorMs = row.startedAt ? row.startedAt.getTime() : Date.now();
+  const displayPrefix =
+    worldClockConfig?.screenMode === "pomodoro" ? "Pomodoro Study" : "World Time";
+
   const state: ActiveFeederState = {
     broadcastId,
     streamKey: row.streamKey,
-    startedAt: Date.now(),
+    startedAt: startedAtAnchorMs,
     fps: null,
     bitrateKbps: null,
     timeText: null,
     loopCount: 0,
     currentTrackIndex: 1,
-    totalTracks: playlistItems.length,
-    currentTrackTitle:
-      playlistItems[0]?.title ||
-      (playlistItems[0]?.type === "cloud_job"
-        ? `Mission #${playlistItems[0].jobId}`
-        : playlistItems[0]?.url || null),
+    totalTracks: isWorldClock ? 1 : playlistItems.length,
+    currentTrackTitle: isWorldClock
+      ? `${displayPrefix} · ${ambientLabel}`
+      : playlistItems[0]?.title ||
+        (playlistItems[0]?.type === "cloud_job"
+          ? `Mission #${playlistItems[0].jobId}`
+          : playlistItems[0]?.url || null),
     abortController: new AbortController(),
     proc: null,
     trackProc: null,
@@ -1525,7 +1566,76 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
 
   void (async () => {
     try {
-      if (playlistItems.length > 1) {
+      if (isWorldClock && worldClockConfig) {
+        let consecutiveFailures = 0;
+        while (!state.abortController.signal.aborted) {
+          state.loopCount += 1;
+          const runId = `${broadcastId}-${state.loopCount}`;
+          const audioWorkDir = `/tmp/n3xus-247-aud-${runId}`;
+          let ws: Awaited<ReturnType<typeof createWorldClockWorkspace>> | null = null;
+          let tickTimer: ReturnType<typeof setInterval> | null = null;
+          const beforeTimeText = state.timeText;
+
+          try {
+            const { mkdirSync, rmSync } = await import("fs");
+            rmSync(audioWorkDir, { recursive: true, force: true });
+            mkdirSync(audioWorkDir, { recursive: true });
+            const preparedAudio = await prepareWorldClockAudioSource(
+              worldClockConfig,
+              audioWorkDir,
+              state.abortController.signal
+            );
+            state.currentTrackTitle = `${displayPrefix} · ${preparedAudio.displayLabel}`;
+
+            ws = await createWorldClockWorkspace(
+              runId,
+              worldClockConfig,
+              preparedAudio.displayLabel,
+              state.abortController.signal,
+              startedAtAnchorMs
+            );
+            tickTimer = setInterval(() => {
+              try {
+                ws?.updateTick(new Date());
+              } catch {
+                /* noop */
+              }
+            }, 1000);
+
+            const args = buildWorldClockFfmpegArgs({
+              backdropPngPath: ws.backdropPngPath,
+              liveFilterScriptPath: ws.liveFilterScriptPath,
+              rtmpDestination,
+              audio: preparedAudio,
+            });
+            await runSingleFfmpegFeederProcess(args, state);
+            consecutiveFailures = 0;
+          } catch (wcErr) {
+            if (state.abortController.signal.aborted) throw wcErr;
+            const madeProgress = Boolean(state.timeText && state.timeText !== beforeTimeText);
+            if (!madeProgress || consecutiveFailures >= 4) {
+              throw wcErr;
+            }
+            consecutiveFailures += 1;
+            logger.warn(
+              { broadcastId, consecutiveFailures, err: wcErr },
+              "24/7 World Clock stream interrupted after playback — restarting audio pipeline"
+            );
+          } finally {
+            if (tickTimer) clearInterval(tickTimer);
+            ws?.cleanup();
+            try {
+              const { rmSync } = await import("fs");
+              rmSync(audioWorkDir, { recursive: true, force: true });
+            } catch {
+              /* noop */
+            }
+          }
+
+          if (state.abortController.signal.aborted) break;
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+      } else if (playlistItems.length > 1) {
         await runMultiTrackPlaylistFeeder(playlistItems, rtmpDestination, loopStream, state);
       } else if (cloudRef) {
         await runCloudStreamFeeder(
@@ -1716,6 +1826,7 @@ export async function stopLiveFeeder(broadcastId: number): Promise<MaskedLiveBro
     .update(liveBroadcastsTable)
     .set({
       feederStatus: "stopped",
+      autoResume: false,
       updatedAt: new Date(),
     })
     .where(eq(liveBroadcastsTable.id, broadcastId))
@@ -1723,6 +1834,87 @@ export async function stopLiveFeeder(broadcastId: number): Promise<MaskedLiveBro
 
   if (!updated) throw new Error("Broadcast not found.");
   return maskBroadcastRecord(updated);
+}
+
+export async function toggleLiveBroadcastAutoResume(
+  broadcastId: number,
+  autoResume: boolean
+): Promise<MaskedLiveBroadcast> {
+  const [row] = await db
+    .select()
+    .from(liveBroadcastsTable)
+    .where(eq(liveBroadcastsTable.id, broadcastId))
+    .limit(1);
+
+  if (!row) throw new Error("Broadcast not found.");
+  if (autoResume && row.status === "complete") {
+    throw new Error("Completed broadcasts cannot enable auto-resume.");
+  }
+
+  const [updated] = await db
+    .update(liveBroadcastsTable)
+    .set({
+      autoResume,
+      updatedAt: new Date(),
+    })
+    .where(eq(liveBroadcastsTable.id, broadcastId))
+    .returning();
+
+  return maskBroadcastRecord(updated);
+}
+
+export function selectAutoResumeBroadcastCandidate<
+  T extends { id: number; sourceMode: string; autoResume: boolean; status: string }
+>(rows: T[]): T | null {
+  for (const row of rows) {
+    if (
+      row.sourceMode === "world_clock" &&
+      row.autoResume === true &&
+      row.status !== "complete"
+    ) {
+      return row;
+    }
+  }
+  return null;
+}
+
+export async function resumeAutoStartLiveBroadcasts(): Promise<number | null> {
+  if (activeFeeder) return activeFeeder.broadcastId;
+
+  const rows = await db
+    .select()
+    .from(liveBroadcastsTable)
+    .orderBy(desc(liveBroadcastsTable.createdAt))
+    .limit(30);
+
+  const candidate = selectAutoResumeBroadcastCandidate(rows);
+  if (!candidate) return null;
+
+  try {
+    const synced = await syncYouTubeLiveBroadcast(candidate.id);
+    if (synced.status === "complete") {
+      await db
+        .update(liveBroadcastsTable)
+        .set({ autoResume: false, updatedAt: new Date() })
+        .where(eq(liveBroadcastsTable.id, candidate.id))
+        .catch(() => {});
+      return null;
+    }
+  } catch (err) {
+    logger.warn(
+      { broadcastId: candidate.id, err },
+      "Could not verify YouTube status before auto-resuming 24/7 broadcast; attempting feeder restart anyway"
+    );
+  }
+
+  const currentFeeder = getLiveFeederTelemetry();
+  if (currentFeeder) return currentFeeder.broadcastId;
+  await startLiveFeeder(candidate.id);
+  logger.info(
+    { broadcastId: candidate.id, title: candidate.title },
+    "Auto-resumed saved 24/7 broadcast feeder after server startup"
+  );
+  return candidate.id;
 }
 
 // ── YouTube Live Data API Orchestration ──────────────────────────────────────
@@ -1766,9 +1958,29 @@ export async function createYouTubeLiveBroadcast(input: {
   loopStream: boolean;
   ffmpegMode: LiveFfmpegMode;
   autoStartFeeder?: boolean;
+  autoResume?: boolean;
   autoThumbnail?: boolean;
   thumbnailOffsetSecs?: number;
+  worldClockConfig?: (Partial<Omit<WorldClockConfig, "cities" | "pomodoro">> & {
+    cities?: Array<{ id?: string; label: string; timeZone: string }>;
+    pomodoro?: Partial<WorldClockConfig["pomodoro"]>;
+  }) | null;
 }): Promise<MaskedLiveBroadcast> {
+  let normalizedWorldClock: WorldClockConfig | null = null;
+  if (input.sourceMode === "world_clock") {
+    normalizedWorldClock = normalizeWorldClockConfig(input.worldClockConfig);
+    if (normalizedWorldClock.audioMode === "url") {
+      if (!normalizedWorldClock.audioUrl) {
+        throw new Error("Please paste a valid audio or YouTube URL, or switch to Built-in Ambient.");
+      }
+      const audioCheck = validatePublicHttpUrl(normalizedWorldClock.audioUrl);
+      if (!audioCheck.ok) {
+        throw new Error(audioCheck.error);
+      }
+      normalizedWorldClock.audioUrl = audioCheck.url;
+    }
+  }
+
   const normalizedPlaylist = normalizeLivePlaylistItems({
     sourceMode: input.sourceMode,
     sourceJobId: input.sourceJobId,
@@ -1776,7 +1988,7 @@ export async function createYouTubeLiveBroadcast(input: {
     playlistItems: input.playlistItems,
   });
 
-  if (input.sourceMode !== "external") {
+  if (input.sourceMode !== "external" && input.sourceMode !== "world_clock") {
     if (normalizedPlaylist.length === 0) {
       throw new Error(
         input.sourceMode === "cloud_job"
@@ -1810,13 +2022,17 @@ export async function createYouTubeLiveBroadcast(input: {
 
   const firstItem = normalizedPlaylist[0];
   const primaryJobId =
-    input.sourceMode !== "external" && firstItem?.type === "cloud_job"
+    input.sourceMode !== "external" && input.sourceMode !== "world_clock" && firstItem?.type === "cloud_job"
       ? firstItem.jobId ?? input.sourceJobId ?? null
       : null;
   const primaryUrl =
-    input.sourceMode !== "external" && firstItem?.type === "url"
-      ? firstItem.url ?? input.sourceUrl?.trim() ?? null
-      : null;
+    input.sourceMode === "world_clock"
+      ? normalizedWorldClock?.audioMode === "url"
+        ? normalizedWorldClock.audioUrl
+        : null
+      : input.sourceMode !== "external" && firstItem?.type === "url"
+        ? firstItem.url ?? input.sourceUrl?.trim() ?? null
+        : null;
 
   let resolvedChannelId = input.channelId ?? null;
   if (!resolvedChannelId) {
@@ -1915,15 +2131,21 @@ export async function createYouTubeLiveBroadcast(input: {
       sourceMode: input.sourceMode,
       sourceJobId: primaryJobId,
       sourceUrl: primaryUrl,
-      loopStream: input.loopStream,
-      ffmpegMode: input.ffmpegMode,
+      loopStream: input.sourceMode === "world_clock" ? true : input.loopStream,
+      ffmpegMode: input.sourceMode === "world_clock" ? "transcode" : input.ffmpegMode,
       autoThumbnail: wantsAutoThumb,
       thumbnailOffsetSecs: thumbOffsetSecs,
       thumbnailStatus: wantsAutoThumb ? "pending" : "none",
       thumbnailDataUrl: null,
       playlistItemsJson: normalizedPlaylist.length > 0 ? JSON.stringify(normalizedPlaylist) : null,
+      worldClockConfigJson: normalizedWorldClock ? JSON.stringify(normalizedWorldClock) : null,
       status: mapYouTubeLifeCycleStatus(broadcastRes.data.status?.lifeCycleStatus),
       feederStatus: "idle",
+      autoResume:
+        input.sourceMode === "world_clock"
+          ? input.autoResume ?? input.autoStartFeeder !== false
+          : false,
+      startedAt: input.sourceMode === "world_clock" ? new Date() : null,
       errorMessage: null,
     })
     .returning();
@@ -2203,18 +2425,7 @@ export async function captureAndUploadLiveThumbnail(
     throw new Error("Broadcast is missing a YouTube Broadcast ID.");
   }
   if (row.sourceMode === "external") {
-    throw new Error("Auto-capture thumbnail requires a Cloud Video or Direct URL source.");
-  }
-
-  const playlist = normalizeLivePlaylistItems({
-    sourceMode: row.sourceMode as LiveSourceMode,
-    sourceJobId: row.sourceJobId,
-    sourceUrl: row.sourceUrl,
-    playlistItems: parsePlaylistItemsJson(row.playlistItemsJson),
-  });
-  const firstTrack = playlist[0];
-  if (!firstTrack) {
-    throw new Error("No video source is linked to capture a thumbnail frame.");
+    throw new Error("Auto-capture thumbnail requires a Cloud Video, Direct URL, or 24/7 World Clock source.");
   }
 
   const offsetSecs = Math.max(
@@ -2222,29 +2433,49 @@ export async function captureAndUploadLiveThumbnail(
     Math.min(3600, Math.floor(opts?.offsetSecs ?? row.thumbnailOffsetSecs ?? 10))
   );
   const ac = new AbortController();
-  const resolved = await resolveSingleTrackMediaSource(firstTrack, ac.signal);
+  let cleanup = async () => {};
 
   try {
     let jpegBuf: Buffer;
-    try {
-      const args = buildThumbnailCaptureArgs({
-        input: resolved.input,
-        offsetSecs,
-        headers: resolved.inputHeaders,
-        httpProxy: resolved.httpProxy,
+
+    if (row.sourceMode === "world_clock") {
+      const wcConfig = parseWorldClockConfigJson(row.worldClockConfigJson) ?? normalizeWorldClockConfig({});
+      jpegBuf = await generateWorldClockThumbnailBuffer(wcConfig, ac.signal);
+    } else {
+      const playlist = normalizeLivePlaylistItems({
+        sourceMode: row.sourceMode as LiveSourceMode,
+        sourceJobId: row.sourceJobId,
+        sourceUrl: row.sourceUrl,
+        playlistItems: parsePlaylistItemsJson(row.playlistItemsJson),
       });
-      jpegBuf = await captureJpegFrameBuffer(args, ac.signal);
-    } catch (firstErr) {
-      if (offsetSecs > 0) {
-        const fallbackArgs = buildThumbnailCaptureArgs({
+      const firstTrack = playlist[0];
+      if (!firstTrack) {
+        throw new Error("No video source is linked to capture a thumbnail frame.");
+      }
+
+      const resolved = await resolveSingleTrackMediaSource(firstTrack, ac.signal);
+      cleanup = resolved.cleanup;
+
+      try {
+        const args = buildThumbnailCaptureArgs({
           input: resolved.input,
-          offsetSecs: 0,
+          offsetSecs,
           headers: resolved.inputHeaders,
           httpProxy: resolved.httpProxy,
         });
-        jpegBuf = await captureJpegFrameBuffer(fallbackArgs, ac.signal);
-      } else {
-        throw firstErr;
+        jpegBuf = await captureJpegFrameBuffer(args, ac.signal);
+      } catch (firstErr) {
+        if (offsetSecs > 0) {
+          const fallbackArgs = buildThumbnailCaptureArgs({
+            input: resolved.input,
+            offsetSecs: 0,
+            headers: resolved.inputHeaders,
+            httpProxy: resolved.httpProxy,
+          });
+          jpegBuf = await captureJpegFrameBuffer(fallbackArgs, ac.signal);
+        } else {
+          throw firstErr;
+        }
       }
     }
 
@@ -2289,7 +2520,7 @@ export async function captureAndUploadLiveThumbnail(
       .catch(() => {});
     throw new Error(msg);
   } finally {
-    await resolved.cleanup().catch(() => {});
+    await cleanup().catch(() => {});
   }
 }
 

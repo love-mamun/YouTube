@@ -14,10 +14,47 @@ import {
   startLiveFeeder,
   stopLiveFeeder,
   syncYouTubeLiveBroadcast,
+  toggleLiveBroadcastAutoResume,
   transitionYouTubeLiveBroadcast,
 } from "../lib/youtube-live";
+import { isDirectAudioStreamUrl, validatePublicHttpUrl } from "../lib/world-clock-live";
+import { resolveBestAudioStream } from "../lib/ytdlp-downloader";
 
 const router: IRouter = Router();
+
+const WorldClockCitySchema = zod.object({
+  id: zod.string().max(40).optional(),
+  label: zod.string().trim().min(1).max(32),
+  timeZone: zod.string().trim().min(1).max(64),
+});
+
+const PomodoroConfigSchema = zod.object({
+  focusMinutes: zod.number().int().min(1).max(120).default(25),
+  breakMinutes: zod.number().int().min(1).max(60).default(5),
+  longBreakMinutes: zod.number().int().min(1).max(90).default(15),
+  cyclesBeforeLongBreak: zod.number().int().min(1).max(8).default(4),
+  quoteRotateSeconds: zod.number().int().min(10).max(600).default(45),
+  quotes: zod.array(zod.string().trim().min(1).max(140)).max(30).optional(),
+  showLocalClock: zod.boolean().default(true),
+  localTimeZone: zod.string().trim().min(1).max(64).default("Asia/Dhaka"),
+  localCityLabel: zod.string().trim().min(1).max(28).default("Dhaka"),
+});
+
+const WorldClockConfigSchema = zod.object({
+  screenMode: zod.enum(["world_clock", "pomodoro"]).default("world_clock"),
+  theme: zod.enum(["obsidian", "observatory", "emerald"]).default("obsidian"),
+  headline: zod.string().trim().max(60).optional(),
+  tagline: zod.string().trim().max(90).optional(),
+  timeFormat: zod.enum(["12h", "24h"]).default("12h"),
+  showSeconds: zod.boolean().default(true),
+  cities: zod.array(WorldClockCitySchema).min(1).max(7).optional(),
+  audioMode: zod.enum(["ambient", "url"]).default("ambient"),
+  audioUrl: zod.string().trim().max(2048).nullable().optional(),
+  audioTitle: zod.string().trim().max(120).nullable().optional(),
+  ambientPreset: zod.enum(["warm_drone", "soft_rain", "harmonic_chord"]).default("warm_drone"),
+  backgroundImageUrl: zod.string().trim().max(2048).nullable().optional(),
+  pomodoro: PomodoroConfigSchema.optional(),
+});
 
 const PlaylistItemSchema = zod.object({
   id: zod.string().max(64).optional(),
@@ -36,13 +73,15 @@ const CreateBroadcastSchema = zod.object({
   enableDvr: zod.boolean().default(true),
   madeForKids: zod.boolean().default(false),
   scheduledStartAt: zod.string().nullable().optional(),
-  sourceMode: zod.enum(["external", "cloud_job", "url"]).default("external"),
+  sourceMode: zod.enum(["external", "cloud_job", "url", "world_clock"]).default("external"),
   sourceJobId: zod.number().int().positive().nullable().optional(),
   sourceUrl: zod.string().trim().max(2048).nullable().optional(),
   playlistItems: zod.array(PlaylistItemSchema).max(50).nullable().optional(),
+  worldClockConfig: WorldClockConfigSchema.nullable().optional(),
   loopStream: zod.boolean().default(false),
   ffmpegMode: zod.enum(["copy", "transcode"]).default("copy"),
   autoStartFeeder: zod.boolean().optional(),
+  autoResume: zod.boolean().optional(),
   autoThumbnail: zod.boolean().default(false),
   thumbnailOffsetSecs: zod.number().int().min(0).max(3600).default(10),
 });
@@ -115,6 +154,61 @@ router.get("/live/sources", async (_req, res): Promise<void> => {
     res.json(sources);
   } catch (err) {
     sendLiveError(res, err, 500);
+  }
+});
+
+router.post("/live/world-clock/probe-audio", async (req, res): Promise<void> => {
+  const schema = zod.object({
+    url: zod.string().trim().min(1, "Audio URL is required").max(2048),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid audio URL." });
+    return;
+  }
+
+  const urlCheck = validatePublicHttpUrl(parsed.data.url);
+  if (!urlCheck.ok) {
+    res.status(400).json({ error: urlCheck.error });
+    return;
+  }
+
+  const targetUrl = urlCheck.url;
+  if (isDirectAudioStreamUrl(targetUrl)) {
+    let filename = "Direct Audio Stream";
+    try {
+      const base = decodeURIComponent(new URL(targetUrl).pathname.split("/").pop() || "");
+      if (base) filename = base;
+    } catch {
+      /* noop */
+    }
+    res.json({
+      ok: true,
+      isDirectAudio: true,
+      title: filename,
+      durationSecs: null,
+      acodec: null,
+      isLive: /\.(m3u8|pls|m3u)(\?|$)/i.test(targetUrl),
+    });
+    return;
+  }
+
+  try {
+    const resolved = await resolveBestAudioStream(targetUrl, {
+      signal: AbortSignal.timeout(45_000),
+    });
+    res.json({
+      ok: true,
+      isDirectAudio: false,
+      title: resolved.title || "Extracted Stream Audio",
+      durationSecs: resolved.durationSecs,
+      acodec: resolved.acodec,
+      isLive: resolved.isLive,
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : "Could not resolve audio from URL.",
+    });
   }
 });
 
@@ -224,6 +318,27 @@ router.post("/live/broadcasts/:id/stop-feeder", async (req, res): Promise<void> 
 
   try {
     const updated = await stopLiveFeeder(id);
+    res.json(updated);
+  } catch (err) {
+    sendLiveError(res, err, 400);
+  }
+});
+
+router.post("/live/broadcasts/:id/toggle-auto-resume", async (req, res): Promise<void> => {
+  const id = parseIdParam(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: "Invalid broadcast ID." });
+    return;
+  }
+
+  const parsed = zod.object({ autoResume: zod.boolean() }).safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Expected { autoResume: boolean }." });
+    return;
+  }
+
+  try {
+    const updated = await toggleLiveBroadcastAutoResume(id, parsed.data.autoResume);
     res.json(updated);
   } catch (err) {
     sendLiveError(res, err, 400);

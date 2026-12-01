@@ -20,6 +20,16 @@ export interface SizeEstimatableMeta {
   formats?: FormatSizeCandidate[];
 }
 
+export function parseCgroupMemoryValue(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "max") return null;
+  const bytes = Number(trimmed);
+  if (!Number.isFinite(bytes) || bytes <= 0 || bytes >= 64 * 1024 * 1024 * 1024) {
+    return null;
+  }
+  return Math.round(bytes / (1024 * 1024));
+}
+
 export function detectContainerMemoryMB(): number {
   const cgroupFiles = [
     "/sys/fs/cgroup/memory.max",
@@ -28,17 +38,70 @@ export function detectContainerMemoryMB(): number {
   for (const file of cgroupFiles) {
     try {
       if (!existsSync(file)) continue;
-      const raw = readFileSync(file, "utf8").trim();
-      if (!raw || raw === "max") continue;
-      const bytes = Number(raw);
-      if (!Number.isNaN(bytes) && bytes > 0 && bytes < 64 * 1024 * 1024 * 1024) {
-        return Math.round(bytes / (1024 * 1024));
-      }
+      const mb = parseCgroupMemoryValue(readFileSync(file, "utf8"));
+      if (mb !== null) return mb;
     } catch {
       // fall through
     }
   }
   return Math.round(os.totalmem() / (1024 * 1024));
+}
+
+export type MemoryPressureLevel = "nominal" | "elevated" | "critical";
+
+export function classifyMemoryPressure(usagePct: number): MemoryPressureLevel {
+  if (usagePct >= 82) return "critical";
+  if (usagePct >= 65) return "elevated";
+  return "nominal";
+}
+
+export function getContainerMemoryUsageMB(): { usedMB: number; source: "cgroup" | "process_rss" } {
+  const usageFiles = [
+    "/sys/fs/cgroup/memory.current",
+    "/sys/fs/cgroup/memory/memory.usage_in_bytes",
+  ];
+  for (const file of usageFiles) {
+    try {
+      if (!existsSync(file)) continue;
+      const mb = parseCgroupMemoryValue(readFileSync(file, "utf8"));
+      if (mb !== null) return { usedMB: mb, source: "cgroup" };
+    } catch {
+      // fall through
+    }
+  }
+  return {
+    usedMB: Math.round(process.memoryUsage().rss / (1024 * 1024)),
+    source: "process_rss",
+  };
+}
+
+export interface LiveMemoryStats {
+  containerLimitMB: number;
+  containerUsedMB: number;
+  usagePct: number;
+  pressureLevel: MemoryPressureLevel;
+  processRssMB: number;
+  heapUsedMB: number;
+  source: "cgroup" | "process_rss";
+}
+
+export function getLiveMemoryStats(): LiveMemoryStats {
+  const containerLimitMB = Math.max(1, detectContainerMemoryMB());
+  const { usedMB, source } = getContainerMemoryUsageMB();
+  const mem = process.memoryUsage();
+  const processRssMB = Math.round(mem.rss / (1024 * 1024));
+  const heapUsedMB = Math.round(mem.heapUsed / (1024 * 1024));
+  const containerUsedMB = Math.max(usedMB, processRssMB);
+  const usagePct = Math.max(0, Math.min(100, Math.round((containerUsedMB / containerLimitMB) * 100)));
+  return {
+    containerLimitMB,
+    containerUsedMB,
+    usagePct,
+    pressureLevel: classifyMemoryPressure(usagePct),
+    processRssMB,
+    heapUsedMB,
+    source,
+  };
 }
 
 export function isLowRamMode(): boolean {

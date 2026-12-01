@@ -45,6 +45,15 @@ import {
   pingKeepAliveTargetNow,
   updateKeepAliveConfig,
 } from "../lib/render-keepalive";
+import {
+  getAutoCleanupConfig,
+  getLastCleanupReport,
+  runServerCleanupNow,
+  saveAutoCleanupConfig,
+} from "../lib/cleanup-scheduler";
+import { getLiveMemoryStats, getProcessingQueueInfo } from "../lib/resource-guard";
+import { getDiskSpaceInfo, getVideoStoreDir } from "../lib/ytdlp-config";
+import { getLiveFeederTelemetry } from "../lib/youtube-live";
 
 const ASSETS_DIR     = path.resolve(process.cwd(), "artifacts/api-server/assets");
 const LOGO_FILE_PATH = path.join(ASSETS_DIR, "watermark-logo.png");
@@ -563,6 +572,59 @@ router.post("/settings/keepalive/ping", requireSettingsAuth, async (req, res): P
   captureOriginHint(req);
   const updated = await pingKeepAliveTargetNow();
   res.json(updated);
+});
+
+// ── Live Server RAM Monitor & Auto-Cleanup Policy ────────────────────────────
+
+async function buildRuntimeCleanupSnapshot() {
+  const [policy, disk, feeder, queue] = await Promise.all([
+    getAutoCleanupConfig(),
+    Promise.resolve(getDiskSpaceInfo(getVideoStoreDir())),
+    Promise.resolve(getLiveFeederTelemetry()),
+    Promise.resolve(getProcessingQueueInfo()),
+  ]);
+  return {
+    memory: getLiveMemoryStats(),
+    disk,
+    policy,
+    lastReport: getLastCleanupReport(),
+    locks: {
+      activeJobId: queue.activeJobId,
+      queuedCount: queue.queuedJobIds.length,
+      activeLiveBroadcastId: feeder?.active ? feeder.broadcastId : null,
+      activeLiveTitle: feeder?.active ? feeder.currentTrackTitle : null,
+    },
+  };
+}
+
+router.get("/settings/runtime-cleanup", requireSettingsAuth, async (_req, res): Promise<void> => {
+  const snapshot = await buildRuntimeCleanupSnapshot();
+  res.json(snapshot);
+});
+
+router.post("/settings/runtime-cleanup", requireSettingsAuth, async (req, res): Promise<void> => {
+  const body = (req.body ?? {}) as {
+    enabled?: boolean;
+    ramThresholdPct?: number;
+    intervalMinutes?: number;
+  };
+  await saveAutoCleanupConfig(body);
+  const snapshot = await buildRuntimeCleanupSnapshot();
+  res.json(snapshot);
+});
+
+router.post("/settings/cleanup-now", requireSettingsAuth, async (req, res): Promise<void> => {
+  const body = (req.body ?? {}) as { evictCachedVideos?: boolean };
+  const report = await runServerCleanupNow({
+    evictCachedVideos: Boolean(body.evictCachedVideos),
+    trigger: "manual",
+  });
+  const snapshot = await buildRuntimeCleanupSnapshot();
+  res.json({
+    ok: true,
+    report,
+    snapshot,
+  });
 });
 
 export default router;
