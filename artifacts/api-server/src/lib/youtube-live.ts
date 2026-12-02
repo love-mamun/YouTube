@@ -1530,7 +1530,13 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
 
   const startedAtAnchorMs = row.startedAt ? row.startedAt.getTime() : Date.now();
   const displayPrefix =
-    worldClockConfig?.screenMode === "pomodoro" ? "Pomodoro Study" : "World Time";
+    worldClockConfig?.screenMode === "pomodoro"
+      ? "Pomodoro Study"
+      : worldClockConfig?.screenMode === "quiz"
+        ? "Quiz Live"
+        : worldClockConfig?.screenMode === "category_cards"
+          ? `${worldClockConfig.category?.categoryId || "Category"} 24/7`
+          : "World Time";
 
   const state: ActiveFeederState = {
     broadcastId,
@@ -1961,9 +1967,20 @@ export async function createYouTubeLiveBroadcast(input: {
   autoResume?: boolean;
   autoThumbnail?: boolean;
   thumbnailOffsetSecs?: number;
-  worldClockConfig?: (Partial<Omit<WorldClockConfig, "cities" | "pomodoro">> & {
+  worldClockConfig?: (Partial<Omit<WorldClockConfig, "cities" | "pomodoro" | "category">> & {
     cities?: Array<{ id?: string; label: string; timeZone: string }>;
     pomodoro?: Partial<WorldClockConfig["pomodoro"]>;
+    category?: Partial<Omit<NonNullable<WorldClockConfig["category"]>, "cards">> & {
+      cards?: Array<{
+        id?: string;
+        kicker?: string;
+        headline: string;
+        body?: string;
+        takeaway?: string;
+        options?: string[];
+        correctIndex?: number;
+      }>;
+    };
   }) | null;
 }): Promise<MaskedLiveBroadcast> {
   let normalizedWorldClock: WorldClockConfig | null = null;

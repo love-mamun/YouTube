@@ -19,6 +19,8 @@ import {
 } from "../lib/youtube-live";
 import { isDirectAudioStreamUrl, validatePublicHttpUrl } from "../lib/world-clock-live";
 import { resolveBestAudioStream } from "../lib/ytdlp-downloader";
+import { LIVE_CATEGORY_PRESETS, type LiveCategoryId } from "../lib/live-categories";
+import { generateCategoryDeck, getCategoryAiStatus } from "../lib/live-category-ai";
 
 const router: IRouter = Router();
 
@@ -40,9 +42,50 @@ const PomodoroConfigSchema = zod.object({
   localCityLabel: zod.string().trim().min(1).max(28).default("Dhaka"),
 });
 
+const LiveCategoryIdSchema = zod.enum([
+  "education",
+  "gaming",
+  "music",
+  "nature",
+  "space",
+  "news",
+  "technology",
+  "quiz",
+  "productivity",
+  "finance",
+  "history",
+  "relaxation",
+  "geography",
+  "science",
+  "creativity",
+]);
+
+const LiveCategoryCardSchema = zod.object({
+  id: zod.string().max(40).optional(),
+  kicker: zod.string().trim().max(48).optional(),
+  headline: zod.string().trim().min(1).max(110),
+  body: zod.string().trim().max(240).optional(),
+  takeaway: zod.string().trim().max(110).optional(),
+  options: zod.array(zod.string().trim().max(68)).length(4).optional(),
+  correctIndex: zod.number().int().min(0).max(3).optional(),
+});
+
+const LiveCategoryConfigSchema = zod.object({
+  categoryId: LiveCategoryIdSchema,
+  topicPrompt: zod.string().trim().max(180).optional(),
+  cardDurationSecs: zod.number().int().min(8).max(180).default(25),
+  revealDurationSecs: zod.number().int().min(0).max(30).default(7),
+  showLocalClock: zod.boolean().default(true),
+  localTimeZone: zod.string().trim().min(1).max(64).default("Asia/Dhaka"),
+  localCityLabel: zod.string().trim().min(1).max(28).default("Dhaka"),
+  cards: zod.array(LiveCategoryCardSchema).min(1).max(30),
+});
+
 const WorldClockConfigSchema = zod.object({
-  screenMode: zod.enum(["world_clock", "pomodoro"]).default("world_clock"),
-  theme: zod.enum(["obsidian", "observatory", "emerald"]).default("obsidian"),
+  screenMode: zod.enum(["world_clock", "pomodoro", "category_cards", "quiz"]).default("world_clock"),
+  theme: zod
+    .enum(["obsidian", "observatory", "emerald", "amber_archive", "violet_cosmos"])
+    .default("obsidian"),
   headline: zod.string().trim().max(60).optional(),
   tagline: zod.string().trim().max(90).optional(),
   timeFormat: zod.enum(["12h", "24h"]).default("12h"),
@@ -54,6 +97,7 @@ const WorldClockConfigSchema = zod.object({
   ambientPreset: zod.enum(["warm_drone", "soft_rain", "harmonic_chord"]).default("warm_drone"),
   backgroundImageUrl: zod.string().trim().max(2048).nullable().optional(),
   pomodoro: PomodoroConfigSchema.optional(),
+  category: LiveCategoryConfigSchema.optional(),
 });
 
 const PlaylistItemSchema = zod.object({
@@ -154,6 +198,46 @@ router.get("/live/sources", async (_req, res): Promise<void> => {
     res.json(sources);
   } catch (err) {
     sendLiveError(res, err, 500);
+  }
+});
+
+router.get("/live/categories/presets", (_req, res): void => {
+  res.json({
+    presets: LIVE_CATEGORY_PRESETS,
+    aiStatus: getCategoryAiStatus(),
+  });
+});
+
+router.post("/live/categories/generate", async (req, res): Promise<void> => {
+  const schema = zod.object({
+    categoryId: LiveCategoryIdSchema,
+    topicPrompt: zod.string().trim().max(180).optional(),
+    count: zod.number().int().min(4).max(20).default(10),
+    language: zod.string().trim().max(40).default("English"),
+    provider: zod.enum(["gemini", "nvidia"]).default("gemini"),
+  });
+
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || "Invalid category generation request.",
+    });
+    return;
+  }
+
+  try {
+    const result = await generateCategoryDeck({
+      categoryId: parsed.data.categoryId as LiveCategoryId,
+      topicPrompt: parsed.data.topicPrompt,
+      count: parsed.data.count,
+      language: parsed.data.language,
+      provider: parsed.data.provider,
+    });
+    res.json(result);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Failed to generate automated category deck.";
+    const status = /not configured|API key/i.test(message) ? 400 : 502;
+    res.status(status).json({ error: message });
   }
 });
 

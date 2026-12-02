@@ -38,17 +38,42 @@ import {
   SkipForward,
   RotateCcw,
   Pause,
+  Brain,
+  Gamepad2,
+  CloudRain,
+  Rocket,
+  Newspaper,
+  Cpu,
+  Puzzle,
+  Hourglass,
+  TrendingUp,
+  Landmark,
+  Waves,
+  Globe,
+  Palette,
+  Wand2,
+  Pencil,
+  Check,
 } from "lucide-react";
 import {
   AuthLoadingState,
   LockedWorkspaceState,
   useAuthStatus,
 } from "@/lib/use-auth-status";
+import {
+  computeCategoryPreviewState,
+  type CategoryAiStatus,
+  type LiveBroadcastThemeId,
+  type LiveCategoryCard,
+  type LiveCategoryConfig,
+  type LiveCategoryId,
+  type LiveCategoryPreset,
+} from "@/lib/live-categories";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
-type WorldClockScreenMode = "world_clock" | "pomodoro";
-type WorldClockTheme = "obsidian" | "observatory" | "emerald";
+type WorldClockScreenMode = "world_clock" | "pomodoro" | "category_cards" | "quiz";
+type WorldClockTheme = LiveBroadcastThemeId;
 type WorldClockAudioMode = "ambient" | "url";
 type WorldClockAmbientPreset = "warm_drone" | "soft_rain" | "harmonic_chord";
 
@@ -84,6 +109,7 @@ interface WorldClockConfig {
   ambientPreset: WorldClockAmbientPreset;
   backgroundImageUrl: string | null;
   pomodoro?: PomodoroConfig;
+  category?: LiveCategoryConfig;
 }
 
 interface YouTubeChannelItem {
@@ -195,7 +221,60 @@ const THEME_STYLES: Record<
     text: "#F4FBF9",
     muted: "#87AEA6",
   },
+  amber_archive: {
+    name: "Amber Chronicle",
+    bg: "#120F0A",
+    card: "#1B160F",
+    border: "#3A2E1E",
+    accent: "#F59E0B",
+    text: "#FAF8F5",
+    muted: "#B5A692",
+  },
+  violet_cosmos: {
+    name: "Cosmos Violet",
+    bg: "#0A0916",
+    card: "#131126",
+    border: "#2B274F",
+    accent: "#A78BFA",
+    text: "#F8FAFC",
+    muted: "#9E9BBF",
+  },
 };
+
+function renderCategoryIcon(id: LiveCategoryId, className = "w-4 h-4") {
+  switch (id) {
+    case "education":
+      return <Brain className={className} />;
+    case "gaming":
+      return <Gamepad2 className={className} />;
+    case "music":
+      return <Music className={className} />;
+    case "nature":
+      return <CloudRain className={className} />;
+    case "space":
+      return <Rocket className={className} />;
+    case "news":
+      return <Newspaper className={className} />;
+    case "technology":
+      return <Cpu className={className} />;
+    case "quiz":
+      return <Puzzle className={className} />;
+    case "productivity":
+      return <Hourglass className={className} />;
+    case "finance":
+      return <TrendingUp className={className} />;
+    case "history":
+      return <Landmark className={className} />;
+    case "relaxation":
+      return <Waves className={className} />;
+    case "geography":
+      return <Globe className={className} />;
+    case "science":
+      return <FlaskConical className={className} />;
+    case "creativity":
+      return <Palette className={className} />;
+  }
+}
 
 const QUICK_CITY_PRESETS: WorldClockCity[] = [
   { id: "dhaka", label: "Dhaka", timeZone: "Asia/Dhaka" },
@@ -435,6 +514,36 @@ export default function TwentyFourSevenLive() {
   const [pomoPreviewRunning, setPomoPreviewRunning] = useState(true);
   const [pomoPreviewElapsed, setPomoPreviewElapsed] = useState(0);
 
+  // 15 Automated Content Categories + Gemini/NVIDIA AI deck state
+  const [categoryPresets, setCategoryPresets] = useState<LiveCategoryPreset[]>([]);
+  const [aiStatus, setAiStatus] = useState<CategoryAiStatus>({
+    geminiConfigured: true,
+    nvidiaConfigured: false,
+  });
+  const [selectedCategoryId, setSelectedCategoryId] = useState<LiveCategoryId>("education");
+  const [categoryTopicPrompt, setCategoryTopicPrompt] = useState(
+    "Fascinating verified facts across science, history, and human knowledge"
+  );
+  const [categoryCardDurationSecs, setCategoryCardDurationSecs] = useState(25);
+  const [categoryRevealDurationSecs, setCategoryRevealDurationSecs] = useState(7);
+  const [categoryShowLocalClock, setCategoryShowLocalClock] = useState(true);
+  const [categoryLocalCityLabel, setCategoryLocalCityLabel] = useState("Dhaka");
+  const [categoryLocalTz, setCategoryLocalTz] = useState("Asia/Dhaka");
+  const [categoryDecksById, setCategoryDecksById] = useState<
+    Partial<Record<LiveCategoryId, LiveCategoryCard[]>>
+  >({});
+  const [categoryGeneratorLang, setCategoryGeneratorLang] = useState("English");
+  const [categoryGeneratorCount, setCategoryGeneratorCount] = useState(10);
+  const [categoryGeneratorProvider, setCategoryGeneratorProvider] = useState<"gemini" | "nvidia">(
+    "gemini"
+  );
+  const [generatingDeck, setGeneratingDeck] = useState(false);
+  const [generatorError, setGeneratorError] = useState<string | null>(null);
+  const [generatorNotice, setGeneratorNotice] = useState<string | null>(null);
+  const [editingCardIdx, setEditingCardIdx] = useState<number | null>(null);
+  const [categoryPreviewRunning, setCategoryPreviewRunning] = useState(true);
+  const [categoryPreviewElapsed, setCategoryPreviewElapsed] = useState(0);
+
   const [customCityLabel, setCustomCityLabel] = useState("");
   const [customCityTz, setCustomCityTz] = useState("Asia/Karachi");
   const [cityInputError, setCityInputError] = useState<string | null>(null);
@@ -480,27 +589,76 @@ export default function TwentyFourSevenLive() {
   const [chatDrafts, setChatDrafts] = useState<Record<number, string>>({});
   const [chatSending, setChatSending] = useState<Record<number, boolean>>({});
 
-  // Live 1-second clock & Pomodoro preview tick
+  // Live 1-second clock & stage preview ticks
   useEffect(() => {
     const timer = setInterval(() => {
       setNow(new Date());
       if (pomoPreviewRunning) {
         setPomoPreviewElapsed((prev) => prev + 1);
       }
+      if (categoryPreviewRunning) {
+        setCategoryPreviewElapsed((prev) => prev + 1);
+      }
     }, 1000);
     return () => clearInterval(timer);
-  }, [pomoPreviewRunning]);
+  }, [pomoPreviewRunning, categoryPreviewRunning]);
+
+  const applyCategoryPreset = useCallback(
+    (preset: LiveCategoryPreset, keepExistingDeck = true) => {
+      setSelectedCategoryId(preset.id);
+      setScreenMode(preset.screenMode);
+      setTheme(preset.recommendedTheme);
+      setAmbientPreset(preset.recommendedAmbientPreset);
+      setHeadline(preset.headline);
+      setTagline(preset.tagline);
+      setTitle(`24/7 ${preset.name} Live · ${preset.focusLabel} & Ambient Audio`);
+      setCategoryTopicPrompt(preset.defaultTopicPrompt);
+      setCategoryCardDurationSecs(preset.defaultCardDurationSecs);
+      setCategoryRevealDurationSecs(preset.defaultRevealDurationSecs || 7);
+      setCategoryPreviewElapsed(0);
+      setPomoPreviewElapsed(0);
+      setEditingCardIdx(null);
+      setGeneratorError(null);
+      setGeneratorNotice(null);
+      setCategoryDecksById((prev) => {
+        if (keepExistingDeck && prev[preset.id]?.length) return prev;
+        return { ...prev, [preset.id]: preset.starterCards };
+      });
+    },
+    []
+  );
 
   const handleSwitchScreenMode = (nextMode: WorldClockScreenMode) => {
-    setScreenMode(nextMode);
+    if (nextMode === "world_clock") {
+      setScreenMode("world_clock");
+      setTheme("obsidian");
+      setHeadline(DEFAULT_WORLD_HEADLINE);
+      setTagline(DEFAULT_WORLD_TAGLINE);
+      setTitle(DEFAULT_WORLD_TITLE);
+      return;
+    }
     if (nextMode === "pomodoro") {
-      if (headline === DEFAULT_WORLD_HEADLINE) setHeadline(DEFAULT_POMO_HEADLINE);
-      if (tagline === DEFAULT_WORLD_TAGLINE) setTagline(DEFAULT_POMO_TAGLINE);
-      if (title === DEFAULT_WORLD_TITLE) setTitle(DEFAULT_POMO_TITLE);
+      const prodPreset = categoryPresets.find((p) => p.id === "productivity");
+      setSelectedCategoryId("productivity");
+      setScreenMode("pomodoro");
+      if (prodPreset) {
+        setTheme(prodPreset.recommendedTheme);
+        setHeadline(prodPreset.headline);
+        setTagline(prodPreset.tagline);
+      } else {
+        setHeadline(DEFAULT_POMO_HEADLINE);
+        setTagline(DEFAULT_POMO_TAGLINE);
+      }
+      setTitle(DEFAULT_POMO_TITLE);
+      return;
+    }
+    const fallbackPreset =
+      categoryPresets.find((p) => p.id === selectedCategoryId && p.id !== "productivity") ??
+      categoryPresets[0];
+    if (fallbackPreset) {
+      applyCategoryPreset(fallbackPreset, true);
     } else {
-      if (headline === DEFAULT_POMO_HEADLINE) setHeadline(DEFAULT_WORLD_HEADLINE);
-      if (tagline === DEFAULT_POMO_TAGLINE) setTagline(DEFAULT_WORLD_TAGLINE);
-      if (title === DEFAULT_POMO_TITLE) setTitle(DEFAULT_WORLD_TITLE);
+      setScreenMode(nextMode);
     }
   };
 
@@ -590,9 +748,10 @@ export default function TwentyFourSevenLive() {
 
   const loadWorkspace = useCallback(async () => {
     try {
-      const [bRes, cRes] = await Promise.all([
+      const [bRes, cRes, catRes] = await Promise.all([
         fetch(`${BASE}/api/live/broadcasts`, { credentials: "include" }),
         fetch(`${BASE}/api/auth/youtube/channels`, { credentials: "include" }),
+        fetch(`${BASE}/api/live/categories/presets`, { credentials: "include" }),
       ]);
 
       if (bRes.status === 401 || cRes.status === 401) {
@@ -612,6 +771,27 @@ export default function TwentyFourSevenLive() {
         if (Array.isArray(cData) && cData.length > 0) {
           const def = cData.find((c) => c.isDefault) ?? cData[0];
           if (def) setChannelId((prev) => prev || String(def.id));
+        }
+      }
+      if (catRes.ok) {
+        const catData = (await catRes.json()) as {
+          presets?: LiveCategoryPreset[];
+          aiStatus?: CategoryAiStatus;
+        };
+        if (Array.isArray(catData.presets)) {
+          setCategoryPresets(catData.presets);
+          setCategoryDecksById((prev) => {
+            const next = { ...prev };
+            for (const preset of catData.presets!) {
+              if (!next[preset.id]?.length) {
+                next[preset.id] = preset.starterCards;
+              }
+            }
+            return next;
+          });
+        }
+        if (catData.aiStatus) {
+          setAiStatus(catData.aiStatus);
         }
       }
     } catch {
@@ -708,6 +888,65 @@ export default function TwentyFourSevenLive() {
     setCities((prev) => prev.filter((_, i) => i !== idx));
   };
 
+  const activeCategoryPreset =
+    categoryPresets.find((p) => p.id === selectedCategoryId) ?? categoryPresets[0] ?? null;
+  const activeCategoryCards: LiveCategoryCard[] =
+    categoryDecksById[selectedCategoryId] ?? activeCategoryPreset?.starterCards ?? [];
+
+  const updateActiveCategoryDeck = (updater: (cards: LiveCategoryCard[]) => LiveCategoryCard[]) => {
+    setCategoryDecksById((prev) => {
+      const base = prev[selectedCategoryId] ?? activeCategoryPreset?.starterCards ?? [];
+      return { ...prev, [selectedCategoryId]: updater(base) };
+    });
+  };
+
+  const handleGenerateCategoryDeck = async () => {
+    setGeneratingDeck(true);
+    setGeneratorError(null);
+    setGeneratorNotice(null);
+    try {
+      const res = await fetch(`${BASE}/api/live/categories/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          categoryId: selectedCategoryId,
+          topicPrompt: categoryTopicPrompt.trim() || activeCategoryPreset?.defaultTopicPrompt,
+          count: categoryGeneratorCount,
+          language: categoryGeneratorLang,
+          provider: categoryGeneratorProvider,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setGeneratorError(data.error || "Could not generate category deck.");
+        return;
+      }
+      const generatedCards = Array.isArray(data.cards) ? (data.cards as LiveCategoryCard[]) : [];
+      if (generatedCards.length === 0) {
+        setGeneratorError("AI returned an empty deck. Try refining your topic prompt.");
+        return;
+      }
+      if (screenMode === "pomodoro") {
+        setPomoQuotesText(generatedCards.map((c) => c.headline).join("\n"));
+        setPomoPreviewElapsed(0);
+      } else {
+        setCategoryDecksById((prev) => ({ ...prev, [selectedCategoryId]: generatedCards }));
+        setCategoryPreviewElapsed(0);
+      }
+      setEditingCardIdx(null);
+      setGeneratorNotice(
+        `Generated ${generatedCards.length} ${
+          screenMode === "quiz" ? "MCQ questions" : "cards"
+        } via ${data.providerUsed === "nvidia" ? "NVIDIA NIM" : "Gemini"} (${data.model}).`
+      );
+    } catch {
+      setGeneratorError("Network error while contacting AI generator.");
+    } finally {
+      setGeneratingDeck(false);
+    }
+  };
+
   const handleCreateBroadcast = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
@@ -721,9 +960,25 @@ export default function TwentyFourSevenLive() {
       setFormError("Paste an audio or YouTube URL, or switch Audio Source to Built-in Ambient.");
       return;
     }
+    if (
+      (screenMode === "category_cards" || screenMode === "quiz") &&
+      activeCategoryCards.length === 0
+    ) {
+      setFormError("Add at least one card to this category deck before launching.");
+      return;
+    }
 
     setCreating(true);
     try {
+      const descriptionText =
+        screenMode === "pomodoro"
+          ? "24/7 Pomodoro Focus Study Timer, rotating motivational quotes & continuous ambient audio."
+          : screenMode === "quiz"
+            ? "24/7 Live Quiz Arena featuring timed MCQs, IQ challenges, answer reveals & continuous ambient audio."
+            : screenMode === "category_cards"
+              ? `24/7 ${activeCategoryPreset?.name || "Automated"} Live Studio featuring continuous curated & AI cards with ambient audio.`
+              : "24/7 World Time Multi-City Clock & Date live broadcast with continuous ambient audio.";
+
       const res = await fetch(`${BASE}/api/live/broadcasts`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -731,10 +986,7 @@ export default function TwentyFourSevenLive() {
         body: JSON.stringify({
           channelId: channelId ? Number(channelId) : null,
           title: title.trim(),
-          description:
-            screenMode === "pomodoro"
-              ? "24/7 Pomodoro Focus Study Timer, rotating motivational quotes & continuous ambient audio."
-              : "24/7 World Time Multi-City Clock & Date live broadcast with continuous ambient audio.",
+          description: descriptionText,
           privacyStatus,
           latencyPreference,
           enableDvr: true,
@@ -750,10 +1002,14 @@ export default function TwentyFourSevenLive() {
             theme,
             headline:
               headline.trim() ||
-              (screenMode === "pomodoro" ? DEFAULT_POMO_HEADLINE : DEFAULT_WORLD_HEADLINE),
+              (screenMode === "pomodoro"
+                ? DEFAULT_POMO_HEADLINE
+                : activeCategoryPreset?.headline || DEFAULT_WORLD_HEADLINE),
             tagline:
               tagline.trim() ||
-              (screenMode === "pomodoro" ? DEFAULT_POMO_TAGLINE : DEFAULT_WORLD_TAGLINE),
+              (screenMode === "pomodoro"
+                ? DEFAULT_POMO_TAGLINE
+                : activeCategoryPreset?.tagline || DEFAULT_WORLD_TAGLINE),
             timeFormat,
             showSeconds,
             cities,
@@ -776,13 +1032,29 @@ export default function TwentyFourSevenLive() {
               localTimeZone: isValidTimeZone(pomoLocalTz.trim()) ? pomoLocalTz.trim() : "Asia/Dhaka",
               localCityLabel: pomoLocalCityLabel.trim() || "Dhaka",
             },
+            ...(screenMode === "category_cards" || screenMode === "quiz"
+              ? {
+                  category: {
+                    categoryId: selectedCategoryId,
+                    topicPrompt: categoryTopicPrompt.trim() || activeCategoryPreset?.defaultTopicPrompt,
+                    cardDurationSecs: categoryCardDurationSecs,
+                    revealDurationSecs: screenMode === "quiz" ? categoryRevealDurationSecs : 0,
+                    showLocalClock: categoryShowLocalClock,
+                    localTimeZone: isValidTimeZone(categoryLocalTz.trim())
+                      ? categoryLocalTz.trim()
+                      : "Asia/Dhaka",
+                    localCityLabel: categoryLocalCityLabel.trim() || "Dhaka",
+                    cards: activeCategoryCards,
+                  },
+                }
+              : {}),
           },
         }),
       });
 
       const data = await res.json();
       if (!res.ok) {
-        setFormError(data.error || "Could not launch 24/7 World Clock stream.");
+        setFormError(data.error || "Could not launch 24/7 Live stream.");
         setNeedsReconnect(Boolean(data.needsReconnect));
       } else {
         await loadWorkspace();
@@ -951,9 +1223,36 @@ export default function TwentyFourSevenLive() {
     timeFormat,
     false
   );
+  const categoryLocalNow = formatCityNow(
+    isValidTimeZone(categoryLocalTz.trim()) ? categoryLocalTz.trim() : "Asia/Dhaka",
+    now,
+    timeFormat,
+    false
+  );
+  const categoryPreviewState = computeCategoryPreviewState({
+    categoryId: selectedCategoryId,
+    isQuiz: screenMode === "quiz",
+    cards: activeCategoryCards,
+    cardDurationSecs: categoryCardDurationSecs,
+    revealDurationSecs: categoryRevealDurationSecs,
+    elapsedSecs: categoryPreviewElapsed,
+    categoryName: activeCategoryPreset?.name || "Category",
+  });
 
   const handleSkipPomoPreviewPhase = () => {
     setPomoPreviewElapsed((prev) => prev + Math.max(60, pomoState.totalPhaseSecs - (prev % Math.max(60, pomoState.totalPhaseSecs))));
+  };
+
+  const handleNextCategoryCardPreview = () => {
+    const slotSecs =
+      Math.max(8, categoryCardDurationSecs) +
+      (screenMode === "quiz" ? Math.max(3, categoryRevealDurationSecs || 7) : 0);
+    setCategoryPreviewElapsed((prev) => {
+      if (screenMode === "quiz" && categoryPreviewState.cardPhase === "think") {
+        return prev + categoryPreviewState.remainingSecs;
+      }
+      return prev + (slotSecs - (prev % slotSecs));
+    });
   };
 
   return (
@@ -963,43 +1262,71 @@ export default function TwentyFourSevenLive() {
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 border-b border-border/80 pb-6">
           <div className="space-y-2">
             <div className="flex items-center gap-2.5 text-primary text-xs font-mono uppercase tracking-wider">
-              {screenMode === "pomodoro" ? <Timer className="w-4 h-4" /> : <Clock className="w-4 h-4" />}
+              {screenMode === "pomodoro" ? (
+                <Timer className="w-4 h-4" />
+              ) : screenMode === "category_cards" || screenMode === "quiz" ? (
+                renderCategoryIcon(selectedCategoryId, "w-4 h-4")
+              ) : (
+                <Clock className="w-4 h-4" />
+              )}
               <span>Continuous Still-Image Engine</span>
             </div>
             <h1 className="text-3xl font-display font-bold tracking-tight text-foreground">
-              {screenMode === "pomodoro" ? "24/7 Pomodoro Study & Quotes" : "24/7 Live World Clock"}
+              {screenMode === "pomodoro"
+                ? "24/7 Pomodoro Study & Quotes"
+                : screenMode === "quiz"
+                  ? "24/7 Live Quiz & IQ Arena"
+                  : screenMode === "category_cards"
+                    ? `24/7 ${activeCategoryPreset?.name || "Automated"} Live Studio`
+                    : "24/7 Live World Clock"}
             </h1>
             <p className="text-sm text-muted-foreground max-w-2xl">
               {screenMode === "pomodoro"
                 ? "Stream an automated Focus/Break Pomodoro study timer with rotating quotes and limitless looping audio to YouTube Live at ~380 kbps."
-                : "Stream a synchronized Multi-City World Time & Date display with limitless looping background audio to YouTube Live at ultra-low bandwidth and RAM."}
+                : screenMode === "quiz"
+                  ? "Broadcast timed 4-option MCQ, IQ, and riddle challenges with automatic answer reveals and live chat engagement at ~380 kbps."
+                  : screenMode === "category_cards"
+                    ? "Stream automated Gemini-generated and curated content cards across 15 categories paired with limitless ambient or URL audio at ~380 kbps."
+                    : "Stream a synchronized Multi-City World Time & Date display with limitless looping background audio to YouTube Live at ultra-low bandwidth and RAM."}
             </p>
 
             {/* Visual Mode Switcher */}
-            <div className="inline-grid grid-cols-2 gap-1 p-1 rounded-lg bg-muted/60 border border-border pt-1">
+            <div className="inline-grid grid-cols-1 sm:grid-cols-3 gap-1 p-1 rounded-lg bg-muted/60 border border-border pt-1">
               <button
                 type="button"
                 onClick={() => handleSwitchScreenMode("world_clock")}
-                className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium transition-colors ${
+                className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
                   screenMode === "world_clock"
                     ? "bg-card text-foreground shadow-xs"
                     : "text-muted-foreground hover:text-foreground"
                 }`}
               >
-                <Clock className="w-3.5 h-3.5 text-primary" />
+                <Clock className="w-3.5 h-3.5 text-primary shrink-0" />
                 World Time Clock
               </button>
               <button
                 type="button"
+                onClick={() => handleSwitchScreenMode("category_cards")}
+                className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                  screenMode === "category_cards" || screenMode === "quiz"
+                    ? "bg-card text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5 text-primary shrink-0" />
+                Automated Categories (15)
+              </button>
+              <button
+                type="button"
                 onClick={() => handleSwitchScreenMode("pomodoro")}
-                className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium transition-colors ${
+                className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
                   screenMode === "pomodoro"
                     ? "bg-card text-foreground shadow-xs"
                     : "text-muted-foreground hover:text-foreground"
                 }`}
               >
-                <Timer className="w-3.5 h-3.5 text-primary" />
-                Pomodoro Study &amp; Quotes
+                <Timer className="w-3.5 h-3.5 text-primary shrink-0" />
+                Pomodoro Study Timer
               </button>
             </div>
           </div>
@@ -1008,6 +1335,60 @@ export default function TwentyFourSevenLive() {
             <div>720p · 10 FPS · stillimage x264</div>
           </div>
         </div>
+
+        {/* 15 Automated Content Categories Channel Selector */}
+        {categoryPresets.length > 0 && (
+          <Card className="p-4 space-y-3 border-border">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="font-display font-semibold text-sm text-foreground">
+                  Automated Content Channels
+                </span>
+                <span className="text-xs text-muted-foreground">
+                  · 15 Categories · Click any channel to configure &amp; preview live
+                </span>
+              </div>
+              <span className="text-xs font-mono text-muted-foreground tabular-nums">
+                {screenMode === "world_clock"
+                  ? "Active: World Clock"
+                  : `Selected: ${activeCategoryPreset?.name || selectedCategoryId}`}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2">
+              {categoryPresets.map((preset) => {
+                const isSelected =
+                  screenMode !== "world_clock" && selectedCategoryId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => applyCategoryPreset(preset, true)}
+                    className={`flex items-start gap-2.5 p-2.5 rounded-md border text-left transition-colors ${
+                      isSelected
+                        ? "border-primary bg-primary/10 text-foreground"
+                        : "border-border bg-muted/25 text-foreground hover:bg-muted/60"
+                    }`}
+                  >
+                    <span
+                      className={`mt-0.5 shrink-0 ${
+                        isSelected ? "text-primary" : "text-muted-foreground"
+                      }`}
+                    >
+                      {renderCategoryIcon(preset.id, "w-4 h-4")}
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold truncate">{preset.name}</div>
+                      <div className="text-[11px] text-muted-foreground truncate">
+                        {preset.focusLabel}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </Card>
+        )}
 
         {/* Channel Prerequisite Notice */}
         {!loading && channels.length === 0 && (
@@ -1032,7 +1413,7 @@ export default function TwentyFourSevenLive() {
 
         {/* Main Studio Grid */}
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-          {/* Left: Live 16:9 Stage Preview + Clock Config */}
+          {/* Left: Live 16:9 Stage Preview + Config */}
           <div className="xl:col-span-7 space-y-6">
             {/* Live Interactive 16:9 Studio Monitor */}
             <Card className="overflow-hidden border-border">
@@ -1043,7 +1424,7 @@ export default function TwentyFourSevenLive() {
                     <button
                       type="button"
                       onClick={() => setPomoPreviewRunning((p) => !p)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground whitespace-nowrap"
                     >
                       {pomoPreviewRunning ? (
                         <>
@@ -1058,14 +1439,49 @@ export default function TwentyFourSevenLive() {
                     <button
                       type="button"
                       onClick={handleSkipPomoPreviewPhase}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground whitespace-nowrap"
                     >
                       <SkipForward className="w-3 h-3" /> Next Phase
                     </button>
                     <button
                       type="button"
                       onClick={() => setPomoPreviewElapsed(0)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground whitespace-nowrap"
+                    >
+                      <RotateCcw className="w-3 h-3" /> Reset
+                    </button>
+                  </div>
+                ) : screenMode === "category_cards" || screenMode === "quiz" ? (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setCategoryPreviewRunning((p) => !p)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground whitespace-nowrap"
+                    >
+                      {categoryPreviewRunning ? (
+                        <>
+                          <Pause className="w-3 h-3" /> Pause
+                        </>
+                      ) : (
+                        <>
+                          <Play className="w-3 h-3" /> Tick
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleNextCategoryCardPreview}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground whitespace-nowrap"
+                    >
+                      <SkipForward className="w-3 h-3" />{" "}
+                      {screenMode === "quiz" && categoryPreviewState.cardPhase === "think"
+                        ? "Reveal Answer"
+                        : "Next Card"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCategoryPreviewElapsed(0)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground whitespace-nowrap"
                     >
                       <RotateCcw className="w-3 h-3" /> Reset
                     </button>
@@ -1121,7 +1537,193 @@ export default function TwentyFourSevenLive() {
                   </div>
                 </div>
 
-                {screenMode === "pomodoro" ? (
+                {screenMode === "quiz" ? (
+                  <>
+                    {/* Quiz Question Card */}
+                    <div
+                      className="relative z-10 rounded-lg border px-4 py-2.5 sm:px-5 sm:py-3 my-1.5 space-y-1.5"
+                      style={{
+                        backgroundColor: `${palette.card}EE`,
+                        borderColor: palette.border,
+                        borderTop: `2px solid ${palette.accent}`,
+                      }}
+                    >
+                      <div
+                        className="flex items-center justify-between gap-2 pb-1.5 border-b text-[9px] sm:text-[10px] font-mono tabular-nums"
+                        style={{ borderColor: palette.border }}
+                      >
+                        <span className="font-bold uppercase" style={{ color: palette.accent }}>
+                          {categoryPreviewState.card.kicker}
+                        </span>
+                        <span style={{ color: palette.muted }}>{categoryPreviewState.counterText}</span>
+                        <span
+                          className="font-bold"
+                          style={{
+                            color:
+                              categoryPreviewState.cardPhase === "reveal"
+                                ? "#34D399"
+                                : categoryPreviewState.remainingSecs <= 5
+                                  ? "#F59E0B"
+                                  : palette.accent,
+                          }}
+                        >
+                          {categoryPreviewState.phaseBadge}
+                        </span>
+                      </div>
+                      <div className="font-display font-bold text-sm sm:text-base leading-snug line-clamp-2">
+                        {categoryPreviewState.card.headline}
+                      </div>
+                      {categoryPreviewState.card.body && (
+                        <div className="text-[10px] sm:text-xs line-clamp-1" style={{ color: palette.muted }}>
+                          {categoryPreviewState.card.body}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* 2x2 Options Grid */}
+                    <div className="relative z-10 grid grid-cols-2 gap-2 my-1">
+                      {(["A", "B", "C", "D"] as const).map((letter, idx) => {
+                        const optLabel =
+                          categoryPreviewState.card.options?.[idx] ?? `Option ${letter}`;
+                        const isReveal = categoryPreviewState.cardPhase === "reveal";
+                        const isRight = idx === categoryPreviewState.correctIndex;
+                        return (
+                          <div
+                            key={letter}
+                            className="rounded-md border px-3 py-2 flex items-center gap-2 font-mono text-[11px] sm:text-xs transition-colors"
+                            style={{
+                              backgroundColor:
+                                isReveal && isRight ? `${palette.accent}24` : `${palette.card}EA`,
+                              borderColor: isReveal && isRight ? palette.accent : palette.border,
+                              color: palette.text,
+                            }}
+                          >
+                            <span
+                              className="font-bold shrink-0"
+                              style={{ color: isReveal && isRight ? palette.accent : palette.muted }}
+                            >
+                              {isReveal && isRight ? `✓ [${letter}]` : `[${letter}]`}
+                            </span>
+                            <span className="truncate">{optLabel}</span>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Quiz Progress + Answer Reveal Banner */}
+                    <div
+                      className="relative z-10 rounded-md border px-3.5 py-2 space-y-1"
+                      style={{
+                        backgroundColor: `${palette.card}F0`,
+                        borderColor: palette.accent,
+                      }}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[9px] sm:text-[10px] font-mono tabular-nums">
+                        <div className="flex items-center gap-2 flex-1">
+                          <div
+                            className="h-1.5 flex-1 rounded-sm overflow-hidden"
+                            style={{ backgroundColor: palette.bg }}
+                          >
+                            <div
+                              className="h-full transition-all duration-300"
+                              style={{
+                                width: `${Math.max(4, categoryPreviewState.progressPct)}%`,
+                                backgroundColor: palette.accent,
+                              }}
+                            />
+                          </div>
+                          <span style={{ color: palette.accent }}>
+                            {categoryPreviewState.remainingSecs}s
+                          </span>
+                        </div>
+                        {categoryShowLocalClock && (
+                          <span style={{ color: palette.muted }}>
+                            {(categoryLocalCityLabel.trim() || "Dhaka").toUpperCase()} ·{" "}
+                            {categoryLocalNow.timeText}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] sm:text-xs font-semibold truncate">
+                        {categoryPreviewState.revealBannerText}
+                      </div>
+                    </div>
+                  </>
+                ) : screenMode === "category_cards" ? (
+                  <>
+                    {/* Category Broadcast Card */}
+                    <div
+                      className="relative z-10 rounded-lg border px-4 py-3 sm:px-6 sm:py-4 my-1.5 flex-1 flex flex-col justify-between"
+                      style={{
+                        backgroundColor: `${palette.card}EE`,
+                        borderColor: palette.border,
+                        borderTop: `2px solid ${palette.accent}`,
+                      }}
+                    >
+                      <div
+                        className="flex items-center justify-between gap-2 pb-2 border-b text-[9px] sm:text-[10px] font-mono tabular-nums"
+                        style={{ borderColor: palette.border }}
+                      >
+                        <span className="font-bold uppercase" style={{ color: palette.accent }}>
+                          {categoryPreviewState.card.kicker}
+                        </span>
+                        <span style={{ color: palette.muted }}>{categoryPreviewState.counterText}</span>
+                        <span className="font-bold" style={{ color: palette.accent }}>
+                          {categoryPreviewState.phaseBadge}
+                        </span>
+                      </div>
+
+                      <div className="my-auto py-1 space-y-2">
+                        <div className="font-display font-bold text-base sm:text-xl leading-snug line-clamp-2">
+                          {categoryPreviewState.card.headline}
+                        </div>
+                        <p
+                          className="text-xs sm:text-sm leading-relaxed line-clamp-3"
+                          style={{ color: palette.muted }}
+                        >
+                          {categoryPreviewState.card.body}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-3 pt-2 text-[10px] font-mono tabular-nums">
+                        <div className="flex items-center gap-2 flex-1 max-w-sm">
+                          <div
+                            className="h-2 flex-1 rounded-sm overflow-hidden border"
+                            style={{ backgroundColor: palette.bg, borderColor: palette.border }}
+                          >
+                            <div
+                              className="h-full transition-all duration-300"
+                              style={{
+                                width: `${Math.max(4, categoryPreviewState.progressPct)}%`,
+                                backgroundColor: palette.accent,
+                              }}
+                            />
+                          </div>
+                          <span style={{ color: palette.accent }}>
+                            {categoryPreviewState.remainingSecs}s
+                          </span>
+                        </div>
+                        {categoryShowLocalClock && (
+                          <span style={{ color: palette.muted }}>
+                            {(categoryLocalCityLabel.trim() || "Dhaka").toUpperCase()} ·{" "}
+                            {categoryLocalNow.timeText}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Key Takeaway Bar */}
+                    <div
+                      className="relative z-10 rounded-md border px-4 py-2 text-[11px] sm:text-xs font-semibold truncate"
+                      style={{
+                        backgroundColor: `${palette.card}EA`,
+                        borderColor: palette.border,
+                        boxShadow: `inset 3px 0 0 ${palette.accent}`,
+                      }}
+                    >
+                      {categoryPreviewState.revealBannerText}
+                    </div>
+                  </>
+                ) : screenMode === "pomodoro" ? (
                   <>
                     {/* Main Pomodoro Timer Card */}
                     <div
@@ -1302,7 +1904,9 @@ export default function TwentyFourSevenLive() {
                 <h2 className="font-display font-semibold text-base text-foreground">
                   {screenMode === "pomodoro"
                     ? "Pomodoro Timer & Quote Board Settings"
-                    : "World Clock Board Settings"}
+                    : screenMode === "category_cards" || screenMode === "quiz"
+                      ? `${activeCategoryPreset?.name || "Category"} AI Deck & Screen Settings`
+                      : "World Clock Board Settings"}
                 </h2>
                 <div className="flex items-center gap-4">
                   <div className="flex items-center gap-2">
@@ -1339,7 +1943,7 @@ export default function TwentyFourSevenLive() {
               {/* Theme Picker */}
               <div className="space-y-2">
                 <Label className="text-xs text-muted-foreground">Studio Theme</Label>
-                <div className="grid grid-cols-3 gap-2.5">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
                   {(Object.keys(THEME_STYLES) as WorldClockTheme[]).map((key) => {
                     const t = THEME_STYLES[key];
                     const active = theme === key;
@@ -1348,7 +1952,7 @@ export default function TwentyFourSevenLive() {
                         key={key}
                         type="button"
                         onClick={() => setTheme(key)}
-                        className={`p-2.5 rounded-lg border text-left transition-colors ${
+                        className={`p-2 rounded-lg border text-left transition-colors ${
                           active
                             ? "border-primary bg-primary/10"
                             : "border-border bg-muted/30 hover:border-border/80 hover:bg-muted/60"
@@ -1356,7 +1960,7 @@ export default function TwentyFourSevenLive() {
                       >
                         <div className="flex items-center gap-2">
                           <span
-                            className="w-3.5 h-3.5 rounded-sm border border-white/20 shrink-0"
+                            className="w-3 h-3 rounded-sm border border-white/20 shrink-0"
                             style={{ backgroundColor: t.accent }}
                           />
                           <span className="text-xs font-medium text-foreground truncate">{t.name}</span>
@@ -1407,7 +2011,441 @@ export default function TwentyFourSevenLive() {
                 />
               </div>
 
-              {screenMode === "pomodoro" ? (
+              {screenMode === "category_cards" || screenMode === "quiz" ? (
+                <div className="space-y-5 pt-2 border-t border-border/70">
+                  {/* Gemini / NVIDIA AI Automated Deck Generator */}
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                          <Wand2 className="w-4 h-4 text-primary" />
+                          <span>Automated AI Deck Generator (Gemini + Scene Cards)</span>
+                        </div>
+                        <p className="text-xs text-muted-foreground mt-0.5">
+                          Generate structured {screenMode === "quiz" ? "MCQ, IQ & Riddle questions" : `${activeCategoryPreset?.name || "category"} scene cards`} directly on the server.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (activeCategoryPreset) {
+                            setCategoryDecksById((prev) => ({
+                              ...prev,
+                              [selectedCategoryId]: activeCategoryPreset.starterCards,
+                            }));
+                            setCategoryPreviewElapsed(0);
+                            setGeneratorNotice("Restored curated starter deck.");
+                            setGeneratorError(null);
+                          }
+                        }}
+                        className="text-xs font-medium text-primary hover:underline whitespace-nowrap"
+                      >
+                        Restore Starter Deck
+                      </button>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <Label htmlFor="cat-topic-prompt" className="text-xs text-muted-foreground">
+                        Topic Focus / Custom Prompt
+                      </Label>
+                      <Input
+                        id="cat-topic-prompt"
+                        value={categoryTopicPrompt}
+                        onChange={(e) => setCategoryTopicPrompt(e.target.value)}
+                        maxLength={180}
+                        placeholder="e.g., James Webb Telescope & Exoplanets"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 items-end">
+                      <div className="space-y-1.5">
+                        <Label htmlFor="cat-ai-provider" className="text-xs text-muted-foreground">
+                          AI Provider
+                        </Label>
+                        <select
+                          id="cat-ai-provider"
+                          value={categoryGeneratorProvider}
+                          onChange={(e) =>
+                            setCategoryGeneratorProvider(e.target.value as "gemini" | "nvidia")
+                          }
+                          className="w-full h-9 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                        >
+                          <option value="gemini">
+                            Gemini {aiStatus.geminiConfigured ? "(Ready)" : "(Needs Key)"}
+                          </option>
+                          <option value="nvidia">
+                            NVIDIA NIM {aiStatus.nvidiaConfigured ? "(Ready)" : "(Optional Key)"}
+                          </option>
+                        </select>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <Label htmlFor="cat-gen-count" className="text-xs text-muted-foreground">
+                          Cards / Count
+                        </Label>
+                        <select
+                          id="cat-gen-count"
+                          value={categoryGeneratorCount}
+                          onChange={(e) => setCategoryGeneratorCount(Number(e.target.value))}
+                          className="w-full h-9 rounded-md border border-input bg-background px-2.5 text-xs font-mono text-foreground"
+                        >
+                          <option value={6}>6 cards</option>
+                          <option value={10}>10 cards</option>
+                          <option value={15}>15 cards</option>
+                          <option value={20}>20 cards</option>
+                        </select>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <Label htmlFor="cat-gen-lang" className="text-xs text-muted-foreground">
+                          Language
+                        </Label>
+                        <Input
+                          id="cat-gen-lang"
+                          value={categoryGeneratorLang}
+                          onChange={(e) => setCategoryGeneratorLang(e.target.value)}
+                          maxLength={40}
+                          className="h-9 text-xs"
+                          placeholder="English"
+                        />
+                      </div>
+
+                      <Button
+                        type="button"
+                        onClick={() => void handleGenerateCategoryDeck()}
+                        disabled={generatingDeck}
+                        className="h-9 whitespace-nowrap"
+                      >
+                        {generatingDeck ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 mr-1.5 animate-spin" />
+                            Generating...
+                          </>
+                        ) : (
+                          <>
+                            <Sparkles className="w-3.5 h-3.5 mr-1.5" />
+                            Generate Deck
+                          </>
+                        )}
+                      </Button>
+                    </div>
+
+                    {generatorError && (
+                      <p className="text-xs text-destructive">{generatorError}</p>
+                    )}
+                    {generatorNotice && (
+                      <p className="text-xs text-primary">{generatorNotice}</p>
+                    )}
+                  </div>
+
+                  {/* Timing & Local Clock Controls */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-border/60">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="cat-card-secs" className="text-xs text-muted-foreground">
+                        {screenMode === "quiz" ? "Think Time (sec)" : "Slide Pace (sec)"}
+                      </Label>
+                      <Input
+                        id="cat-card-secs"
+                        type="number"
+                        min={8}
+                        max={180}
+                        value={categoryCardDurationSecs}
+                        onChange={(e) =>
+                          setCategoryCardDurationSecs(
+                            Math.max(8, Math.min(180, Number(e.target.value) || 25))
+                          )
+                        }
+                        className="font-mono text-xs"
+                      />
+                    </div>
+                    {screenMode === "quiz" && (
+                      <div className="space-y-1.5">
+                        <Label htmlFor="cat-reveal-secs" className="text-xs text-muted-foreground">
+                          Answer Reveal (sec)
+                        </Label>
+                        <Input
+                          id="cat-reveal-secs"
+                          type="number"
+                          min={3}
+                          max={30}
+                          value={categoryRevealDurationSecs}
+                          onChange={(e) =>
+                            setCategoryRevealDurationSecs(
+                              Math.max(3, Math.min(30, Number(e.target.value) || 7))
+                            )
+                          }
+                          className="font-mono text-xs"
+                        />
+                      </div>
+                    )}
+                    <div className="space-y-1.5">
+                      <Label htmlFor="cat-local-city" className="text-xs text-muted-foreground">
+                        Local Clock City
+                      </Label>
+                      <Input
+                        id="cat-local-city"
+                        value={categoryLocalCityLabel}
+                        onChange={(e) => setCategoryLocalCityLabel(e.target.value)}
+                        maxLength={28}
+                        placeholder="Dhaka"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <Label htmlFor="cat-local-tz" className="text-xs text-muted-foreground">
+                        Local IANA Zone
+                      </Label>
+                      <Input
+                        id="cat-local-tz"
+                        value={categoryLocalTz}
+                        onChange={(e) => setCategoryLocalTz(e.target.value)}
+                        placeholder="Asia/Dhaka"
+                        className="font-mono text-xs"
+                      />
+                    </div>
+                  </div>
+
+                  <label className="flex items-center justify-between gap-3 text-xs text-muted-foreground cursor-pointer">
+                    <span>Show local city time inside live broadcast card</span>
+                    <Switch
+                      checked={categoryShowLocalClock}
+                      onCheckedChange={setCategoryShowLocalClock}
+                    />
+                  </label>
+
+                  {/* Broadcast Deck Editor */}
+                  <div className="space-y-2.5 pt-2 border-t border-border/60">
+                    <div className="flex items-center justify-between">
+                      <Label className="text-xs text-muted-foreground">
+                        Live Broadcast Deck ({activeCategoryCards.length}{" "}
+                        {screenMode === "quiz" ? "questions" : "cards"} · Max 30)
+                      </Label>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={activeCategoryCards.length >= 30}
+                        onClick={() => {
+                          const newIdx = activeCategoryCards.length;
+                          const blank: LiveCategoryCard = {
+                            id: `custom-${Date.now().toString(36)}`,
+                            kicker: (activeCategoryPreset?.name || "CUSTOM").toUpperCase(),
+                            headline:
+                              screenMode === "quiz"
+                                ? "New Quiz Question?"
+                                : "New Automated Fact Headline",
+                            body:
+                              screenMode === "quiz"
+                                ? "Short clue or context line."
+                                : "Concise 2-sentence explanation shown on the 720p card.",
+                            takeaway:
+                              screenMode === "quiz"
+                                ? "Short explanation revealed with answer."
+                                : "Key insight highlighted at the bottom.",
+                            ...(screenMode === "quiz"
+                              ? {
+                                  options: ["Choice A", "Choice B", "Choice C", "Choice D"],
+                                  correctIndex: 0,
+                                }
+                              : {}),
+                          };
+                          updateActiveCategoryDeck((prev) => [...prev, blank]);
+                          setEditingCardIdx(newIdx);
+                        }}
+                        className="h-7 text-xs whitespace-nowrap"
+                      >
+                        <Plus className="w-3.5 h-3.5 mr-1" />
+                        Add {screenMode === "quiz" ? "Question" : "Card"}
+                      </Button>
+                    </div>
+
+                    <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+                      {activeCategoryCards.map((card, idx) => {
+                        const isEditing = editingCardIdx === idx;
+                        return (
+                          <div
+                            key={`${card.id}-${idx}`}
+                            className="rounded-md border border-border bg-muted/25 p-3 space-y-2"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="text-[11px] font-mono text-primary truncate">
+                                  #{idx + 1} · {card.kicker}
+                                </div>
+                                <div className="text-xs font-medium text-foreground truncate">
+                                  {card.headline}
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingCardIdx(isEditing ? null : idx)}
+                                  className="p-1.5 rounded text-muted-foreground hover:text-foreground hover:bg-muted"
+                                  title={isEditing ? "Done editing" : "Edit card"}
+                                >
+                                  {isEditing ? (
+                                    <Check className="w-3.5 h-3.5 text-primary" />
+                                  ) : (
+                                    <Pencil className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx === 0}
+                                  onClick={() =>
+                                    updateActiveCategoryDeck((prev) => {
+                                      const copy = [...prev];
+                                      const [item] = copy.splice(idx, 1);
+                                      copy.splice(idx - 1, 0, item);
+                                      return copy;
+                                    })
+                                  }
+                                  className="p-1.5 rounded text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-30"
+                                >
+                                  <ArrowUp className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={idx === activeCategoryCards.length - 1}
+                                  onClick={() =>
+                                    updateActiveCategoryDeck((prev) => {
+                                      const copy = [...prev];
+                                      const [item] = copy.splice(idx, 1);
+                                      copy.splice(idx + 1, 0, item);
+                                      return copy;
+                                    })
+                                  }
+                                  className="p-1.5 rounded text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-30"
+                                >
+                                  <ArrowDown className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={activeCategoryCards.length <= 1}
+                                  onClick={() => {
+                                    updateActiveCategoryDeck((prev) =>
+                                      prev.filter((_, i) => i !== idx)
+                                    );
+                                    if (editingCardIdx === idx) setEditingCardIdx(null);
+                                  }}
+                                  className="p-1.5 rounded text-muted-foreground hover:text-destructive hover:bg-muted disabled:opacity-30"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+
+                            {isEditing && (
+                              <div className="space-y-2 pt-2 border-t border-border/60">
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                                  <Input
+                                    value={card.kicker}
+                                    onChange={(e) =>
+                                      updateActiveCategoryDeck((prev) =>
+                                        prev.map((c, i) =>
+                                          i === idx ? { ...c, kicker: e.target.value } : c
+                                        )
+                                      )
+                                    }
+                                    maxLength={48}
+                                    placeholder="Kicker label"
+                                    className="h-8 text-xs"
+                                  />
+                                  <Input
+                                    value={card.headline}
+                                    onChange={(e) =>
+                                      updateActiveCategoryDeck((prev) =>
+                                        prev.map((c, i) =>
+                                          i === idx ? { ...c, headline: e.target.value } : c
+                                        )
+                                      )
+                                    }
+                                    maxLength={110}
+                                    placeholder="Headline / Question"
+                                    className="sm:col-span-2 h-8 text-xs"
+                                  />
+                                </div>
+                                <Textarea
+                                  rows={2}
+                                  value={card.body}
+                                  onChange={(e) =>
+                                    updateActiveCategoryDeck((prev) =>
+                                      prev.map((c, i) =>
+                                        i === idx ? { ...c, body: e.target.value } : c
+                                      )
+                                    )
+                                  }
+                                  maxLength={240}
+                                  placeholder="Explanation or clue"
+                                  className="text-xs bg-background/60"
+                                />
+                                <Input
+                                  value={card.takeaway}
+                                  onChange={(e) =>
+                                    updateActiveCategoryDeck((prev) =>
+                                      prev.map((c, i) =>
+                                        i === idx ? { ...c, takeaway: e.target.value } : c
+                                      )
+                                    )
+                                  }
+                                  maxLength={110}
+                                  placeholder="Key takeaway / Answer explanation"
+                                  className="h-8 text-xs"
+                                />
+                                {screenMode === "quiz" && card.options && (
+                                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                    {(["A", "B", "C", "D"] as const).map((ltr, oIdx) => (
+                                      <div key={ltr} className="flex items-center gap-1.5">
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            updateActiveCategoryDeck((prev) =>
+                                              prev.map((c, i) =>
+                                                i === idx ? { ...c, correctIndex: oIdx } : c
+                                              )
+                                            )
+                                          }
+                                          className={`px-2 h-8 rounded border text-xs font-mono shrink-0 ${
+                                            card.correctIndex === oIdx
+                                              ? "border-primary bg-primary text-primary-foreground font-bold"
+                                              : "border-border bg-background text-muted-foreground"
+                                          }`}
+                                          title={`Mark ${ltr} as correct`}
+                                        >
+                                          {ltr}
+                                        </button>
+                                        <Input
+                                          value={card.options?.[oIdx] ?? ""}
+                                          onChange={(e) =>
+                                            updateActiveCategoryDeck((prev) =>
+                                              prev.map((c, i) => {
+                                                if (i !== idx || !c.options) return c;
+                                                const nextOpts = [...c.options] as [
+                                                  string,
+                                                  string,
+                                                  string,
+                                                  string,
+                                                ];
+                                                nextOpts[oIdx] = e.target.value;
+                                                return { ...c, options: nextOpts };
+                                              })
+                                            )
+                                          }
+                                          maxLength={68}
+                                          className="h-8 text-xs"
+                                        />
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              ) : screenMode === "pomodoro" ? (
                 <div className="space-y-4">
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                     <div className="space-y-1.5">
@@ -1515,17 +2553,32 @@ export default function TwentyFourSevenLive() {
                   </label>
 
                   <div className="space-y-1.5">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <Label htmlFor="pomo-quotes" className="text-xs text-muted-foreground">
                         Rotating Study Quotes (one per line · max 30)
                       </Label>
-                      <button
-                        type="button"
-                        onClick={() => setPomoQuotesText(DEFAULT_STUDY_QUOTES.join("\n"))}
-                        className="text-[11px] font-medium text-primary hover:underline"
-                      >
-                        Reset Default Quotes
-                      </button>
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          disabled={generatingDeck}
+                          onClick={() => void handleGenerateCategoryDeck()}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline disabled:opacity-50"
+                        >
+                          {generatingDeck ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Sparkles className="w-3 h-3" />
+                          )}
+                          Generate Quotes with Gemini
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPomoQuotesText(DEFAULT_STUDY_QUOTES.join("\n"))}
+                          className="text-[11px] font-medium text-muted-foreground hover:text-foreground hover:underline"
+                        >
+                          Reset Defaults
+                        </button>
+                      </div>
                     </div>
                     <Textarea
                       id="pomo-quotes"
@@ -1535,6 +2588,12 @@ export default function TwentyFourSevenLive() {
                       className="text-xs leading-relaxed bg-muted/30"
                       placeholder="Enter motivational study quotes, one per line..."
                     />
+                    {generatorError && (
+                      <p className="text-xs text-destructive">{generatorError}</p>
+                    )}
+                    {generatorNotice && (
+                      <p className="text-xs text-primary">{generatorNotice}</p>
+                    )}
                   </div>
                 </div>
               ) : (
@@ -1888,7 +2947,15 @@ export default function TwentyFourSevenLive() {
                 <div className="space-y-2.5 pt-1">
                   <label className="flex items-center justify-between gap-3 text-xs text-muted-foreground cursor-pointer">
                     <span>
-                      Auto-generate &amp; upload {screenMode === "pomodoro" ? "Pomodoro" : "World Clock"} HD Thumbnail
+                      Auto-generate &amp; upload{" "}
+                      {screenMode === "pomodoro"
+                        ? "Pomodoro"
+                        : screenMode === "quiz"
+                          ? "Quiz Arena"
+                          : screenMode === "category_cards"
+                            ? activeCategoryPreset?.name || "Category"
+                            : "World Clock"}{" "}
+                      HD Thumbnail
                     </span>
                     <Switch checked={autoThumbnail} onCheckedChange={setAutoThumbnail} />
                   </label>
@@ -1928,7 +2995,15 @@ export default function TwentyFourSevenLive() {
                   ) : (
                     <>
                       <Sparkles className="w-4 h-4 mr-2" />
-                      Launch 24/7 {screenMode === "pomodoro" ? "Pomodoro Study" : "World Clock"} Broadcast
+                      Launch 24/7{" "}
+                      {screenMode === "pomodoro"
+                        ? "Pomodoro Study"
+                        : screenMode === "quiz"
+                          ? "Quiz Arena"
+                          : screenMode === "category_cards"
+                            ? `${activeCategoryPreset?.name || "Category"}`
+                            : "World Clock"}{" "}
+                      Broadcast
                     </>
                   )}
                 </Button>
@@ -2034,7 +3109,11 @@ export default function TwentyFourSevenLive() {
                             <p className="text-xs text-muted-foreground truncate">
                               {wc.screenMode === "pomodoro"
                                 ? `Pomodoro ${wc.pomodoro?.focusMinutes ?? 25}m/${wc.pomodoro?.breakMinutes ?? 5}m`
-                                : wc.cities.map((c) => c.label).join(", ")}{" "}
+                                : wc.screenMode === "quiz" && wc.category
+                                  ? `Quiz · ${wc.category.cards.length} MCQs · ${wc.category.cardDurationSecs}s/${wc.category.revealDurationSecs}s`
+                                  : wc.screenMode === "category_cards" && wc.category
+                                    ? `${categoryPresets.find((p) => p.id === wc.category?.categoryId)?.name || wc.category.categoryId} · ${wc.category.cards.length} Cards · ${wc.category.cardDurationSecs}s`
+                                    : wc.cities.map((c) => c.label).join(", ")}{" "}
                               ·{" "}
                               {wc.audioMode === "ambient"
                                 ? AMBIENT_PRESETS.find((p) => p.id === wc.ambientPreset)?.label ??

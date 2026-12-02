@@ -10,7 +10,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@google/genai": "^1.52.0",
+    "@google/genai": "^3.6.1",
     "@types/fluent-ffmpeg": "^2.1.28",
     "@workspace/api-zod": "*",
     "@workspace/db": "*",

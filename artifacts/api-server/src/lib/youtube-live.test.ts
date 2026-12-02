@@ -29,6 +29,14 @@ import {
   normalizeWorldClockConfig,
   wrapStudyQuoteLines,
 } from "./world-clock-live";
+import {
+  LIVE_CATEGORY_PRESETS,
+  computeCategoryBroadcastState,
+  getCategoryPreset,
+  normalizeCategoryConfig,
+  wrapTextLines,
+} from "./live-categories";
+import { getCategoryAiStatus } from "./live-category-ai";
 import type { LiveBroadcast } from "@workspace/db";
 
 test("maskStreamKey hides stream secret while keeping short tail suffix", () => {
@@ -513,6 +521,189 @@ test("selectAutoResumeBroadcastCandidate skips complete/non-24x7 rows and return
     { id: 2, sourceMode: "cloud_job", autoResume: true, status: "ready" },
   ]);
   assert.equal(none, null);
+});
+
+test("LIVE_CATEGORY_PRESETS registers all 15 categories and maps productivity/quiz modes", () => {
+  assert.equal(LIVE_CATEGORY_PRESETS.length, 15);
+  const expectedIds = [
+    "education",
+    "gaming",
+    "music",
+    "nature",
+    "space",
+    "news",
+    "technology",
+    "quiz",
+    "productivity",
+    "finance",
+    "history",
+    "relaxation",
+    "geography",
+    "science",
+    "creativity",
+  ];
+  assert.deepEqual(
+    LIVE_CATEGORY_PRESETS.map((p) => p.id),
+    expectedIds
+  );
+
+  for (const preset of LIVE_CATEGORY_PRESETS) {
+    assert.ok(preset.starterCards.length >= 4, `${preset.id} must include starter cards`);
+  }
+
+  assert.equal(getCategoryPreset("quiz").screenMode, "quiz");
+  assert.equal(getCategoryPreset("productivity").screenMode, "pomodoro");
+  assert.equal(getCategoryPreset("space").screenMode, "category_cards");
+  assert.equal(getCategoryPreset("unknown-category").id, "education");
+});
+
+test("normalizeWorldClockConfig and normalizeCategoryConfig sanitize category_cards and quiz decks", () => {
+  const catCfg = normalizeWorldClockConfig({
+    screenMode: "category_cards",
+    theme: "violet_cosmos",
+    category: {
+      categoryId: "space",
+      cardDurationSecs: 5, // clamped to min 8
+      localTimeZone: "Invalid/Zone",
+      cards: [
+        {
+          id: "c1",
+          kicker: "ASTRO",
+          headline: "  James Webb mirrors unfold gold-coated beryllium  ",
+          body: "Infrared optics detect early galaxies.\nAcross deep fields.",
+          takeaway: "Gold reflects infrared light cleanly.",
+        },
+      ],
+    },
+  });
+
+  assert.equal(catCfg.screenMode, "category_cards");
+  assert.equal(catCfg.theme, "violet_cosmos");
+  assert.ok(catCfg.category);
+  assert.equal(catCfg.category!.categoryId, "space");
+  assert.equal(catCfg.category!.cardDurationSecs, 8);
+  assert.equal(catCfg.category!.revealDurationSecs, 0);
+  assert.equal(catCfg.category!.localTimeZone, "Asia/Dhaka");
+  assert.equal(catCfg.category!.cards.length, 1);
+  assert.equal(catCfg.category!.cards[0].headline, "James Webb mirrors unfold gold-coated beryllium");
+
+  const quizCfg = normalizeWorldClockConfig({
+    screenMode: "quiz",
+    theme: "amber_archive",
+    category: {
+      categoryId: "quiz",
+      cardDurationSecs: 20,
+      revealDurationSecs: 99, // clamped to max 30
+      cards: [
+        {
+          id: "q1",
+          kicker: "TECH MCQ",
+          headline: "Which port does HTTPS use by default?",
+          body: "Recall encrypted web transport.",
+          takeaway: "Port 443 is the standard TLS web port.",
+          options: ["22", "80", "443", "8080"],
+          correctIndex: 2,
+        },
+      ],
+    },
+  });
+
+  assert.equal(quizCfg.screenMode, "quiz");
+  assert.equal(quizCfg.theme, "amber_archive");
+  assert.ok(quizCfg.category);
+  assert.equal(quizCfg.category!.revealDurationSecs, 30);
+  assert.deepEqual(quizCfg.category!.cards[0].options, ["22", "80", "443", "8080"]);
+  assert.equal(quizCfg.category!.cards[0].correctIndex, 2);
+
+  // Fallback starter cards are populated when cards array is empty
+  const emptyCat = normalizeCategoryConfig({ categoryId: "finance", cards: [] });
+  assert.ok(emptyCat.cards.length >= 5);
+});
+
+test("computeCategoryBroadcastState rotates cards and runs Quiz think -> reveal countdowns", () => {
+  const quizCat = normalizeCategoryConfig({
+    categoryId: "quiz",
+    cardDurationSecs: 20,
+    revealDurationSecs: 7,
+    showLocalClock: true,
+    localTimeZone: "Asia/Dhaka",
+    localCityLabel: "Dhaka",
+    cards: [
+      {
+        id: "q1",
+        kicker: "SCIENCE MCQ",
+        headline: "What is the chemical symbol for Gold?",
+        body: "Named after the Latin aurum.",
+        takeaway: "Au stands for Aurum.",
+        options: ["Ag", "Au", "Fe", "Gd"],
+        correctIndex: 1,
+      },
+      {
+        id: "q2",
+        kicker: "MATH IQ",
+        headline: "What is 12 x 12?",
+        body: "One gross.",
+        takeaway: "12 squared equals 144.",
+        options: ["124", "132", "144", "156"],
+        correctIndex: 2,
+      },
+    ],
+  });
+
+  const startedAtMs = 1_700_000_000_000;
+
+  // t=5s -> Card 0, think phase, 15s left before reveal
+  const sThink = computeCategoryBroadcastState(quizCat, {
+    startedAtMs,
+    nowMs: startedAtMs + 5_000,
+    isQuiz: true,
+  });
+  assert.equal(sThink.cardIndex, 0);
+  assert.equal(sThink.cardPhase, "think");
+  assert.equal(sThink.remainingSecs, 15);
+  assert.match(sThink.revealBannerText, /TYPE YOUR ANSWER/);
+  assert.equal(sThink.options[1].formattedLine.startsWith("✓"), false);
+
+  // t=22s -> Card 0, reveal phase (since think=20s, reveal=7s), 5s left
+  const sReveal = computeCategoryBroadcastState(quizCat, {
+    startedAtMs,
+    nowMs: startedAtMs + 22_000,
+    isQuiz: true,
+  });
+  assert.equal(sReveal.cardIndex, 0);
+  assert.equal(sReveal.cardPhase, "reveal");
+  assert.equal(sReveal.remainingSecs, 5);
+  assert.match(sReveal.revealBannerText, /CORRECT: \[B\] Au/);
+  assert.equal(sReveal.options[1].formattedLine.startsWith("✓ [B]"), true);
+
+  // t=27s -> Card 1, think phase resets
+  const sNext = computeCategoryBroadcastState(quizCat, {
+    startedAtMs,
+    nowMs: startedAtMs + 27_000,
+    isQuiz: true,
+  });
+  assert.equal(sNext.cardIndex, 1);
+  assert.equal(sNext.cardPhase, "think");
+  assert.equal(sNext.remainingSecs, 20);
+
+  // Category cards without reveal
+  const eduCat = normalizeCategoryConfig({ categoryId: "education", cardDurationSecs: 15 });
+  const sCard = computeCategoryBroadcastState(eduCat, {
+    startedAtMs,
+    nowMs: startedAtMs + 16_000,
+    isQuiz: false,
+  });
+  assert.equal(sCard.cardIndex, 1);
+  assert.equal(sCard.cardPhase, "present");
+  assert.equal(sCard.remainingSecs, 14);
+
+  const lines = wrapTextLines("One two three four five six seven eight nine ten", 14, 2);
+  assert.equal(lines.length, 2);
+  assert.ok(lines[0].length <= 14);
+
+  const aiStatus = getCategoryAiStatus();
+  assert.equal(typeof aiStatus.geminiConfigured, "boolean");
+  assert.equal(typeof aiStatus.nvidiaConfigured, "boolean");
 });
 
 
