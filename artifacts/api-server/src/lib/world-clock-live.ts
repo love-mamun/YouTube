@@ -1648,12 +1648,23 @@ export async function createWorldClockWorkspace(
 
     let hudOverlayPngPath: string | null = null;
     if (liveVideoUrl) {
+      const isSacredMode = config.screenMode === "makkah_madinah";
       const hudCardFilters = cardFilters.map((f) =>
-        f.replace(new RegExp(`color=${palette.card}@0\\.8[0-9]`, "g"), `color=${palette.card}@0.58`)
+        f.replace(
+          new RegExp(`color=${palette.card}@0\\.(?:7[0-9]|8[0-9])`, "g"),
+          `color=${palette.card}@${isSacredMode ? "0.44" : "0.58"}`
+        )
       );
       const hudFilters = [
-        `drawbox=x=0:y=0:w=1280:h=92:color=${palette.bg}@0.68:t=fill`,
-        `drawbox=x=0:y=650:w=1280:h=70:color=${palette.bg}@0.74:t=fill`,
+        ...(isSacredMode
+          ? [
+              `drawbox=x=0:y=0:w=1280:h=86:color=${palette.bg}@0.48:t=fill`,
+              `drawbox=x=0:y=536:w=1280:h=184:color=${palette.bg}@0.52:t=fill`,
+            ]
+          : [
+              `drawbox=x=0:y=0:w=1280:h=92:color=${palette.bg}@0.68:t=fill`,
+              `drawbox=x=0:y=650:w=1280:h=70:color=${palette.bg}@0.74:t=fill`,
+            ]),
         ...headerStaticFilters,
         ...hudCardFilters,
       ];
@@ -1734,27 +1745,25 @@ export async function createWorldClockWorkspace(
     const reflectionLineFile = path.join(workDir, "sacred-refl-line.txt");
 
     const sacredCardFilters: string[] = [
-      // Left Hero Clock Card (Haramain Clocks + Next Adhan)
-      `drawbox=x=56:y=104:w=740:h=222:color=${palette.card}@0.80:t=fill`,
-      `drawbox=x=56:y=104:w=740:h=222:color=${palette.border}@0.9:t=2`,
-      `drawbox=x=56:y=104:w=4:h=222:color=${palette.accent}:t=fill`,
-      `drawtext=fontfile=${fonts.sansBold}:textfile=${primaryLabelFile}:fontsize=16:fontcolor=${palette.accent}:x=86:y=124`,
-      `drawbox=x=512:y=130:w=1:h=136:color=${palette.border}@0.8:t=fill`,
-      // Right 5-Prayer Schedule Card
-      `drawbox=x=816:y=104:w=408:h=222:color=${palette.card}@0.80:t=fill`,
-      `drawbox=x=816:y=104:w=408:h=222:color=${palette.border}@0.9:t=2`,
-      `drawbox=x=816:y=104:w=408:h=3:color=${palette.accent}@0.8:t=fill`,
-      `drawtext=fontfile=${fonts.sansBold}:textfile=${prayerHdrFile}:fontsize=15:fontcolor=${palette.accent}:x=844:y=124`,
-      // Middle 114-Surah & Reflection Card
-      `drawbox=x=56:y=342:w=1168:h=144:color=${palette.card}@0.82:t=fill`,
-      `drawbox=x=56:y=342:w=1168:h=144:color=${palette.border}@0.9:t=2`,
-      `drawbox=x=56:y=342:w=1168:h=3:color=${palette.accent}@0.75:t=fill`,
-      `drawtext=fontfile=${fonts.sansBold}:textfile=${surahHdrFile}:fontsize=15:fontcolor=${palette.accent}:x=86:y=362`,
-      // Interactive Chat Commands & Ticker Strip
-      `drawbox=x=56:y=500:w=1168:h=72:color=${palette.card}@0.82:t=fill`,
-      `drawbox=x=56:y=500:w=1168:h=72:color=${palette.border}@0.85:t=2`,
-      `drawbox=x=56:y=584:w=1168:h=52:color=${palette.card}@0.84:t=fill`,
-      `drawbox=x=56:y=584:w=1168:h=52:color=${palette.border}@0.85:t=2`,
+      // Right Side Dock Card 1: Sanctuary Clocks + Next Adhan (keeps center video clear)
+      `drawbox=x=868:y=102:w=356:h=214:color=${palette.card}@0.78:t=fill`,
+      `drawbox=x=868:y=102:w=356:h=214:color=${palette.border}@0.75:t=1`,
+      `drawbox=x=868:y=102:w=356:h=2:color=${palette.accent}:t=fill`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${primaryLabelFile}:fontsize=13:fontcolor=${palette.accent}:x=886:y=114`,
+      `drawbox=x=886:y=214:w=320:h=1:color=${palette.border}@0.7:t=fill`,
+      // Right Side Dock Card 2: Daily Prayer Schedule
+      `drawbox=x=868:y=326:w=356:h=202:color=${palette.card}@0.78:t=fill`,
+      `drawbox=x=868:y=326:w=356:h=202:color=${palette.border}@0.75:t=1`,
+      `drawbox=x=868:y=326:w=356:h=2:color=${palette.accent}@0.8:t=fill`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${prayerHdrFile}:fontsize=13:fontcolor=${palette.accent}:x=886:y=338`,
+      // Bottom Lower-Third Card: All 114 Surahs + Quran Reflection
+      `drawbox=x=56:y=538:w=1168:h=68:color=${palette.card}@0.78:t=fill`,
+      `drawbox=x=56:y=538:w=1168:h=68:color=${palette.border}@0.75:t=1`,
+      `drawbox=x=56:y=538:w=1168:h=2:color=${palette.accent}@0.85:t=fill`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${surahHdrFile}:fontsize=12:fontcolor=${palette.accent}:x=74:y=547`,
+      // Bottom Lower-Third Ticker & Chat Commands Strip
+      `drawbox=x=56:y=612:w=1168:h=32:color=${palette.card}@0.80:t=fill`,
+      `drawbox=x=56:y=612:w=1168:h=32:color=${palette.border}@0.75:t=1`,
       `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}@0.85:t=fill`,
     ];
 
@@ -1781,7 +1790,7 @@ export async function createWorldClockWorkspace(
       const dateStr = sacredCfg.showHijriDate
         ? `${s.hijriDateText}  ·  ${s.gregorianDateText}`
         : s.gregorianDateText;
-      atomicWriteTextFile(hijriFile, dateStr);
+      atomicWriteTextFile(hijriFile, dateStr.slice(0, 48));
       atomicWriteTextFile(companionLabelFile, sacredCfg.showMadinahClock ? companionLbl : "UTC REFERENCE");
       atomicWriteTextFile(
         companionClockFile,
@@ -1789,7 +1798,10 @@ export async function createWorldClockWorkspace(
           ? compTime.timeText
           : formatWorldClockCityDisplay({ id: "utc", label: "UTC", timeZone: "UTC" }, { date: now, timeFormat: "24h", showSeconds: config.showSeconds }).timeText
       );
-      atomicWriteTextFile(nextAdhanFile, s.nextPrayerBanner);
+      atomicWriteTextFile(
+        nextAdhanFile,
+        `NEXT ADHAN: ${s.nextPrayerLabel.toUpperCase()} ${s.nextPrayerTimeText} · IN ${s.countdownText}`
+      );
 
       for (let i = 0; i < 6; i++) {
         const p = s.prayers[i];
@@ -1822,21 +1834,21 @@ export async function createWorldClockWorkspace(
 
     const liveFilters: string[] = [
       `drawtext=fontfile=${fonts.sansRegular}:textfile=${subGoalFile}:reload=1:fontsize=14:fontcolor=${palette.text}:x=56:y=62`,
-      `drawtext=fontfile=${fonts.monoBold}:textfile=${heroClockFile}:reload=1:fontsize=68:fontcolor=${palette.text}:x=86:y=172`,
-      `drawtext=fontfile=${fonts.sansRegular}:textfile=${hijriFile}:reload=1:fontsize=16:fontcolor=${palette.muted}:x=86:y=146`,
-      `drawtext=fontfile=${fonts.sansBold}:textfile=${companionLabelFile}:reload=1:fontsize=13:fontcolor=${palette.muted}:x=538:y=146`,
-      `drawtext=fontfile=${fonts.monoBold}:textfile=${companionClockFile}:reload=1:fontsize=34:fontcolor=${palette.accent}:x=538:y=178`,
-      `drawtext=fontfile=${fonts.monoBold}:textfile=${nextAdhanFile}:reload=1:fontsize=16:fontcolor=${palette.accent}:x=86:y=282`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${interactiveFile}:reload=1:fontsize=12:fontcolor=${palette.accent}:x=1224-tw:y=62`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${hijriFile}:reload=1:fontsize=12:fontcolor=${palette.muted}:x=886:y=134`,
+      `drawtext=fontfile=${fonts.monoBold}:textfile=${heroClockFile}:reload=1:fontsize=46:fontcolor=${palette.text}:x=886:y=156`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${companionLabelFile}:reload=1:fontsize=11:fontcolor=${palette.muted}:x=886:y=224`,
+      `drawtext=fontfile=${fonts.monoBold}:textfile=${companionClockFile}:reload=1:fontsize=25:fontcolor=${palette.accent}:x=886:y=242`,
+      `drawtext=fontfile=${fonts.monoBold}:textfile=${nextAdhanFile}:reload=1:fontsize=12:fontcolor=${palette.accent}:x=886:y=286`,
       ...[0, 1, 2, 3, 4, 5].map(
         (i) =>
-          `drawtext=fontfile=${fonts.monoBold}:textfile=${prayerRowFiles[i]}:reload=1:fontsize=17:fontcolor=${palette.text}:x=844:y=${156 + i * 26}`
+          `drawtext=fontfile=${fonts.monoBold}:textfile=${prayerRowFiles[i]}:reload=1:fontsize=16:fontcolor=${palette.text}:x=886:y=${364 + i * 25}`
       ),
-      `drawtext=fontfile=${fonts.monoBold}:textfile=${surahCounterFile}:reload=1:fontsize=15:fontcolor=${palette.text}:x=1192-tw:y=362`,
-      `drawtext=fontfile=${fonts.sansBold}:textfile=${surahTitleFile}:reload=1:fontsize=27:fontcolor=${palette.text}:x=86:y=394`,
-      `drawtext=fontfile=${fonts.sansRegular}:textfile=${reflectionLineFile}:reload=1:fontsize=19:fontcolor=${palette.muted}:x=86:y=440`,
-      `drawtext=fontfile=${fonts.sansBold}:textfile=${reflectionKickerFile}:reload=1:fontsize=13:fontcolor=${palette.accent}:x=1192-tw:y=444`,
-      `drawtext=fontfile=${fonts.sansBold}:textfile=${interactiveFile}:reload=1:fontsize=16:fontcolor=${palette.accent}:x=86:y=524`,
-      `drawtext=fontfile=${fonts.sansBold}:textfile=${tickerFile}:reload=1:fontsize=17:fontcolor=${palette.text}:x=86:y=600`,
+      `drawtext=fontfile=${fonts.monoBold}:textfile=${surahCounterFile}:reload=1:fontsize=12:fontcolor=${palette.text}:x=1206-tw:y=547`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${surahTitleFile}:reload=1:fontsize=19:fontcolor=${palette.text}:x=74:y=564`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${reflectionLineFile}:reload=1:fontsize=13:fontcolor=${palette.muted}:x=74:y=588`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${reflectionKickerFile}:reload=1:fontsize=11:fontcolor=${palette.accent}:x=1206-tw:y=589`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${tickerFile}:reload=1:fontsize=14:fontcolor=${palette.text}:x=74:y=621`,
       `drawtext=fontfile=${fonts.sansRegular}:textfile=${footerLeftFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=56:y=672`,
       `drawtext=fontfile=${fonts.monoRegular}:textfile=${footerStatusFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=672`,
     ];

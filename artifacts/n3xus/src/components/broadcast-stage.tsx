@@ -636,17 +636,26 @@ export function BroadcastStage(props: BroadcastStageProps) {
         <canvas
           ref={canvasRef}
           className={`absolute inset-0 w-full h-full pointer-events-none transition-opacity duration-700 ${
-            isLiveVideoPlaying ? "opacity-35" : "opacity-80"
+            isLiveVideoPlaying
+              ? screenMode === "makkah_madinah"
+                ? "opacity-20"
+                : "opacity-35"
+              : "opacity-80"
           }`}
         />
 
-        {/* Measured Gradient Scrim for Crisp Typography */}
+        {/* Measured Gradient Scrim for Crisp Typography (Edge-only in Makkah/Madinah so center stays clear) */}
         <div
           className="absolute inset-0 pointer-events-none"
           style={{
-            background: isLiveVideoPlaying
-              ? "linear-gradient(180deg, rgba(6,10,18,0.58) 0%, rgba(6,10,18,0.14) 48%, rgba(6,10,18,0.72) 100%)"
-              : "linear-gradient(180deg, rgba(6,10,18,0.68) 0%, rgba(6,10,18,0.34) 48%, rgba(6,10,18,0.84) 100%)",
+            background:
+              screenMode === "makkah_madinah"
+                ? isLiveVideoPlaying
+                  ? "linear-gradient(180deg, rgba(6,10,18,0.44) 0%, rgba(6,10,18,0) 20%, rgba(6,10,18,0) 68%, rgba(6,10,18,0.68) 100%), linear-gradient(270deg, rgba(6,10,18,0.52) 0%, rgba(6,10,18,0.16) 36%, rgba(6,10,18,0) 62%)"
+                  : "linear-gradient(180deg, rgba(6,10,18,0.54) 0%, rgba(6,10,18,0.12) 24%, rgba(6,10,18,0.16) 66%, rgba(6,10,18,0.78) 100%), linear-gradient(270deg, rgba(6,10,18,0.56) 0%, rgba(6,10,18,0.18) 38%, rgba(6,10,18,0) 64%)"
+                : isLiveVideoPlaying
+                  ? "linear-gradient(180deg, rgba(6,10,18,0.58) 0%, rgba(6,10,18,0.14) 48%, rgba(6,10,18,0.72) 100%)"
+                  : "linear-gradient(180deg, rgba(6,10,18,0.68) 0%, rgba(6,10,18,0.34) 48%, rgba(6,10,18,0.84) 100%)",
           }}
         />
 
@@ -736,111 +745,139 @@ export function BroadcastStage(props: BroadcastStageProps) {
         </div>
 
         {/* Center Screen Content */}
-        <div className="relative z-10 flex-1 flex flex-col justify-center gap-2 my-1.5 min-h-0">
+        <div
+          className={`relative z-10 flex-1 flex flex-col min-h-0 ${
+            screenMode === "makkah_madinah" ? "justify-end gap-1.5 my-1" : "justify-center gap-2 my-1.5"
+          }`}
+        >
           {screenMode === "makkah_madinah" ? (
             <>
-              {/* Hero Haramain Clocks + Dates (Translucent so Live Mosque Video shines through) */}
+              {/* Top-to-Bottom Open Video Window on Left + Compact Transparent Right Side HUD */}
+              <div className="flex-1 flex flex-col sm:flex-row items-end sm:items-stretch justify-end gap-2 min-h-0">
+                {/* Right Side Transparent Dock: Sanctuary Clock, Madinah Clock & 5 Prayer Times */}
+                <div className="w-full sm:w-[32%] lg:w-[29%] sm:min-w-[205px] max-w-[290px] ml-auto flex flex-col justify-center gap-1.5 min-h-0">
+                  {/* Sanctuary Clocks + Next Adhan */}
+                  <div
+                    className="rounded-lg border px-2.5 py-2 backdrop-blur-md space-y-1.5"
+                    style={{
+                      backgroundColor: isLiveVideoPlaying ? `${palette.card}54` : `${palette.card}9E`,
+                      borderColor: `${palette.border}99`,
+                      borderTop: `2px solid ${palette.accent}`,
+                    }}
+                  >
+                    <div className="min-w-0">
+                      <div
+                        className="text-[9px] font-display font-bold uppercase tracking-wider truncate"
+                        style={{ color: palette.accent, textShadow: "0 1px 4px rgba(0,0,0,0.65)" }}
+                      >
+                        {sacredSnapshot.cityLabel} ·{" "}
+                        {activeLiveFeed ? activeLiveFeed.channelName : "Haramain Live"}
+                      </div>
+                      <div
+                        className="font-mono font-bold text-xl sm:text-2xl lg:text-[28px] leading-tight tracking-tight tabular-nums mt-0.5"
+                        style={{ textShadow: "0 1px 6px rgba(0,0,0,0.75)" }}
+                      >
+                        {sacredSnapshot.makkahTimeText}
+                      </div>
+                      <div
+                        className="text-[9px] truncate mt-0.5"
+                        style={{ color: palette.muted, textShadow: "0 1px 3px rgba(0,0,0,0.65)" }}
+                      >
+                        {sacred.showHijriDate ? `${sacredSnapshot.hijriDateText} · ` : ""}
+                        {sacredSnapshot.gregorianDateText}
+                      </div>
+                    </div>
+
+                    {sacred.showMadinahClock && (
+                      <div
+                        className="pt-1.5 border-t flex items-center justify-between gap-2"
+                        style={{ borderColor: `${palette.border}88` }}
+                      >
+                        <div className="min-w-0">
+                          <div
+                            className="text-[8px] font-display font-bold uppercase tracking-wider truncate"
+                            style={{ color: palette.muted }}
+                          >
+                            Madinah Time
+                          </div>
+                          <div
+                            className="font-mono font-bold text-xs sm:text-sm tabular-nums"
+                            style={{ color: palette.accent }}
+                          >
+                            {sacredSnapshot.madinahTimeText}
+                          </div>
+                        </div>
+                        <div className="text-right min-w-0">
+                          <div
+                            className="text-[8px] font-display font-bold uppercase tracking-wider truncate"
+                            style={{ color: palette.muted }}
+                          >
+                            Next · {sacredSnapshot.nextPrayerLabel}
+                          </div>
+                          <div className="text-[10px] font-mono font-semibold tabular-nums">
+                            {sacredSnapshot.countdownText}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Compact 2×3 Prayer Times Grid */}
+                  {sacred.showPrayerTimes && (
+                    <div
+                      className="rounded-lg border p-1.5 backdrop-blur-md grid grid-cols-3 sm:grid-cols-2 gap-1"
+                      style={{
+                        backgroundColor: isLiveVideoPlaying ? `${palette.card}4D` : `${palette.card}9A`,
+                        borderColor: `${palette.border}99`,
+                      }}
+                    >
+                      {sacredSnapshot.prayers.map((p) => (
+                        <div
+                          key={p.key}
+                          className="rounded px-1.5 py-1 flex items-center justify-between gap-1 text-[9px] sm:text-[10px] font-mono tabular-nums"
+                          style={{
+                            backgroundColor: p.isNext ? `${palette.accent}2E` : "rgba(0,0,0,0.16)",
+                            border: p.isNext ? `1px solid ${palette.accent}AA` : "1px solid transparent",
+                          }}
+                        >
+                          <span
+                            className="font-display font-semibold uppercase truncate"
+                            style={{ color: p.isNext ? palette.accent : palette.muted }}
+                          >
+                            {p.label}
+                          </span>
+                          <span className="font-bold shrink-0">{p.timeText}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Lower-Third Transparent Strip: All 114 Surahs + Quran Reflection */}
               <div
-                className="rounded-lg border px-4 py-2.5 sm:px-5 sm:py-3 backdrop-blur-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                className="rounded-md border px-3 py-1.5 backdrop-blur-md flex flex-col sm:flex-row sm:items-center justify-between gap-1 sm:gap-4"
                 style={{
-                  backgroundColor: isLiveVideoPlaying ? `${palette.card}8C` : `${palette.card}CC`,
-                  borderColor: `${palette.border}D0`,
+                  backgroundColor: isLiveVideoPlaying ? `${palette.card}5C` : `${palette.card}A8`,
+                  borderColor: `${palette.border}99`,
                   borderTop: `2px solid ${palette.accent}`,
                 }}
               >
-                <div className="min-w-0">
-                  <div
-                    className="text-[10px] sm:text-[11px] font-display font-bold uppercase tracking-wider truncate"
-                    style={{ color: palette.accent }}
-                  >
-                    {sacredSnapshot.cityLabel} ·{" "}
-                    {activeLiveFeed
-                      ? `${activeLiveFeed.channelName} Live Video`
-                      : "Masjid al-Haram Sanctuary Time"}
-                  </div>
-                  <div className="font-mono font-bold text-3xl sm:text-4xl lg:text-5xl tracking-tight tabular-nums mt-0.5">
-                    {sacredSnapshot.makkahTimeText}
-                  </div>
-                  <div className="text-[10px] sm:text-xs mt-1 truncate" style={{ color: palette.muted }}>
-                    {sacred.showHijriDate ? `${sacredSnapshot.hijriDateText} · ` : ""}
-                    {sacredSnapshot.gregorianDateText}
-                  </div>
-                </div>
-
-                {sacred.showMadinahClock && (
-                  <div
-                    className="sm:border-l sm:pl-5 shrink-0"
-                    style={{ borderColor: `${palette.border}DD` }}
-                  >
-                    <div
-                      className="text-[9px] sm:text-[10px] font-display font-bold uppercase tracking-wider"
-                      style={{ color: palette.muted }}
-                    >
-                      Madinah · Al-Masjid an-Nabawi
-                    </div>
-                    <div
-                      className="font-mono font-bold text-lg sm:text-2xl tabular-nums mt-0.5"
-                      style={{ color: palette.accent }}
-                    >
-                      {sacredSnapshot.madinahTimeText}
-                    </div>
-                    <div className="text-[10px] font-mono tabular-nums mt-0.5" style={{ color: palette.text }}>
-                      NEXT ADHAN: {sacredSnapshot.nextPrayerLabel.toUpperCase()} · {sacredSnapshot.countdownText}
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* 5 Daily Prayer Times + Sunrise Strip */}
-              {sacred.showPrayerTimes && (
-                <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5 sm:gap-2">
-                  {sacredSnapshot.prayers.map((p) => (
-                    <div
-                      key={p.key}
-                      className="rounded-md border px-2.5 py-1.5 backdrop-blur-sm transition-colors"
-                      style={{
-                        backgroundColor: p.isNext
-                          ? `${palette.accent}2A`
-                          : isLiveVideoPlaying
-                            ? `${palette.card}88`
-                            : `${palette.card}C8`,
-                        borderColor: p.isNext ? palette.accent : `${palette.border}C0`,
-                      }}
-                    >
-                      <div
-                        className="text-[9px] font-display font-bold uppercase tracking-wider truncate"
-                        style={{ color: p.isNext ? palette.accent : palette.muted }}
-                      >
-                        {p.isNext ? `NEXT · ${p.label}` : p.label}
-                      </div>
-                      <div className="font-mono font-bold text-xs sm:text-sm tabular-nums mt-0.5">
-                        {p.timeText}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* Bottom Dual Grid: Now Reciting Surah 1–114 + Sacred Reflection */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <div
-                  className="rounded-md border px-3 py-2 backdrop-blur-sm"
-                  style={{
-                    backgroundColor: isLiveVideoPlaying ? `${palette.card}8C` : `${palette.card}CC`,
-                    borderColor: `${palette.border}C0`,
-                  }}
-                >
-                  <div className="flex items-center justify-between gap-2 text-[9px] sm:text-[10px] font-mono tabular-nums">
-                    <span className="font-bold uppercase" style={{ color: palette.accent }}>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 text-[9px] font-mono tabular-nums">
+                    <span className="font-bold uppercase shrink-0" style={{ color: palette.accent }}>
                       {sacred.isQuranAllAudio
-                        ? `SURAH ${String(currentSurah.number).padStart(3, "0")} OF 114`
-                        : "SANCTUARY RECITATION"}
+                        ? `SURAH ${String(currentSurah.number).padStart(3, "0")}/114`
+                        : "RECITATION"}
                     </span>
                     <span className="truncate" style={{ color: palette.muted }}>
                       {currentReciter.name}
                     </span>
                   </div>
-                  <div className="text-xs sm:text-sm font-semibold truncate mt-0.5">
+                  <div
+                    className="text-[11px] sm:text-xs font-semibold truncate"
+                    style={{ textShadow: "0 1px 4px rgba(0,0,0,0.65)" }}
+                  >
                     {sacred.isQuranAllAudio
                       ? `${currentSurah.number}. ${currentSurah.name} — ${currentSurah.meaning} (${currentSurah.ayahs} Ayahs)`
                       : activeAudioLabel}
@@ -848,19 +885,13 @@ export function BroadcastStage(props: BroadcastStageProps) {
                 </div>
 
                 <div
-                  className="rounded-md border px-3 py-2 backdrop-blur-sm"
-                  style={{
-                    backgroundColor: isLiveVideoPlaying ? `${palette.card}8C` : `${palette.card}CC`,
-                    borderColor: `${palette.border}C0`,
-                  }}
+                  className="hidden md:block sm:border-l sm:pl-3 min-w-0 max-w-[44%] text-right"
+                  style={{ borderColor: `${palette.border}88` }}
                 >
-                  <div className="flex items-center justify-between gap-2 text-[9px] sm:text-[10px] font-mono">
-                    <span className="font-bold uppercase" style={{ color: palette.accent }}>
-                      {currentReflection.kicker}
-                    </span>
-                    <span style={{ color: palette.muted }}>{currentReflection.reference}</span>
+                  <div className="text-[9px] font-mono truncate" style={{ color: palette.accent }}>
+                    {currentReflection.kicker} · {currentReflection.reference}
                   </div>
-                  <div className="text-[11px] sm:text-xs truncate mt-0.5">
+                  <div className="text-[10px] truncate" style={{ color: palette.text }}>
                     “{currentReflection.headline}”
                   </div>
                 </div>
