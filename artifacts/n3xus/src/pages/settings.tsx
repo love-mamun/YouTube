@@ -58,7 +58,7 @@ import {
   previewNetscapeCookiesClient,
   previewProxyListClient,
   type CookieValidationSummary,
-} from "@/lib/ytdlp-errors";
+} from "@/lib/ytdlp-diagnostics";
 import { AUTH_STATUS_QUERY_KEY, useAuthStatus } from "@/lib/use-auth-status";
 
 function formatDateSafe(
@@ -90,11 +90,35 @@ interface YouTubeChannel {
 
 interface CredentialStatus {
   set: boolean;
+  source?: "db" | "env" | "none";
   updatedAt: string | null;
 }
 type CredentialsMap = Record<string, CredentialStatus>;
 
 const CREDENTIAL_FIELDS = [
+  {
+    key: "GEMINI_API_KEY",
+    label: "Gemini API Key",
+    hint: "Server-side Google Gemini key for Video SEO, AI Tools, and 24/7 Live 15-category decks",
+    icon: <Sparkles className="w-4 h-4 text-primary" />,
+    group: "ai",
+    secret: true,
+  },
+  {
+    key: "NVIDIA_API_KEY",
+    label: "NVIDIA NIM API Key (Optional)",
+    hint: "Optional secondary AI key from build.nvidia.com for 24/7 Live category decks",
+    icon: <Sparkles className="w-4 h-4 text-emerald-400" />,
+    group: "ai",
+    secret: true,
+  },
+  {
+    key: "NVIDIA_NIM_MODEL",
+    label: "NVIDIA NIM Model (Optional)",
+    hint: "Default: meta/llama-3.3-70b-instruct",
+    icon: <Terminal className="w-4 h-4 text-muted-foreground" />,
+    group: "ai",
+  },
   {
     key: "YOUTUBE_CLIENT_ID",
     label: "YouTube Client ID",
@@ -125,6 +149,13 @@ const CREDENTIAL_FIELDS = [
     group: "facebook",
     secret: true,
   },
+  {
+    key: "APP_URL",
+    label: "Public App URL Override (Optional)",
+    hint: "Public https:// URL for OAuth callbacks & Keep-Alive (e.g. https://your-app.onrender.com). Leave blank to auto-detect.",
+    icon: <Globe className="w-4 h-4 text-sky-400" />,
+    group: "app",
+  },
 ] as const;
 
 function CredentialInput({
@@ -140,6 +171,8 @@ function CredentialInput({
 }) {
   const [show, setShow] = useState(false);
   const isSecret = "secret" in field && field.secret;
+  const sourceLabel =
+    status?.source === "env" ? "Env" : status?.source === "db" ? "Settings DB" : null;
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-2">
@@ -149,7 +182,11 @@ function CredentialInput({
         </Label>
         {status?.set && (
           <span className="text-xs font-mono text-emerald-400 flex items-center gap-1">
-            <CheckCircle2 className="w-3.5 h-3.5" /> Saved
+            <CheckCircle2 className="w-3.5 h-3.5" />
+            {status.source === "env" ? "Active" : "Saved"}
+            {sourceLabel && (
+              <span className="text-muted-foreground">· {sourceLabel}</span>
+            )}
             {status.updatedAt && formatDateSafe(status.updatedAt) && (
               <span className="text-muted-foreground tabular-nums">
                 · {formatDateSafe(status.updatedAt)}
@@ -162,7 +199,7 @@ function CredentialInput({
         <Input
           type={isSecret && !show ? "password" : "text"}
           placeholder={
-            status?.set ? "••••••••••••••••" : `Enter ${field.label}`
+            status?.set ? "•••••••••••••••• (enter new value to replace)" : `Enter ${field.label}`
           }
           value={value}
           onChange={(e) => onChange(e.target.value)}
@@ -635,6 +672,14 @@ export default function Settings() {
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const authInputRef = useRef<HTMLInputElement>(null);
+
+  // Settings access password change state
+  const [currentUnlockPw, setCurrentUnlockPw] = useState("");
+  const [newUnlockPw, setNewUnlockPw] = useState("");
+  const [confirmUnlockPw, setConfirmUnlockPw] = useState("");
+  const [pwSaving, setPwSaving] = useState(false);
+  const [pwSavedOk, setPwSavedOk] = useState(false);
+  const [pwError, setPwError] = useState<string | null>(null);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1679,7 +1724,8 @@ export default function Settings() {
         body: JSON.stringify({ credentials: nonEmpty }),
       });
       if (!res.ok) {
-        setSaveError(`Server error ${res.status}`);
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        setSaveError(errData.error || `Server error ${res.status}`);
         return;
       }
       setCredValues({});
@@ -1691,6 +1737,46 @@ export default function Settings() {
       setSaveError("Network error.");
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleChangeUnlockPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwError(null);
+    setPwSavedOk(false);
+    if (newUnlockPw.length < 8) {
+      setPwError("New password must be at least 8 characters.");
+      return;
+    }
+    if (newUnlockPw !== confirmUnlockPw) {
+      setPwError("New password and confirmation do not match.");
+      return;
+    }
+    setPwSaving(true);
+    try {
+      const res = await fetch(`${BASE}/api/auth/change-password`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          currentPassword: currentUnlockPw,
+          newPassword: newUnlockPw,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (!res.ok || data.error) {
+        setPwError(data.error || `Failed (${res.status})`);
+        return;
+      }
+      setCurrentUnlockPw("");
+      setNewUnlockPw("");
+      setConfirmUnlockPw("");
+      setPwSavedOk(true);
+      setTimeout(() => setPwSavedOk(false), 4000);
+    } catch {
+      setPwError("Network error updating password.");
+    } finally {
+      setPwSaving(false);
     }
   };
 
@@ -4452,29 +4538,34 @@ export default function Settings() {
                 </div>
                 <div>
                   <h2 className="text-base font-display font-semibold text-foreground">
-                    API Credentials
+                    API Keys & Secrets
                   </h2>
                   <p className="text-xs text-muted-foreground">
-                    Enter your OAuth app keys — stored securely in the database.
+                    Configure all AI, OAuth, and app credentials in Settings (stored in Postgres — only{" "}
+                    <span className="font-mono text-foreground">DATABASE_URL</span> is required in environment).
                   </p>
                 </div>
               </div>
               {Object.values(credStatus).some((s) => s.set) && (
                 <span className="text-xs font-mono tabular-nums text-emerald-400 flex items-center gap-1 shrink-0">
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  {Object.values(credStatus).filter((s) => s.set).length}{" "}
-                  configured
+                  {Object.values(credStatus).filter((s) => s.set).length} /{" "}
+                  {CREDENTIAL_FIELDS.length} configured
                 </span>
               )}
             </div>
 
             <div className="space-y-5">
-              {(["youtube", "facebook"] as const).map((group) => (
+              {(["ai", "youtube", "facebook", "app"] as const).map((group) => (
                 <div key={group} className="space-y-3.5">
                   <p className="text-xs font-medium text-muted-foreground border-b border-border pb-1.5">
-                    {group === "youtube"
+                    {group === "ai"
+                      ? "AI Providers (Gemini & NVIDIA NIM)"
+                      : group === "youtube"
                       ? "YouTube / Google Cloud"
-                      : "Facebook / Meta"}
+                      : group === "facebook"
+                      ? "Facebook / Meta"
+                      : "App & OAuth Domain"}
                   </p>
                   {CREDENTIAL_FIELDS.filter((f) => f.group === group).map(
                     (field) => (
@@ -4492,7 +4583,7 @@ export default function Settings() {
                             }
                           />
                         </div>
-                        {credStatus[field.key]?.set && (
+                        {credStatus[field.key]?.source === "db" && (
                           <Button
                             size="icon"
                             variant="ghost"
@@ -4551,10 +4642,89 @@ export default function Settings() {
               <div className="flex items-center gap-2 bg-emerald-500/10 border border-emerald-500/25 rounded-lg p-3 text-xs text-emerald-300">
                 <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
                 <span>
-                  Credentials saved. You can now connect your accounts above.
+                  Credentials saved to Postgres. AI features and OAuth connections can use them right away.
                 </span>
               </div>
             )}
+          </Card>
+
+          {/* Settings Access Password */}
+          <Card className="p-4 sm:p-6 border-border bg-card space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-lg bg-primary/12 flex items-center justify-center shrink-0">
+                <Lock className="w-4 h-4 text-primary" />
+              </div>
+              <div>
+                <h2 className="text-base font-display font-semibold text-foreground">
+                  Settings Access Password
+                </h2>
+                <p className="text-xs text-muted-foreground">
+                  Change your dashboard unlock password inside Postgres without setting{" "}
+                  <span className="font-mono text-foreground">SETTINGS_PASSWORD</span> in environment.
+                </p>
+              </div>
+            </div>
+
+            <form onSubmit={handleChangeUnlockPassword} className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="space-y-1">
+                  <Label className="text-xs text-muted-foreground">Current Password</Label>
+                  <Input
+                    type="password"
+                    value={currentUnlockPw}
+                    onChange={(e) => setCurrentUnlockPw(e.target.value)}
+                    placeholder="Current password"
+                    autoComplete="current-password"
+                    className="h-10 font-mono text-xs bg-muted/50"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-xs text-muted-foreground">New Password (8+ chars)</Label>
+                  <Input
+                    type="password"
+                    value={newUnlockPw}
+                    onChange={(e) => setNewUnlockPw(e.target.value)}
+                    placeholder="Minimum 8 characters"
+                    autoComplete="new-password"
+                    className="h-10 font-mono text-xs bg-muted/50"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <Label className="text-xs text-muted-foreground">Confirm New Password</Label>
+                  <Input
+                    type="password"
+                    value={confirmUnlockPw}
+                    onChange={(e) => setConfirmUnlockPw(e.target.value)}
+                    placeholder="Repeat new password"
+                    autoComplete="new-password"
+                    className="h-10 font-mono text-xs bg-muted/50"
+                  />
+                </div>
+              </div>
+
+              {pwError && (
+                <div className="flex items-start gap-2 bg-red-500/10 border border-red-500/25 rounded-lg p-3 text-xs text-red-300">
+                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <span>{pwError}</span>
+                </div>
+              )}
+              {pwSavedOk && (
+                <div className="flex items-center gap-2 bg-emerald-500/10 border border-emerald-500/25 rounded-lg p-3 text-xs text-emerald-300">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>Settings unlock password updated in database.</span>
+                </div>
+              )}
+
+              <Button
+                type="submit"
+                variant="outline"
+                disabled={!currentUnlockPw || !newUnlockPw || !confirmUnlockPw || pwSaving}
+                className="gap-2 min-h-[40px]"
+              >
+                {pwSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                {pwSaving ? "Updating…" : "Update Access Password"}
+              </Button>
+            </form>
           </Card>
 
           {/* Watermark Logo */}

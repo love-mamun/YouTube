@@ -37,10 +37,11 @@ async function getOAuthClient(req?: {
     );
   }
 
+  const configuredAppUrl = (await getConfig("APP_URL"))?.trim();
   const domains = process.env.REPLIT_DOMAINS?.split(",") ?? [];
   const primaryDomain = domains[0];
   const rawBase =
-    process.env.APP_URL ||
+    configuredAppUrl ||
     process.env.RENDER_EXTERNAL_URL ||
     getRequestOrigin(req) ||
     (primaryDomain ? `https://${primaryDomain}` : "http://localhost:3000");

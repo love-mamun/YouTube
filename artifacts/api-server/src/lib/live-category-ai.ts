@@ -1,4 +1,5 @@
 import { GoogleGenAI, Type } from "@google/genai";
+import { getConfig, getConfigWithSource } from "./app-config";
 import {
   getCategoryPreset,
   normalizeCategoryCards,
@@ -19,6 +20,8 @@ export interface GenerateCategoryDeckParams {
   count?: number;
   language?: string;
   provider?: CategoryAiProvider;
+  excludeHeadlines?: string[];
+  allowFallback?: boolean;
 }
 
 export interface GenerateCategoryDeckResult {
@@ -27,31 +30,38 @@ export interface GenerateCategoryDeckResult {
   cards: LiveCategoryCard[];
 }
 
-function getGeminiConfig(): { apiKey: string; baseUrl?: string } | null {
-  const integrationKey = process.env.AI_INTEGRATIONS_GEMINI_API_KEY;
-  const integrationBase = process.env.AI_INTEGRATIONS_GEMINI_BASE_URL;
+async function getGeminiConfig(): Promise<{ apiKey: string; baseUrl?: string } | null> {
+  const dbOrEnv = await getConfigWithSource("GEMINI_API_KEY");
+  if (dbOrEnv.source === "db" && dbOrEnv.value) {
+    return { apiKey: dbOrEnv.value };
+  }
+  const integrationKey = process.env.AI_INTEGRATIONS_GEMINI_API_KEY?.trim();
+  const integrationBase = process.env.AI_INTEGRATIONS_GEMINI_BASE_URL?.trim();
   if (integrationKey && integrationBase) {
     return { apiKey: integrationKey, baseUrl: integrationBase };
   }
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (apiKey && apiKey.trim()) {
-    return { apiKey: apiKey.trim() };
+  if (dbOrEnv.value) {
+    return { apiKey: dbOrEnv.value };
   }
   return null;
 }
 
-export function getCategoryAiStatus(): CategoryAiStatus {
+export async function getCategoryAiStatus(): Promise<CategoryAiStatus> {
+  const [gemini, nvidia] = await Promise.all([
+    getGeminiConfig(),
+    getConfig("NVIDIA_API_KEY"),
+  ]);
   return {
-    geminiConfigured: Boolean(getGeminiConfig()),
-    nvidiaConfigured: Boolean(process.env.NVIDIA_API_KEY && process.env.NVIDIA_API_KEY.trim()),
+    geminiConfigured: Boolean(gemini),
+    nvidiaConfigured: Boolean(nvidia && nvidia.trim()),
   };
 }
 
-function createGeminiClient(): GoogleGenAI {
-  const cfg = getGeminiConfig();
+async function createGeminiClient(): Promise<GoogleGenAI> {
+  const cfg = await getGeminiConfig();
   if (!cfg) {
     throw new Error(
-      "Gemini API key is not configured. Check your GEMINI_API_KEY in Settings > Secrets, or use the built-in curated starter deck."
+      "Gemini API key is not configured. Save GEMINI_API_KEY in Settings > API Keys (or Secrets), or use the built-in curated starter deck."
     );
   }
   if (cfg.baseUrl) {
@@ -88,12 +98,21 @@ function buildCategoryPrompt(params: {
   topicPrompt: string;
   count: number;
   language: string;
+  excludeHeadlines?: string[];
 }): string {
   const preset = getCategoryPreset(params.categoryId);
   const langNote =
     params.language && params.language.toLowerCase() !== "english"
       ? `Write all viewer-facing text cleanly in ${params.language} using concise readable phrasing.`
       : "Write crisp, engaging broadcast English.";
+  const avoidList = (params.excludeHeadlines ?? [])
+    .map((h) => h.trim())
+    .filter(Boolean)
+    .slice(0, 12);
+  const avoidNote =
+    avoidList.length > 0
+      ? `Do NOT repeat or paraphrase any of these already-shown topics/questions: ${avoidList.map((h) => `"${h.slice(0, 80)}"`).join("; ")}.`
+      : "";
 
   if (preset.screenMode === "quiz") {
     return [
@@ -102,6 +121,7 @@ function buildCategoryPrompt(params: {
       `Topic Focus: ${params.topicPrompt}`,
       `Number of Questions: ${params.count}`,
       langNote,
+      avoidNote,
       `Rules for each card:`,
       `- kicker: short uppercase section label (2-3 words, max 32 chars, e.g. "IQ PUZZLE", "TECH MCQ", "LOGIC RIDDLE")`,
       `- headline: clear question prompt (max 100 chars, no line breaks)`,
@@ -109,8 +129,10 @@ function buildCategoryPrompt(params: {
       `- options: array of EXACTLY 4 distinct short answer strings (each max 56 chars)`,
       `- correctIndex: integer 0, 1, 2, or 3 matching the right option`,
       `- takeaway: concise one-sentence answer explanation (max 95 chars)`,
-      `Ensure factual accuracy and avoid repeating questions.`,
-    ].join("\n");
+      `Ensure factual accuracy and fresh variety.`,
+    ]
+      .filter(Boolean)
+      .join("\n");
   }
 
   if (preset.screenMode === "pomodoro") {
@@ -120,12 +142,15 @@ function buildCategoryPrompt(params: {
       `Topic Focus: ${params.topicPrompt}`,
       `Number of Quotes: ${params.count}`,
       langNote,
+      avoidNote,
       `Rules for each card:`,
       `- kicker: short study theme (2 words max, e.g. "DEEP WORK", "HABIT", "FOCUS")`,
       `- headline: inspiring original study quote (max 105 chars, readable on screen)`,
       `- body: practical 1-2 sentence focus technique explaining how to apply it (max 180 chars)`,
       `- takeaway: short actionable micro-prompt (max 90 chars)`,
-    ].join("\n");
+    ]
+      .filter(Boolean)
+      .join("\n");
   }
 
   return [
@@ -134,13 +159,16 @@ function buildCategoryPrompt(params: {
     `Topic Focus: ${params.topicPrompt}`,
     `Number of Cards: ${params.count}`,
     langNote,
+    avoidNote,
     `Rules for each card so it fits 1280x720 broadcast layout without clipping:`,
     `- kicker: concise uppercase topic label (2-3 words, max 34 chars)`,
     `- headline: strong hook headline summarizing the core fact/update/lesson (max 82 chars)`,
     `- body: informative 2-sentence explanation written for curious livestream viewers (110-190 chars)`,
     `- takeaway: punchy one-line key insight or callout (max 95 chars)`,
     `Keep facts accurate, evergreen/verified, engaging, and cleanly varied across cards.`,
-  ].join("\n");
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 async function generateWithGemini(params: {
@@ -148,8 +176,9 @@ async function generateWithGemini(params: {
   topicPrompt: string;
   count: number;
   language: string;
+  excludeHeadlines?: string[];
 }): Promise<GenerateCategoryDeckResult> {
-  const ai = createGeminiClient();
+  const ai = await createGeminiClient();
   const preset = getCategoryPreset(params.categoryId);
   const isQuiz = preset.screenMode === "quiz";
   const prompt = buildCategoryPrompt(params);
@@ -227,17 +256,18 @@ async function generateWithNvidiaNim(params: {
   topicPrompt: string;
   count: number;
   language: string;
+  excludeHeadlines?: string[];
 }): Promise<GenerateCategoryDeckResult> {
-  const apiKey = process.env.NVIDIA_API_KEY?.trim();
+  const apiKey = (await getConfig("NVIDIA_API_KEY"))?.trim();
   if (!apiKey) {
     throw new Error(
-      "NVIDIA_API_KEY is not configured in server Secrets. Switch provider to Gemini or add NVIDIA_API_KEY."
+      "NVIDIA_API_KEY is not configured. Add it in Settings > API Keys or switch provider to Gemini."
     );
   }
 
   const preset = getCategoryPreset(params.categoryId);
   const isQuiz = preset.screenMode === "quiz";
-  const model = process.env.NVIDIA_NIM_MODEL?.trim() || "meta/llama-3.3-70b-instruct";
+  const model = (await getConfig("NVIDIA_NIM_MODEL"))?.trim() || "meta/llama-3.3-70b-instruct";
   const prompt = `${buildCategoryPrompt(params)}\n\nReturn ONLY valid JSON: { "cards": [ { "kicker": string, "headline": string, "body": string, "takeaway": string${
     isQuiz ? ', "options": [string, string, string, string], "correctIndex": 0|1|2|3' : ""
   } } ] }`;
@@ -295,20 +325,30 @@ export async function generateCategoryDeck(
   const topicPrompt = (params.topicPrompt || "").trim() || preset.defaultTopicPrompt;
   const language = (params.language || "English").trim() || "English";
   const requestedProvider: CategoryAiProvider = params.provider === "nvidia" ? "nvidia" : "gemini";
+  const excludeHeadlines = params.excludeHeadlines;
 
-  if (requestedProvider === "nvidia") {
-    return generateWithNvidiaNim({
-      categoryId: params.categoryId,
-      topicPrompt,
-      count,
-      language,
-    });
+  const runPrimary = () =>
+    requestedProvider === "nvidia"
+      ? generateWithNvidiaNim({ categoryId: params.categoryId, topicPrompt, count, language, excludeHeadlines })
+      : generateWithGemini({ categoryId: params.categoryId, topicPrompt, count, language, excludeHeadlines });
+
+  if (!params.allowFallback) {
+    return runPrimary();
   }
 
-  return generateWithGemini({
-    categoryId: params.categoryId,
-    topicPrompt,
-    count,
-    language,
-  });
+  try {
+    return await runPrimary();
+  } catch (primaryErr) {
+    const status = await getCategoryAiStatus();
+    const fallbackProvider: CategoryAiProvider | null =
+      requestedProvider === "gemini" && status.nvidiaConfigured
+        ? "nvidia"
+        : requestedProvider === "nvidia" && status.geminiConfigured
+          ? "gemini"
+          : null;
+    if (!fallbackProvider) throw primaryErr;
+    return fallbackProvider === "nvidia"
+      ? generateWithNvidiaNim({ categoryId: params.categoryId, topicPrompt, count, language, excludeHeadlines })
+      : generateWithGemini({ categoryId: params.categoryId, topicPrompt, count, language, excludeHeadlines });
+  }
 }

@@ -54,6 +54,8 @@ import {
 import { getLiveMemoryStats, getProcessingQueueInfo } from "../lib/resource-guard";
 import { getDiskSpaceInfo, getVideoStoreDir } from "../lib/ytdlp-config";
 import { getLiveFeederTelemetry } from "../lib/youtube-live";
+import { deleteConfig, getConfigWithSource, setConfig } from "../lib/app-config";
+import { validateKeepAliveUrl } from "../lib/render-keepalive";
 
 const ASSETS_DIR     = path.resolve(process.cwd(), "artifacts/api-server/assets");
 const LOGO_FILE_PATH = path.join(ASSETS_DIR, "watermark-logo.png");
@@ -61,14 +63,18 @@ const LOGO_TMP_PATH  = "/tmp/watermark-upload-raw";
 
 const router: IRouter = Router();
 
-const ALLOWED_KEYS = [
+export const ALLOWED_CREDENTIAL_KEYS = [
+  "GEMINI_API_KEY",
+  "NVIDIA_API_KEY",
+  "NVIDIA_NIM_MODEL",
   "YOUTUBE_CLIENT_ID",
   "YOUTUBE_CLIENT_SECRET",
   "FACEBOOK_APP_ID",
   "FACEBOOK_APP_SECRET",
+  "APP_URL",
 ] as const;
 
-type AllowedKey = (typeof ALLOWED_KEYS)[number];
+type AllowedKey = (typeof ALLOWED_CREDENTIAL_KEYS)[number];
 
 export { YT_COOKIES_PATH };
 
@@ -80,24 +86,33 @@ function requireSettingsAuth(req: Request, res: Response, next: NextFunction): v
   next();
 }
 
-// GET /api/settings/credentials — returns which keys are set (values masked)
+// GET /api/settings/credentials — returns which keys are set & source (values masked)
 router.get("/settings/credentials", async (_req, res): Promise<void> => {
-  const rows = await db
-    .select({ key: appConfigTable.key, updatedAt: appConfigTable.updatedAt })
-    .from(appConfigTable);
+  const result: Record<
+    string,
+    { set: boolean; source: "db" | "env" | "none"; updatedAt: string | null }
+  > = {};
 
-  const result: Record<string, { set: boolean; updatedAt: string | null }> = {};
-  for (const key of ALLOWED_KEYS) {
-    result[key] = { set: false, updatedAt: null };
-  }
-  for (const row of rows) {
-    if (ALLOWED_KEYS.includes(row.key as AllowedKey)) {
-      result[row.key] = {
-        set: true,
-        updatedAt: row.updatedAt.toISOString(),
+  await Promise.all(
+    ALLOWED_CREDENTIAL_KEYS.map(async (key) => {
+      const lookup = await getConfigWithSource(key);
+      if (key === "GEMINI_API_KEY" && lookup.source === "none") {
+        const hasIntegration = Boolean(
+          process.env.AI_INTEGRATIONS_GEMINI_API_KEY?.trim() &&
+            process.env.AI_INTEGRATIONS_GEMINI_BASE_URL?.trim()
+        );
+        if (hasIntegration) {
+          result[key] = { set: true, source: "env", updatedAt: null };
+          return;
+        }
+      }
+      result[key] = {
+        set: Boolean(lookup.value),
+        source: lookup.source,
+        updatedAt: lookup.updatedAt,
       };
-    }
-  }
+    })
+  );
 
   res.json(result);
 });
@@ -111,33 +126,41 @@ router.post("/settings/credentials", async (req, res): Promise<void> => {
     return;
   }
 
-  let saved = 0;
+  const normalizedEntries: Array<[AllowedKey, string]> = [];
   for (const [key, value] of Object.entries(body.credentials)) {
-    if (!ALLOWED_KEYS.includes(key as AllowedKey)) continue;
-    const trimmed = String(value).trim();
+    if (!ALLOWED_CREDENTIAL_KEYS.includes(key as AllowedKey)) continue;
+    let trimmed = String(value ?? "").trim();
     if (!trimmed) continue;
 
-    await db
-      .insert(appConfigTable)
-      .values({ key, value: trimmed })
-      .onConflictDoUpdate({
-        target: appConfigTable.key,
-        set: { value: trimmed, updatedAt: new Date() },
-      });
+    if (key === "APP_URL") {
+      const check = validateKeepAliveUrl(trimmed);
+      if (!check.ok) {
+        res.status(400).json({ error: `APP_URL: ${check.error}` });
+        return;
+      }
+      trimmed = new URL(check.normalizedUrl).origin;
+    }
+
+    normalizedEntries.push([key as AllowedKey, trimmed]);
+  }
+
+  let saved = 0;
+  for (const [key, trimmed] of normalizedEntries) {
+    await setConfig(key, trimmed);
     saved++;
   }
 
   res.json({ ok: true, saved });
 });
 
-// DELETE /api/settings/credentials/:key — remove a credential
+// DELETE /api/settings/credentials/:key — remove a DB-stored credential
 router.delete("/settings/credentials/:key", async (req, res): Promise<void> => {
   const key = Array.isArray(req.params.key) ? req.params.key[0] : req.params.key;
-  if (!ALLOWED_KEYS.includes(key as AllowedKey)) {
+  if (!ALLOWED_CREDENTIAL_KEYS.includes(key as AllowedKey)) {
     res.status(400).json({ error: "Unknown credential key" });
     return;
   }
-  await db.delete(appConfigTable).where(eq(appConfigTable.key, key));
+  await deleteConfig(key);
   res.sendStatus(204);
 });
 

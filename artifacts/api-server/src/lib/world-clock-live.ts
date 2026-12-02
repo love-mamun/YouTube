@@ -12,6 +12,12 @@ import {
   type LiveCategoryConfig,
 } from "./live-categories";
 
+import {
+  normalizeChatQuizConfig,
+  type ChatQuizConfig,
+} from "./live-quiz-chat";
+import type { AudioRelayTrack } from "./live-audio-relay";
+
 export type WorldClockScreenMode = "world_clock" | "pomodoro" | "category_cards" | "quiz";
 export type WorldClockTheme = LiveBroadcastThemeId;
 export type WorldClockAudioMode = "ambient" | "url";
@@ -21,6 +27,22 @@ export interface WorldClockCity {
   id: string;
   label: string;
   timeZone: string;
+}
+
+export interface WorldClockAudioTrack {
+  id: string;
+  url: string;
+  title: string | null;
+}
+
+export interface AiAutoRefreshConfig {
+  enabled: boolean;
+  intervalHours: number;
+  provider: "gemini" | "nvidia";
+  language: string;
+  lastRefreshedAt: string | null;
+  refreshCount: number;
+  lastError: string | null;
 }
 
 export interface PomodoroConfig {
@@ -46,10 +68,14 @@ export interface WorldClockConfig {
   audioMode: WorldClockAudioMode;
   audioUrl: string | null;
   audioTitle: string | null;
+  audioPlaylist: WorldClockAudioTrack[];
   ambientPreset: WorldClockAmbientPreset;
+  enableChimes: boolean;
   backgroundImageUrl: string | null;
   pomodoro: PomodoroConfig;
   category?: LiveCategoryConfig;
+  chatQuiz: ChatQuizConfig;
+  autoRefresh: AiAutoRefreshConfig;
 }
 
 export interface WorldClockThemePalette {
@@ -349,6 +375,69 @@ export function normalizeWorldClockConfig(input: unknown): WorldClockConfig {
       ? raw.audioTitle.trim().slice(0, 120)
       : null;
 
+  const audioPlaylist: WorldClockAudioTrack[] = [];
+  const seenAudioUrls = new Set<string>();
+  if (Array.isArray(raw.audioPlaylist)) {
+    for (let i = 0; i < raw.audioPlaylist.length && audioPlaylist.length < 12; i++) {
+      const entry = raw.audioPlaylist[i];
+      if (!entry || typeof entry !== "object") continue;
+      if (typeof entry.url !== "string" || !entry.url.trim()) continue;
+      const check = validatePublicHttpUrl(entry.url);
+      if (!check.ok || seenAudioUrls.has(check.url)) continue;
+      seenAudioUrls.add(check.url);
+      const tTitle =
+        typeof entry.title === "string" && entry.title.trim()
+          ? entry.title.trim().slice(0, 120)
+          : null;
+      audioPlaylist.push({
+        id:
+          typeof entry.id === "string" && entry.id.trim()
+            ? entry.id.trim().slice(0, 40)
+            : `aud-${audioPlaylist.length + 1}`,
+        url: check.url,
+        title: tTitle,
+      });
+    }
+  }
+  if (audioPlaylist.length === 0 && audioUrl) {
+    audioPlaylist.push({
+      id: "aud-1",
+      url: audioUrl,
+      title: audioTitle,
+    });
+  }
+  const effectiveAudioUrl = audioPlaylist[0]?.url ?? audioUrl;
+  const effectiveAudioTitle = audioPlaylist[0]?.title ?? audioTitle;
+
+  const enableChimes =
+    typeof raw.enableChimes === "boolean"
+      ? raw.enableChimes
+      : screenMode === "pomodoro" || screenMode === "quiz";
+
+  const chatQuiz = normalizeChatQuizConfig(raw.chatQuiz, screenMode === "quiz");
+
+  const rawRefresh = (
+    raw.autoRefresh && typeof raw.autoRefresh === "object" ? raw.autoRefresh : {}
+  ) as Partial<AiAutoRefreshConfig>;
+  const autoRefresh: AiAutoRefreshConfig = {
+    enabled: Boolean(rawRefresh.enabled),
+    intervalHours: clampInt(rawRefresh.intervalHours, 1, 72, 6),
+    provider: rawRefresh.provider === "nvidia" ? "nvidia" : "gemini",
+    language:
+      typeof rawRefresh.language === "string" && rawRefresh.language.trim()
+        ? rawRefresh.language.trim().slice(0, 40)
+        : "English",
+    lastRefreshedAt:
+      typeof rawRefresh.lastRefreshedAt === "string" && rawRefresh.lastRefreshedAt.trim()
+        ? rawRefresh.lastRefreshedAt.trim().slice(0, 64)
+        : null,
+    refreshCount: clampInt(rawRefresh.refreshCount, 0, 1_000_000, 0),
+    lastError:
+      typeof rawRefresh.lastError === "string" && rawRefresh.lastError.trim()
+        ? rawRefresh.lastError.trim().slice(0, 220)
+        : null,
+  };
+
   const cities: WorldClockCity[] = [];
   const seenZones = new Set<string>();
   if (Array.isArray(raw.cities)) {
@@ -390,12 +479,16 @@ export function normalizeWorldClockConfig(input: unknown): WorldClockConfig {
     showSeconds,
     cities,
     audioMode,
-    audioUrl,
-    audioTitle,
+    audioUrl: effectiveAudioUrl,
+    audioTitle: effectiveAudioTitle,
+    audioPlaylist,
     ambientPreset,
+    enableChimes,
     backgroundImageUrl,
     pomodoro: normalizePomodoroConfig(raw.pomodoro),
     ...(category ? { category } : {}),
+    chatQuiz,
+    autoRefresh,
   };
 }
 
@@ -749,6 +842,14 @@ export type PreparedWorldClockAudio =
       loopAudio: boolean;
       httpProxy: string | null;
       audioHeaders: string | null;
+    }
+  | {
+      kind: "pcm_relay";
+      url: string;
+      displayLabel: string;
+      isInfinite: true;
+      httpProxy: null;
+      audioHeaders: null;
     };
 
 export function buildWorldClockFfmpegArgs(opts: {
@@ -775,6 +876,8 @@ export function buildWorldClockFfmpegArgs(opts: {
     args.push("-f", "lavfi", "-i", opts.audio.lavfiInput);
   } else if (opts.audio.kind === "file") {
     args.push("-stream_loop", "-1", "-i", opts.audio.filePath);
+  } else if (opts.audio.kind === "pcm_relay") {
+    args.push("-f", "s16le", "-ar", "44100", "-ac", "2", "-i", opts.audio.url);
   } else {
     if (opts.audio.loopAudio && !/\.m3u8(\?|$)/i.test(opts.audio.url)) {
       args.push("-stream_loop", "-1");
@@ -985,21 +1088,33 @@ async function downloadBackgroundImageIfProvided(
   }
 }
 
+export interface WorldClockTickMeta {
+  screenMode: WorldClockScreenMode;
+  pomodoroPhase?: PomodoroPhase;
+  quizCardIndex?: number;
+  quizPhase?: "think" | "reveal" | "present";
+  quizCorrectIndex?: number;
+}
+
 export interface WorldClockWorkspace {
   workDir: string;
   backdropPngPath: string;
   liveFilterScriptPath: string;
-  updateTick: (now?: Date) => void;
+  updateTick: (now?: Date) => WorldClockTickMeta;
+  updateConfig: (nextConfig: WorldClockConfig) => void;
+  setAudioDisplayLabel: (label: string) => void;
+  setQuizLeaderboardOverlay: (leadersLine: string, votesLine: string) => void;
   cleanup: () => void;
 }
 
 export async function createWorldClockWorkspace(
   workId: string,
-  config: WorldClockConfig,
+  initialConfig: WorldClockConfig,
   audioDisplayLabel: string,
   signal?: AbortSignal,
   startedAtMs?: number
 ): Promise<WorldClockWorkspace> {
+  let config = initialConfig;
   const workDir = path.join("/tmp", `n3xus-247-${workId}`);
   rmSync(workDir, { recursive: true, force: true });
   mkdirSync(workDir, { recursive: true });
@@ -1011,7 +1126,23 @@ export async function createWorldClockWorkspace(
   const footerLeftFile = path.join(workDir, "label-footer.txt");
   writeFileSync(headlineFile, config.headline.toUpperCase(), "utf8");
   writeFileSync(taglineFile, config.tagline, "utf8");
-  writeFileSync(footerLeftFile, `24/7 LIVE AUDIO  ·  ${audioDisplayLabel}`, "utf8");
+  writeFileSync(footerLeftFile, `24/7 LIVE AUDIO  ·  ${audioDisplayLabel.slice(0, 74)}`, "utf8");
+
+  const setAudioDisplayLabel = (label: string) => {
+    atomicWriteTextFile(footerLeftFile, `24/7 LIVE AUDIO  ·  ${label.slice(0, 74)}`);
+  };
+
+  let quizLeadersText = "LIVE LEADERS: Type A, B, C or D in Live Chat during Think Time to score (+10 pts, +5 streak)!";
+  let quizVotesText = "CHAT VOTES (0):   A: 0    B: 0    C: 0    D: 0";
+  let quizLeadersFileRef: string | null = null;
+  let quizVotesFileRef: string | null = null;
+
+  const setQuizLeaderboardOverlay = (leadersLine: string, votesLine: string) => {
+    quizLeadersText = leadersLine.slice(0, 108);
+    quizVotesText = votesLine.slice(0, 96);
+    if (quizLeadersFileRef) atomicWriteTextFile(quizLeadersFileRef, quizLeadersText);
+    if (quizVotesFileRef) atomicWriteTextFile(quizVotesFileRef, quizVotesText);
+  };
 
   const customBgPath = path.join(workDir, "custom-bg");
   const hasCustomBg = await downloadBackgroundImageIfProvided(config.backgroundImageUrl, customBgPath, signal);
@@ -1054,19 +1185,15 @@ export async function createWorldClockWorkspace(
     ];
 
     backdropFilters.push(
-      // Main Pomodoro countdown studio card
       `drawbox=x=56:y=114:w=1168:h=344:color=${palette.card}@0.94:t=fill`,
       `drawbox=x=56:y=114:w=1168:h=344:color=${palette.border}:t=2`,
       `drawbox=x=56:y=114:w=4:h=344:color=${palette.accent}:t=fill`,
       `drawbox=x=96:y=184:w=1088:h=1:color=${palette.border}:t=fill`,
-      // Quote board card
       `drawbox=x=56:y=476:w=1168:h=158:color=${palette.card}@0.92:t=fill`,
       `drawbox=x=56:y=476:w=1168:h=158:color=${palette.border}:t=2`,
       `drawbox=x=56:y=476:w=1168:h=3:color=${palette.accent}@0.7:t=fill`,
       `drawtext=fontfile=${fonts.sansBold}:textfile=${quoteBoardLabelFile}:fontsize=14:fontcolor=${palette.accent}:x=96:y=496`,
-      // Footer hairline + audio status
-      `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`,
-      `drawtext=fontfile=${fonts.sansRegular}:textfile=${footerLeftFile}:fontsize=15:fontcolor=${palette.muted}:x=56:y=672`
+      `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`
     );
 
     const backdropVfPath = path.join(workDir, "backdrop.vf");
@@ -1090,7 +1217,7 @@ export async function createWorldClockWorkspace(
       signal
     );
 
-    const updateTick = (now: Date = new Date()) => {
+    const updateTick = (now: Date = new Date()): WorldClockTickMeta => {
       const state = computePomodoroState(config, {
         startedAtMs: anchorMs,
         nowMs: now.getTime(),
@@ -1105,6 +1232,10 @@ export async function createWorldClockWorkspace(
       for (let i = 0; i < 3; i++) {
         atomicWriteTextFile(quoteLineFiles[i], state.quoteLines[i] || "");
       }
+      return {
+        screenMode: "pomodoro",
+        pomodoroPhase: state.phase,
+      };
     };
 
     updateTick(new Date());
@@ -1119,6 +1250,7 @@ export async function createWorldClockWorkspace(
       `drawtext=fontfile=${fonts.sansRegular}:textfile=${quoteLineFiles[0]}:reload=1:fontsize=23:fontcolor=${palette.text}:x=96:y=534`,
       `drawtext=fontfile=${fonts.sansRegular}:textfile=${quoteLineFiles[1]}:reload=1:fontsize=23:fontcolor=${palette.text}:x=96:y=568`,
       `drawtext=fontfile=${fonts.sansRegular}:textfile=${quoteLineFiles[2]}:reload=1:fontsize=21:fontcolor=${palette.muted}:x=96:y=602`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${footerLeftFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=56:y=672`,
       `drawtext=fontfile=${fonts.monoRegular}:textfile=${footerStatusFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=672`,
     ];
 
@@ -1130,6 +1262,12 @@ export async function createWorldClockWorkspace(
       backdropPngPath,
       liveFilterScriptPath,
       updateTick,
+      updateConfig: (nextConfig) => {
+        config = nextConfig;
+        updateTick(new Date());
+      },
+      setAudioDisplayLabel,
+      setQuizLeaderboardOverlay,
       cleanup: () => {
         rmSync(workDir, { recursive: true, force: true });
       },
@@ -1139,7 +1277,7 @@ export async function createWorldClockWorkspace(
   if (config.screenMode === "category_cards" || config.screenMode === "quiz") {
     const anchorMs = startedAtMs ?? Date.now();
     const isQuiz = config.screenMode === "quiz";
-    const catConfig = normalizeCategoryConfig(
+    let catConfig = normalizeCategoryConfig(
       config.category,
       isQuiz ? "quiz" : "education"
     );
@@ -1155,28 +1293,35 @@ export async function createWorldClockWorkspace(
       const barFile = path.join(workDir, "quiz-bar.txt");
       const localClockFile = path.join(workDir, "quiz-local-clock.txt");
       const revealFile = path.join(workDir, "quiz-reveal.txt");
+      const quizVotesFile = path.join(workDir, "quiz-votes.txt");
+      const quizLeadersFile = path.join(workDir, "quiz-leaders.txt");
+      quizVotesFileRef = quizVotesFile;
+      quizLeadersFileRef = quizLeadersFile;
 
       backdropFilters.push(
         // Main Question Card
-        `drawbox=x=56:y=110:w=1168:h=188:color=${palette.card}@0.94:t=fill`,
-        `drawbox=x=56:y=110:w=1168:h=188:color=${palette.border}:t=2`,
-        `drawbox=x=56:y=110:w=1168:h=3:color=${palette.accent}@0.8:t=fill`,
-        `drawbox=x=92:y=164:w=1096:h=1:color=${palette.border}:t=fill`,
+        `drawbox=x=56:y=108:w=1168:h=186:color=${palette.card}@0.94:t=fill`,
+        `drawbox=x=56:y=108:w=1168:h=186:color=${palette.border}:t=2`,
+        `drawbox=x=56:y=108:w=1168:h=3:color=${palette.accent}@0.8:t=fill`,
+        `drawbox=x=92:y=160:w=1096:h=1:color=${palette.border}:t=fill`,
         // 2x2 Option Grid Boxes
-        `drawbox=x=56:y=314:w=574:h=96:color=${palette.card}@0.93:t=fill`,
-        `drawbox=x=56:y=314:w=574:h=96:color=${palette.border}:t=2`,
-        `drawbox=x=650:y=314:w=574:h=96:color=${palette.card}@0.93:t=fill`,
-        `drawbox=x=650:y=314:w=574:h=96:color=${palette.border}:t=2`,
-        `drawbox=x=56:y=424:w=574:h=96:color=${palette.card}@0.93:t=fill`,
-        `drawbox=x=56:y=424:w=574:h=96:color=${palette.border}:t=2`,
-        `drawbox=x=650:y=424:w=574:h=96:color=${palette.card}@0.93:t=fill`,
-        `drawbox=x=650:y=424:w=574:h=96:color=${palette.border}:t=2`,
-        // Answer Reveal & Live Chat Prompt Bar
-        `drawbox=x=56:y=536:w=1168:h=96:color=${palette.card}@0.95:t=fill`,
-        `drawbox=x=56:y=536:w=1168:h=96:color=${palette.accent}@0.75:t=2`,
-        // Footer hairline + audio status
-        `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`,
-        `drawtext=fontfile=${fonts.sansRegular}:textfile=${footerLeftFile}:fontsize=15:fontcolor=${palette.muted}:x=56:y=672`
+        `drawbox=x=56:y=306:w=574:h=84:color=${palette.card}@0.93:t=fill`,
+        `drawbox=x=56:y=306:w=574:h=84:color=${palette.border}:t=2`,
+        `drawbox=x=650:y=306:w=574:h=84:color=${palette.card}@0.93:t=fill`,
+        `drawbox=x=650:y=306:w=574:h=84:color=${palette.border}:t=2`,
+        `drawbox=x=56:y=402:w=574:h=84:color=${palette.card}@0.93:t=fill`,
+        `drawbox=x=56:y=402:w=574:h=84:color=${palette.border}:t=2`,
+        `drawbox=x=650:y=402:w=574:h=84:color=${palette.card}@0.93:t=fill`,
+        `drawbox=x=650:y=402:w=574:h=84:color=${palette.border}:t=2`,
+        // Answer Reveal & Timer Progress Bar
+        `drawbox=x=56:y=498:w=1168:h=80:color=${palette.card}@0.95:t=fill`,
+        `drawbox=x=56:y=498:w=1168:h=80:color=${palette.accent}@0.75:t=2`,
+        // Live Chat Votes & Top Leaders Strip
+        `drawbox=x=56:y=588:w=1168:h=54:color=${palette.card}@0.94:t=fill`,
+        `drawbox=x=56:y=588:w=1168:h=54:color=${palette.border}:t=2`,
+        `drawbox=x=56:y=588:w=4:h=54:color=${palette.accent}:t=fill`,
+        // Footer hairline
+        `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`
       );
 
       const backdropVfPath = path.join(workDir, "backdrop.vf");
@@ -1200,7 +1345,7 @@ export async function createWorldClockWorkspace(
         signal
       );
 
-      const updateTick = (now: Date = new Date()) => {
+      const updateTick = (now: Date = new Date()): WorldClockTickMeta => {
         const st = computeCategoryBroadcastState(catConfig, {
           startedAtMs: anchorMs,
           nowMs: now.getTime(),
@@ -1219,32 +1364,45 @@ export async function createWorldClockWorkspace(
         atomicWriteTextFile(barFile, st.progressBarText);
         atomicWriteTextFile(localClockFile, st.localClockLine);
         atomicWriteTextFile(revealFile, st.revealBannerText.slice(0, 102));
+        atomicWriteTextFile(quizVotesFile, quizVotesText);
+        atomicWriteTextFile(quizLeadersFile, quizLeadersText);
         atomicWriteTextFile(footerStatusFile, st.footerStatus);
+
+        const activeCard = catConfig.cards[st.cardIndex];
+        return {
+          screenMode: "quiz",
+          quizCardIndex: st.cardIndex,
+          quizPhase: st.cardPhase,
+          quizCorrectIndex: activeCard?.correctIndex ?? 0,
+        };
       };
 
       updateTick(new Date());
 
       const optCoords = [
-        { x: 86, y: 350 },
-        { x: 680, y: 350 },
-        { x: 86, y: 460 },
-        { x: 680, y: 460 },
+        { x: 86, y: 336 },
+        { x: 680, y: 336 },
+        { x: 86, y: 432 },
+        { x: 680, y: 432 },
       ];
 
       const liveFilters: string[] = [
-        `drawtext=fontfile=${fonts.sansBold}:textfile=${kickerFile}:reload=1:fontsize=17:fontcolor=${palette.accent}:x=92:y=129`,
-        `drawtext=fontfile=${fonts.monoRegular}:textfile=${counterFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=(w-tw)/2:y=130`,
-        `drawtext=fontfile=${fonts.monoBold}:textfile=${phaseFile}:reload=1:fontsize=16:fontcolor=${palette.accent}:x=1192-tw:y=130`,
-        `drawtext=fontfile=${fonts.sansBold}:textfile=${qLine1File}:reload=1:fontsize=29:fontcolor=${palette.text}:x=92:y=184`,
-        `drawtext=fontfile=${fonts.sansBold}:textfile=${qLine2File}:reload=1:fontsize=29:fontcolor=${palette.text}:x=92:y=222`,
-        `drawtext=fontfile=${fonts.sansRegular}:textfile=${hintFile}:reload=1:fontsize=16:fontcolor=${palette.muted}:x=92:y=264`,
+        `drawtext=fontfile=${fonts.sansBold}:textfile=${kickerFile}:reload=1:fontsize=17:fontcolor=${palette.accent}:x=92:y=126`,
+        `drawtext=fontfile=${fonts.monoRegular}:textfile=${counterFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=(w-tw)/2:y=127`,
+        `drawtext=fontfile=${fonts.monoBold}:textfile=${phaseFile}:reload=1:fontsize=16:fontcolor=${palette.accent}:x=1192-tw:y=127`,
+        `drawtext=fontfile=${fonts.sansBold}:textfile=${qLine1File}:reload=1:fontsize=29:fontcolor=${palette.text}:x=92:y=178`,
+        `drawtext=fontfile=${fonts.sansBold}:textfile=${qLine2File}:reload=1:fontsize=29:fontcolor=${palette.text}:x=92:y=216`,
+        `drawtext=fontfile=${fonts.sansRegular}:textfile=${hintFile}:reload=1:fontsize=16:fontcolor=${palette.muted}:x=92:y=258`,
         ...optCoords.map(
           (pos, idx) =>
             `drawtext=fontfile=${fonts.monoBold}:textfile=${optFiles[idx]}:reload=1:fontsize=21:fontcolor=${palette.text}:x=${pos.x}:y=${pos.y}`
         ),
-        `drawtext=fontfile=${fonts.monoRegular}:textfile=${barFile}:reload=1:fontsize=16:fontcolor=${palette.accent}:x=92:y=554`,
-        `drawtext=fontfile=${fonts.monoRegular}:textfile=${localClockFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1192-tw:y=554`,
-        `drawtext=fontfile=${fonts.sansBold}:textfile=${revealFile}:reload=1:fontsize=20:fontcolor=${palette.text}:x=92:y=588`,
+        `drawtext=fontfile=${fonts.monoRegular}:textfile=${barFile}:reload=1:fontsize=15:fontcolor=${palette.accent}:x=88:y=512`,
+        `drawtext=fontfile=${fonts.monoRegular}:textfile=${localClockFile}:reload=1:fontsize=14:fontcolor=${palette.muted}:x=1192-tw:y=512`,
+        `drawtext=fontfile=${fonts.sansBold}:textfile=${revealFile}:reload=1:fontsize=19:fontcolor=${palette.text}:x=88:y=544`,
+        `drawtext=fontfile=${fonts.monoBold}:textfile=${quizVotesFile}:reload=1:fontsize=14:fontcolor=${palette.accent}:x=82:y=596`,
+        `drawtext=fontfile=${fonts.sansBold}:textfile=${quizLeadersFile}:reload=1:fontsize=14:fontcolor=${palette.text}:x=82:y=618`,
+        `drawtext=fontfile=${fonts.sansRegular}:textfile=${footerLeftFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=56:y=672`,
         `drawtext=fontfile=${fonts.monoRegular}:textfile=${footerStatusFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=672`,
       ];
 
@@ -1256,6 +1414,13 @@ export async function createWorldClockWorkspace(
         backdropPngPath,
         liveFilterScriptPath,
         updateTick,
+        updateConfig: (nextConfig) => {
+          config = nextConfig;
+          catConfig = normalizeCategoryConfig(config.category, "quiz");
+          updateTick(new Date());
+        },
+        setAudioDisplayLabel,
+        setQuizLeaderboardOverlay,
         cleanup: () => {
           rmSync(workDir, { recursive: true, force: true });
         },
@@ -1276,18 +1441,14 @@ export async function createWorldClockWorkspace(
     const takeawayFile = path.join(workDir, "cat-takeaway.txt");
 
     backdropFilters.push(
-      // Main Broadcast Content Card
       `drawbox=x=56:y=114:w=1168:h=428:color=${palette.card}@0.94:t=fill`,
       `drawbox=x=56:y=114:w=1168:h=428:color=${palette.border}:t=2`,
       `drawbox=x=56:y=114:w=1168:h=3:color=${palette.accent}@0.8:t=fill`,
       `drawbox=x=96:y=176:w=1088:h=1:color=${palette.border}:t=fill`,
-      // Key Takeaway Strip
       `drawbox=x=56:y=558:w=1168:h=76:color=${palette.card}@0.93:t=fill`,
       `drawbox=x=56:y=558:w=1168:h=76:color=${palette.border}:t=2`,
       `drawbox=x=56:y=558:w=4:h=76:color=${palette.accent}:t=fill`,
-      // Footer hairline + audio status
-      `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`,
-      `drawtext=fontfile=${fonts.sansRegular}:textfile=${footerLeftFile}:fontsize=15:fontcolor=${palette.muted}:x=56:y=672`
+      `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`
     );
 
     const backdropVfPath = path.join(workDir, "backdrop.vf");
@@ -1311,7 +1472,7 @@ export async function createWorldClockWorkspace(
       signal
     );
 
-    const updateTick = (now: Date = new Date()) => {
+    const updateTick = (now: Date = new Date()): WorldClockTickMeta => {
       const st = computeCategoryBroadcastState(catConfig, {
         startedAtMs: anchorMs,
         nowMs: now.getTime(),
@@ -1330,6 +1491,11 @@ export async function createWorldClockWorkspace(
       atomicWriteTextFile(localClockFile, st.localClockLine);
       atomicWriteTextFile(takeawayFile, st.revealBannerText.slice(0, 102));
       atomicWriteTextFile(footerStatusFile, st.footerStatus);
+      return {
+        screenMode: "category_cards",
+        quizCardIndex: st.cardIndex,
+        quizPhase: st.cardPhase,
+      };
     };
 
     updateTick(new Date());
@@ -1346,6 +1512,7 @@ export async function createWorldClockWorkspace(
       `drawtext=fontfile=${fonts.monoRegular}:textfile=${barFile}:reload=1:fontsize=19:fontcolor=${palette.accent}:x=96:y=492`,
       `drawtext=fontfile=${fonts.monoRegular}:textfile=${localClockFile}:reload=1:fontsize=16:fontcolor=${palette.muted}:x=1184-tw:y=495`,
       `drawtext=fontfile=${fonts.sansBold}:textfile=${takeawayFile}:reload=1:fontsize=19:fontcolor=${palette.text}:x=88:y=586`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${footerLeftFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=56:y=672`,
       `drawtext=fontfile=${fonts.monoRegular}:textfile=${footerStatusFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=672`,
     ];
 
@@ -1357,6 +1524,13 @@ export async function createWorldClockWorkspace(
       backdropPngPath,
       liveFilterScriptPath,
       updateTick,
+      updateConfig: (nextConfig) => {
+        config = nextConfig;
+        catConfig = normalizeCategoryConfig(config.category, "education");
+        updateTick(new Date());
+      },
+      setAudioDisplayLabel,
+      setQuizLeaderboardOverlay,
       cleanup: () => {
         rmSync(workDir, { recursive: true, force: true });
       },
@@ -1368,7 +1542,6 @@ export async function createWorldClockWorkspace(
   const secondaryCities = config.cities.slice(1, 7);
   const slots = computeSecondaryCardSlots(secondaryCities.length);
 
-  // Dynamic text files (updated atomically every 1s)
   const heroTimeFile = path.join(workDir, "hero-time.txt");
   const heroDateFile = path.join(workDir, "hero-date.txt");
   const utcTimeFile = path.join(workDir, "utc-time.txt");
@@ -1376,7 +1549,6 @@ export async function createWorldClockWorkspace(
   const secondaryTimeFiles = secondaryCities.map((_, idx) => path.join(workDir, `city-${idx}-time.txt`));
   const secondaryDateFiles = secondaryCities.map((_, idx) => path.join(workDir, `city-${idx}-date.txt`));
 
-  // Static label files written once (eliminates FFmpeg drawtext escaping hazards)
   const heroLabelFile = path.join(workDir, "label-hero.txt");
   const utcLabelFile = path.join(workDir, "label-utc.txt");
   writeFileSync(heroLabelFile, `${heroCity.label.toUpperCase()}  ·  ${heroCity.timeZone.toUpperCase()}`, "utf8");
@@ -1389,17 +1561,14 @@ export async function createWorldClockWorkspace(
   });
 
   backdropFilters.push(
-    // Hero featured city card
     `drawbox=x=56:y=114:w=1168:h=226:color=${palette.card}@0.94:t=fill`,
     `drawbox=x=56:y=114:w=1168:h=226:color=${palette.border}:t=2`,
     `drawbox=x=56:y=114:w=4:h=226:color=${palette.accent}:t=fill`,
     `drawtext=fontfile=${fonts.sansBold}:textfile=${heroLabelFile}:fontsize=17:fontcolor=${palette.accent}:x=94:y=142`,
-    // Vertical separator inside Hero card before UTC panel
     `drawbox=x=832:y=146:w=1:h=162:color=${palette.border}:t=fill`,
     `drawtext=fontfile=${fonts.sansBold}:textfile=${utcLabelFile}:fontsize=13:fontcolor=${palette.muted}:x=864:y=148`
   );
 
-  // Secondary city cards
   for (let i = 0; i < slots.length; i++) {
     const s = slots[i];
     backdropFilters.push(
@@ -1410,10 +1579,8 @@ export async function createWorldClockWorkspace(
     );
   }
 
-  // Footer hairline + audio status
   backdropFilters.push(
-    `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`,
-    `drawtext=fontfile=${fonts.sansRegular}:textfile=${footerLeftFile}:fontsize=15:fontcolor=${palette.muted}:x=56:y=672`
+    `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`
   );
 
   const backdropVfPath = path.join(workDir, "backdrop.vf");
@@ -1437,8 +1604,7 @@ export async function createWorldClockWorkspace(
     signal
   );
 
-  // Live dynamic drawtext filtergraph with reload=1
-  const updateTick = (now: Date = new Date()) => {
+  const updateTick = (now: Date = new Date()): WorldClockTickMeta => {
     const formatted = formatWorldClockLines(config, now);
     atomicWriteTextFile(heroTimeFile, formatted.heroTime);
     atomicWriteTextFile(heroDateFile, formatted.heroDate);
@@ -1451,9 +1617,9 @@ export async function createWorldClockWorkspace(
       atomicWriteTextFile(secondaryTimeFiles[i], line.timeText);
       atomicWriteTextFile(secondaryDateFiles[i], line.dateLine);
     }
+    return { screenMode: "world_clock" };
   };
 
-  // Seed initial tick synchronously before FFmpeg opens textfiles
   updateTick(new Date());
 
   const liveFilters: string[] = [
@@ -1461,6 +1627,7 @@ export async function createWorldClockWorkspace(
     `drawtext=fontfile=${fonts.sansRegular}:textfile=${heroDateFile}:reload=1:fontsize=22:fontcolor=${palette.muted}:x=94:y=288`,
     `drawtext=fontfile=${fonts.monoBold}:textfile=${utcTimeFile}:reload=1:fontsize=34:fontcolor=${palette.accent}:x=864:y=194`,
     `drawtext=fontfile=${fonts.sansRegular}:textfile=${utcDateFile}:reload=1:fontsize=18:fontcolor=${palette.muted}:x=864:y=248`,
+    `drawtext=fontfile=${fonts.sansRegular}:textfile=${footerLeftFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=56:y=672`,
     `drawtext=fontfile=${fonts.monoRegular}:textfile=${footerStatusFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=672`,
   ];
 
@@ -1484,6 +1651,12 @@ export async function createWorldClockWorkspace(
     backdropPngPath,
     liveFilterScriptPath,
     updateTick,
+    updateConfig: (nextConfig) => {
+      config = nextConfig;
+      updateTick(new Date());
+    },
+    setAudioDisplayLabel,
+    setQuizLeaderboardOverlay,
     cleanup: () => {
       rmSync(workDir, { recursive: true, force: true });
     },
@@ -1682,4 +1855,76 @@ export async function prepareWorldClockAudioSource(
     httpProxy: resolved.httpProxy,
     audioHeaders: resolved.audioHeaders,
   };
+}
+
+export function shouldUseAudioPcmRelay(config: WorldClockConfig): boolean {
+  if (config.enableChimes) return true;
+  if (config.audioMode === "url" && config.audioPlaylist.length > 1) return true;
+  return false;
+}
+
+export function buildAudioRelayTracksForConfig(
+  config: WorldClockConfig,
+  workDir: string
+): AudioRelayTrack[] {
+  const ambientLabel =
+    WORLD_CLOCK_AMBIENT_PRESETS.find((p) => p.id === config.ambientPreset)?.label ??
+    "Built-in Ambient Soundscape";
+  const ambientFilter = buildAmbientAudioFilter(config.ambientPreset);
+
+  if (config.audioMode === "ambient" || config.audioPlaylist.length === 0) {
+    return [
+      {
+        id: "ambient",
+        label: ambientLabel,
+        resolveInput: async () => ({
+          kind: "lavfi",
+          input: ambientFilter,
+          loopInput: true,
+        }),
+      },
+    ];
+  }
+
+  return config.audioPlaylist.map((track, idx) => {
+    const singleTrackConfig: WorldClockConfig = {
+      ...config,
+      audioMode: "url",
+      audioUrl: track.url,
+      audioTitle: track.title,
+      audioPlaylist: [track],
+    };
+    const trackDir = path.join(workDir, `track-${idx}`);
+    return {
+      id: track.id,
+      label: track.title || `Track ${idx + 1}`,
+      resolveInput: async (sig) => {
+        mkdirSync(trackDir, { recursive: true });
+        const prepared = await prepareWorldClockAudioSource(singleTrackConfig, trackDir, sig);
+        if (prepared.kind === "file") {
+          return {
+            kind: "file",
+            input: prepared.filePath,
+            loopInput: config.audioPlaylist.length === 1,
+            cleanup: () => rmSync(trackDir, { recursive: true, force: true }),
+          };
+        }
+        if (prepared.kind === "url") {
+          return {
+            kind: "url",
+            input: prepared.url,
+            httpProxy: prepared.httpProxy,
+            audioHeaders: prepared.audioHeaders,
+            loopInput: config.audioPlaylist.length === 1 && prepared.loopAudio,
+            cleanup: () => rmSync(trackDir, { recursive: true, force: true }),
+          };
+        }
+        return {
+          kind: "lavfi",
+          input: ambientFilter,
+          loopInput: true,
+        };
+      },
+    };
+  });
 }

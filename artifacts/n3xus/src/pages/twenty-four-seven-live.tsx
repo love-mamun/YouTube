@@ -54,6 +54,9 @@ import {
   Wand2,
   Pencil,
   Check,
+  Trophy,
+  Bell,
+  ListMusic,
 } from "lucide-react";
 import {
   AuthLoadingState,
@@ -95,6 +98,29 @@ interface PomodoroConfig {
   localCityLabel: string;
 }
 
+interface WorldClockAudioTrack {
+  id: string;
+  url: string;
+  title: string | null;
+}
+
+interface ChatQuizConfig {
+  enabled: boolean;
+  announceWinnersInChat: boolean;
+  pointsPerCorrect: number;
+  streakBonus: number;
+}
+
+interface AiAutoRefreshConfig {
+  enabled: boolean;
+  intervalHours: number;
+  provider: "gemini" | "nvidia";
+  language: string;
+  lastRefreshedAt: string | null;
+  refreshCount: number;
+  lastError: string | null;
+}
+
 interface WorldClockConfig {
   screenMode?: WorldClockScreenMode;
   theme: WorldClockTheme;
@@ -106,10 +132,14 @@ interface WorldClockConfig {
   audioMode: WorldClockAudioMode;
   audioUrl: string | null;
   audioTitle: string | null;
+  audioPlaylist?: WorldClockAudioTrack[];
+  enableChimes?: boolean;
   ambientPreset: WorldClockAmbientPreset;
   backgroundImageUrl: string | null;
   pomodoro?: PomodoroConfig;
   category?: LiveCategoryConfig;
+  chatQuiz?: ChatQuizConfig;
+  autoRefresh?: AiAutoRefreshConfig;
 }
 
 interface YouTubeChannelItem {
@@ -169,6 +199,27 @@ interface LiveChatMessageItem {
   publishedAt: string | null;
 }
 
+interface QuizPlayerScore {
+  playerKey: string;
+  displayName: string;
+  score: number;
+  correctCount: number;
+  streak: number;
+  lastAnsweredAt: string;
+}
+
+interface QuizLeaderboardSnapshot {
+  broadcastId: number;
+  enabled: boolean;
+  currentRoundIndex: number;
+  currentPhase: "think" | "reveal" | "idle";
+  optionCounts: [number, number, number, number];
+  totalVotesThisRound: number;
+  topPlayers: QuizPlayerScore[];
+  totalPlayers: number;
+  lastRoundWinnerShoutout: string | null;
+}
+
 interface LiveMonitorSnapshot {
   broadcastId: number;
   youtubeBroadcastId: string | null;
@@ -180,6 +231,7 @@ interface LiveMonitorSnapshot {
   chatMessages: LiveChatMessageItem[];
   chatSupported: boolean;
   note: string | null;
+  quizLeaderboard?: QuizLeaderboardSnapshot | null;
 }
 
 const THEME_STYLES: Record<
@@ -548,11 +600,13 @@ export default function TwentyFourSevenLive() {
   const [customCityTz, setCustomCityTz] = useState("Asia/Karachi");
   const [cityInputError, setCityInputError] = useState<string | null>(null);
 
-  // Audio state
+  // Audio, playlist & chimes state
   const [audioMode, setAudioMode] = useState<WorldClockAudioMode>("ambient");
   const [ambientPreset, setAmbientPreset] = useState<WorldClockAmbientPreset>("warm_drone");
   const [audioUrl, setAudioUrl] = useState("");
   const [audioTitle, setAudioTitle] = useState("");
+  const [audioPlaylist, setAudioPlaylist] = useState<WorldClockAudioTrack[]>([]);
+  const [enableChimes, setEnableChimes] = useState(true);
   const [probingAudio, setProbingAudio] = useState(false);
   const [audioProbeInfo, setAudioProbeInfo] = useState<{
     title: string;
@@ -562,6 +616,12 @@ export default function TwentyFourSevenLive() {
     isLive: boolean;
   } | null>(null);
   const [audioProbeError, setAudioProbeError] = useState<string | null>(null);
+
+  // Interactive Chat Quiz & Scheduled AI Auto-Refresh state
+  const [chatQuizEnabled, setChatQuizEnabled] = useState(true);
+  const [chatQuizAnnounce, setChatQuizAnnounce] = useState(false);
+  const [autoRefreshEnabled, setAutoRefreshEnabled] = useState(false);
+  const [autoRefreshIntervalHours, setAutoRefreshIntervalHours] = useState<2 | 4 | 6 | 12 | 24>(6);
 
   // In-browser Web Audio preview
   const [previewPlaying, setPreviewPlaying] = useState(false);
@@ -588,6 +648,7 @@ export default function TwentyFourSevenLive() {
   const [monitorError, setMonitorError] = useState<Record<number, string>>({});
   const [chatDrafts, setChatDrafts] = useState<Record<number, string>>({});
   const [chatSending, setChatSending] = useState<Record<number, boolean>>({});
+  const [quizResetBusy, setQuizResetBusy] = useState<Record<number, boolean>>({});
 
   // Live 1-second clock & stage preview ticks
   useEffect(() => {
@@ -818,9 +879,43 @@ export default function TwentyFourSevenLive() {
     return () => clearInterval(timer);
   }, [authed, locked, broadcasts, loadWorkspace]);
 
-  const handleProbeAudio = async () => {
-    if (!audioUrl.trim()) {
+  const playTestChimePreview = () => {
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      const notes = screenMode === "quiz" ? [523.25, 659.25, 783.99] : [659.25, 880.0];
+      notes.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        const startAt = ctx.currentTime + idx * 0.14;
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(freq, startAt);
+        gain.gain.setValueAtTime(0.0001, startAt);
+        gain.gain.linearRampToValueAtTime(0.18, startAt + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, startAt + 0.65);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(startAt);
+        osc.stop(startAt + 0.7);
+      });
+      setTimeout(() => {
+        void ctx.close().catch(() => {});
+      }, 1500);
+    } catch {
+      /* ignore browser audio restrictions */
+    }
+  };
+
+  const handleProbeAudio = async (addToQueue = false) => {
+    const trimmedUrl = audioUrl.trim();
+    if (!trimmedUrl) {
       setAudioProbeError("Paste a YouTube or direct audio URL first.");
+      return;
+    }
+    if (addToQueue && audioPlaylist.length >= 12) {
+      setAudioProbeError("Maximum 12 tracks allowed in the 24/7 audio playlist.");
       return;
     }
     setProbingAudio(true);
@@ -830,7 +925,7 @@ export default function TwentyFourSevenLive() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
-        body: JSON.stringify({ url: audioUrl.trim() }),
+        body: JSON.stringify({ url: trimmedUrl }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -838,7 +933,19 @@ export default function TwentyFourSevenLive() {
         setAudioProbeInfo(null);
       } else {
         setAudioProbeInfo(data);
-        if (data.title && !audioTitle.trim()) {
+        const resolvedTitle = audioTitle.trim() || data.title || "Audio Track";
+        if (addToQueue) {
+          setAudioPlaylist((prev) => [
+            ...prev.slice(0, 11),
+            {
+              id: `trk-${Date.now().toString(36)}-${prev.length + 1}`,
+              url: trimmedUrl,
+              title: resolvedTitle.slice(0, 120),
+            },
+          ]);
+          setAudioUrl("");
+          setAudioTitle("");
+        } else if (data.title && !audioTitle.trim()) {
           setAudioTitle(data.title);
         }
       }
@@ -847,6 +954,46 @@ export default function TwentyFourSevenLive() {
     } finally {
       setProbingAudio(false);
     }
+  };
+
+  const handleAddTrackDirect = () => {
+    const trimmedUrl = audioUrl.trim();
+    if (!trimmedUrl) {
+      setAudioProbeError("Paste a YouTube or direct audio URL first.");
+      return;
+    }
+    if (audioPlaylist.length >= 12) {
+      setAudioProbeError("Maximum 12 tracks allowed in the 24/7 audio playlist.");
+      return;
+    }
+    setAudioProbeError(null);
+    const label = audioTitle.trim() || audioProbeInfo?.title || trimmedUrl;
+    setAudioPlaylist((prev) => [
+      ...prev,
+      {
+        id: `trk-${Date.now().toString(36)}-${prev.length + 1}`,
+        url: trimmedUrl,
+        title: label.slice(0, 120),
+      },
+    ]);
+    setAudioUrl("");
+    setAudioTitle("");
+    setAudioProbeInfo(null);
+  };
+
+  const moveAudioTrack = (idx: number, dir: -1 | 1) => {
+    const next = idx + dir;
+    if (next < 0 || next >= audioPlaylist.length) return;
+    setAudioPlaylist((prev) => {
+      const copy = [...prev];
+      const [item] = copy.splice(idx, 1);
+      copy.splice(next, 0, item);
+      return copy;
+    });
+  };
+
+  const removeAudioTrack = (idx: number) => {
+    setAudioPlaylist((prev) => prev.filter((_, i) => i !== idx));
   };
 
   const addCity = (city: WorldClockCity) => {
@@ -956,8 +1103,26 @@ export default function TwentyFourSevenLive() {
       setFormError("Broadcast title is required.");
       return;
     }
-    if (audioMode === "url" && !audioUrl.trim()) {
-      setFormError("Paste an audio or YouTube URL, or switch Audio Source to Built-in Ambient.");
+    const effectiveUrlTracks: WorldClockAudioTrack[] =
+      audioMode === "url"
+        ? audioUrl.trim()
+          ? [
+              ...audioPlaylist,
+              ...(audioPlaylist.some((t) => t.url === audioUrl.trim())
+                ? []
+                : [
+                    {
+                      id: `trk-primary-${Date.now().toString(36)}`,
+                      url: audioUrl.trim(),
+                      title: (audioTitle.trim() || audioProbeInfo?.title || "").slice(0, 120) || null,
+                    },
+                  ]),
+            ].slice(0, 12)
+          : audioPlaylist
+        : [];
+
+    if (audioMode === "url" && effectiveUrlTracks.length === 0) {
+      setFormError("Add at least one audio or YouTube URL, or switch Audio Source to Built-in Ambient.");
       return;
     }
     if (
@@ -974,10 +1139,12 @@ export default function TwentyFourSevenLive() {
         screenMode === "pomodoro"
           ? "24/7 Pomodoro Focus Study Timer, rotating motivational quotes & continuous ambient audio."
           : screenMode === "quiz"
-            ? "24/7 Live Quiz Arena featuring timed MCQs, IQ challenges, answer reveals & continuous ambient audio."
+            ? "24/7 Live Quiz Arena featuring timed MCQs, live chat A/B/C/D leaderboard & ambient audio."
             : screenMode === "category_cards"
               ? `24/7 ${activeCategoryPreset?.name || "Automated"} Live Studio featuring continuous curated & AI cards with ambient audio.`
               : "24/7 World Time Multi-City Clock & Date live broadcast with continuous ambient audio.";
+
+      const primaryTrack = effectiveUrlTracks[0] ?? null;
 
       const res = await fetch(`${BASE}/api/live/broadcasts`, {
         method: "POST",
@@ -1014,8 +1181,10 @@ export default function TwentyFourSevenLive() {
             showSeconds,
             cities,
             audioMode,
-            audioUrl: audioMode === "url" ? audioUrl.trim() : null,
-            audioTitle: audioMode === "url" ? audioTitle.trim() || audioProbeInfo?.title || null : null,
+            audioUrl: primaryTrack ? primaryTrack.url : null,
+            audioTitle: primaryTrack ? primaryTrack.title : null,
+            audioPlaylist: effectiveUrlTracks,
+            enableChimes,
             ambientPreset,
             backgroundImageUrl: backgroundImageUrl.trim() || null,
             pomodoro: {
@@ -1045,6 +1214,22 @@ export default function TwentyFourSevenLive() {
                       : "Asia/Dhaka",
                     localCityLabel: categoryLocalCityLabel.trim() || "Dhaka",
                     cards: activeCategoryCards,
+                  },
+                  autoRefresh: {
+                    enabled: autoRefreshEnabled,
+                    intervalHours: autoRefreshIntervalHours,
+                    provider: categoryGeneratorProvider,
+                    language: categoryGeneratorLang.trim() || "English",
+                  },
+                }
+              : {}),
+            ...(screenMode === "quiz"
+              ? {
+                  chatQuiz: {
+                    enabled: chatQuizEnabled,
+                    announceWinnersInChat: chatQuizAnnounce,
+                    pointsPerCorrect: 10,
+                    streakBonus: 5,
                   },
                 }
               : {}),
@@ -1202,7 +1387,9 @@ export default function TwentyFourSevenLive() {
   const activeAudioLabel =
     audioMode === "ambient"
       ? AMBIENT_PRESETS.find((p) => p.id === ambientPreset)?.label ?? "Warm Analog Drone"
-      : audioTitle.trim() || audioProbeInfo?.title || audioUrl.trim() || "Paste Audio URL";
+      : audioPlaylist.length > 0
+        ? `${audioPlaylist[0].title || audioPlaylist[0].url}${audioPlaylist.length > 1 ? ` (+${audioPlaylist.length - 1} more)` : ""}`
+        : audioTitle.trim() || audioProbeInfo?.title || audioUrl.trim() || "Paste Audio URL";
 
   const parsedPomoQuotes = pomoQuotesText
     .split(/\r?\n/)
@@ -1647,6 +1834,24 @@ export default function TwentyFourSevenLive() {
                         {categoryPreviewState.revealBannerText}
                       </div>
                     </div>
+
+                    {/* Chat Votes & Leaderboard Stage Preview Bar */}
+                    {chatQuizEnabled && (
+                      <div
+                        className="relative z-10 rounded-md border px-3 py-1.5 mt-1 flex items-center justify-between gap-2 text-[9px] sm:text-[10px] font-mono tabular-nums"
+                        style={{
+                          backgroundColor: `${palette.card}EA`,
+                          borderColor: palette.border,
+                        }}
+                      >
+                        <span className="font-bold truncate" style={{ color: palette.accent }}>
+                          CHAT VOTES · A 0 · B 0 · C 0 · D 0
+                        </span>
+                        <span className="truncate" style={{ color: palette.muted }}>
+                          LEADERS: Top YouTube chat scorers appear here live
+                        </span>
+                      </div>
+                    )}
                   </>
                 ) : screenMode === "category_cards" ? (
                   <>
@@ -2130,6 +2335,16 @@ export default function TwentyFourSevenLive() {
                       </Button>
                     </div>
 
+                    {!aiStatus.geminiConfigured && !aiStatus.nvidiaConfigured && (
+                      <p className="text-xs text-muted-foreground">
+                        Curated starter decks work offline anytime. To generate fresh AI decks, add your Gemini or NVIDIA key in{" "}
+                        <Link href="/settings#section-credentials" className="text-primary underline hover:opacity-90">
+                          Settings → API Keys &amp; Secrets
+                        </Link>
+                        .
+                      </p>
+                    )}
+
                     {generatorError && (
                       <p className="text-xs text-destructive">{generatorError}</p>
                     )}
@@ -2211,6 +2426,63 @@ export default function TwentyFourSevenLive() {
                       onCheckedChange={setCategoryShowLocalClock}
                     />
                   </label>
+
+                  {/* Scheduled AI Auto-Refresh & Interactive Chat Quiz */}
+                  <div className="space-y-3 pt-2 border-t border-border/60">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <label className="flex items-center gap-2.5 text-xs text-foreground cursor-pointer">
+                        <Switch
+                          checked={autoRefreshEnabled}
+                          onCheckedChange={setAutoRefreshEnabled}
+                        />
+                        <span>Auto-refresh fresh AI deck on schedule (zero stream drop)</span>
+                      </label>
+                      {autoRefreshEnabled && (
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-[11px] text-muted-foreground">Every</span>
+                          <select
+                            value={autoRefreshIntervalHours}
+                            onChange={(e) =>
+                              setAutoRefreshIntervalHours(
+                                Number(e.target.value) as 2 | 4 | 6 | 12 | 24
+                              )
+                            }
+                            aria-label="AI refresh interval hours"
+                            className="h-8 rounded-md border border-input bg-background px-2 text-xs font-mono text-foreground"
+                          >
+                            <option value={2}>2h</option>
+                            <option value={4}>4h</option>
+                            <option value={6}>6h</option>
+                            <option value={12}>12h</option>
+                            <option value={24}>24h</option>
+                          </select>
+                        </div>
+                      )}
+                    </div>
+
+                    {screenMode === "quiz" && (
+                      <div className="space-y-2.5 pt-2 border-t border-border/50">
+                        <label className="flex items-center justify-between gap-3 text-xs text-foreground cursor-pointer">
+                          <span>
+                            Interactive YouTube Live Chat A / B / C / D voting &amp; on-screen leaderboard
+                          </span>
+                          <Switch
+                            checked={chatQuizEnabled}
+                            onCheckedChange={setChatQuizEnabled}
+                          />
+                        </label>
+                        {chatQuizEnabled && (
+                          <label className="flex items-center justify-between gap-3 text-xs text-muted-foreground cursor-pointer">
+                            <span>Auto-post round results &amp; top scorer shoutout in YouTube chat</span>
+                            <Switch
+                              checked={chatQuizAnnounce}
+                              onCheckedChange={setChatQuizAnnounce}
+                            />
+                          </label>
+                        )}
+                      </div>
+                    )}
+                  </div>
 
                   {/* Broadcast Deck Editor */}
                   <div className="space-y-2.5 pt-2 border-t border-border/60">
@@ -2808,7 +3080,7 @@ export default function TwentyFourSevenLive() {
                       <Button
                         type="button"
                         variant="outline"
-                        onClick={handleProbeAudio}
+                        onClick={() => void handleProbeAudio(false)}
                         disabled={probingAudio}
                         className="shrink-0"
                       >
@@ -2847,20 +3119,108 @@ export default function TwentyFourSevenLive() {
                     <Label htmlFor="wc-audio-title" className="text-xs text-muted-foreground">
                       Display Track Label (shown on broadcast footer)
                     </Label>
-                    <Input
-                      id="wc-audio-title"
-                      value={audioTitle}
-                      onChange={(e) => setAudioTitle(e.target.value)}
-                      maxLength={120}
-                      placeholder="Lo-Fi Midnight Rain Mix"
-                    />
+                    <div className="flex gap-2">
+                      <Input
+                        id="wc-audio-title"
+                        value={audioTitle}
+                        onChange={(e) => setAudioTitle(e.target.value)}
+                        maxLength={120}
+                        placeholder="Lo-Fi Midnight Rain Mix"
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={handleAddTrackDirect}
+                        disabled={!audioUrl.trim() || audioPlaylist.length >= 12}
+                        className="shrink-0 whitespace-nowrap"
+                        title="Add URL track to continuous looping playlist"
+                      >
+                        <Plus className="w-3.5 h-3.5 mr-1" />
+                        Add Track
+                      </Button>
+                    </div>
                   </div>
 
+                  {audioPlaylist.length > 0 && (
+                    <div className="space-y-2 pt-1">
+                      <div className="flex items-center justify-between text-xs text-muted-foreground">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-foreground">
+                          <ListMusic className="w-3.5 h-3.5 text-primary" />
+                          Audio Playlist Queue
+                        </span>
+                        <span className="font-mono tabular-nums">{audioPlaylist.length}/12</span>
+                      </div>
+                      <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                        {audioPlaylist.map((trk, idx) => (
+                          <div
+                            key={trk.id}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border border-border bg-muted/25 text-xs"
+                          >
+                            <div className="min-w-0 flex items-center gap-2">
+                              <span className="font-mono text-muted-foreground tabular-nums shrink-0">
+                                #{idx + 1}
+                              </span>
+                              <span className="truncate font-medium text-foreground">
+                                {trk.title || trk.url}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-0.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() => moveAudioTrack(idx, -1)}
+                                className="p-1 rounded text-muted-foreground hover:text-foreground disabled:opacity-30"
+                                aria-label="Move track up"
+                              >
+                                <ArrowUp className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === audioPlaylist.length - 1}
+                                onClick={() => moveAudioTrack(idx, 1)}
+                                className="p-1 rounded text-muted-foreground hover:text-foreground disabled:opacity-30"
+                                aria-label="Move track down"
+                              >
+                                <ArrowDown className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => removeAudioTrack(idx)}
+                                className="p-1 rounded text-muted-foreground hover:text-destructive"
+                                aria-label="Remove track"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   <p className="text-xs text-muted-foreground leading-relaxed">
-                    YouTube links resolve audio-only (skipping heavy video streams). Short/medium tracks cache up to 28 MB for infinite zero-drop looping; radio streams auto-reconnect cleanly.
+                    Queue up to 12 tracks or paste a single URL. Tracks transition smoothly through the continuous PCM relay without dropping YouTube RTMP.
                   </p>
                 </div>
               )}
+
+              {/* Transition Chimes Toggle & Browser Test */}
+              <div className="pt-3 border-t border-border/70 flex flex-wrap items-center justify-between gap-2">
+                <label className="flex items-center gap-2.5 text-xs text-muted-foreground cursor-pointer">
+                  <Switch checked={enableChimes} onCheckedChange={setEnableChimes} />
+                  <span>Play subtle transition chimes (Pomodoro &amp; Quiz reveal)</span>
+                </label>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={playTestChimePreview}
+                  className="h-7 text-xs whitespace-nowrap"
+                >
+                  <Bell className="w-3 h-3 mr-1.5 text-primary" />
+                  Test Chime
+                </Button>
+              </div>
             </Card>
 
             {/* Launch Broadcast Card */}
@@ -3118,7 +3478,12 @@ export default function TwentyFourSevenLive() {
                               {wc.audioMode === "ambient"
                                 ? AMBIENT_PRESETS.find((p) => p.id === wc.ambientPreset)?.label ??
                                   wc.ambientPreset
-                                : wc.audioTitle || wc.audioUrl}
+                                : (wc.audioPlaylist?.length ?? 0) > 1
+                                  ? `${wc.audioPlaylist!.length}-track Playlist (${wc.audioTitle || wc.audioPlaylist![0]?.title || "Queue"})`
+                                  : wc.audioTitle || wc.audioUrl}
+                              {wc.autoRefresh?.enabled
+                                ? ` · AI Auto-Refresh ${wc.autoRefresh.intervalHours}h${wc.autoRefresh.refreshCount > 0 ? ` (${wc.autoRefresh.refreshCount}x)` : ""}`
+                                : ""}
                             </p>
                           )}
 
@@ -3273,6 +3638,29 @@ export default function TwentyFourSevenLive() {
                           Thumbnail
                         </Button>
 
+                        {(wc?.screenMode === "category_cards" || wc?.screenMode === "quiz") && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={Boolean(busy)}
+                            onClick={() =>
+                              void runRowAction(
+                                b.id,
+                                "refreshDeck",
+                                `/api/live/broadcasts/${b.id}/refresh-deck`
+                              )
+                            }
+                            title="Generate a fresh non-repeating AI deck and hot-swap live cards without stopping FFmpeg"
+                          >
+                            {busy === "refreshDeck" ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />
+                            ) : (
+                              <Wand2 className="w-3.5 h-3.5 mr-1.5" />
+                            )}
+                            Refresh AI Deck
+                          </Button>
+                        )}
+
                         <Button
                           size="sm"
                           variant="outline"
@@ -3353,6 +3741,113 @@ export default function TwentyFourSevenLive() {
                         )}
                         {mon?.note && (
                           <p className="text-xs text-muted-foreground">{mon.note}</p>
+                        )}
+
+                        {/* Interactive Chat Quiz Round Votes & Leaderboard */}
+                        {mon?.quizLeaderboard && (
+                          <div className="rounded-md border border-border bg-muted/20 p-3.5 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 text-xs font-medium text-foreground">
+                                <Trophy className="w-3.5 h-3.5 text-primary" />
+                                <span>Live Chat Quiz Leaderboard</span>
+                                <span className="font-mono text-muted-foreground tabular-nums">
+                                  · Q#{mon.quizLeaderboard.currentRoundIndex + 1} ·{" "}
+                                  {mon.quizLeaderboard.currentPhase.toUpperCase()} ·{" "}
+                                  {mon.quizLeaderboard.totalVotesThisRound} votes
+                                </span>
+                              </div>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-7 text-xs"
+                                disabled={Boolean(quizResetBusy[b.id])}
+                                onClick={async () => {
+                                  setQuizResetBusy((prev) => ({ ...prev, [b.id]: true }));
+                                  try {
+                                    const r = await fetch(`${BASE}/api/live/broadcasts/${b.id}/quiz-reset`, {
+                                      method: "POST",
+                                      credentials: "include",
+                                    });
+                                    if (r.ok) {
+                                      await fetchMonitorSnapshot(b.id);
+                                    }
+                                  } finally {
+                                    setQuizResetBusy((prev) => ({ ...prev, [b.id]: false }));
+                                  }
+                                }}
+                              >
+                                <RotateCcw className="w-3 h-3 mr-1" />
+                                Reset Scores
+                              </Button>
+                            </div>
+
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                              {(["A", "B", "C", "D"] as const).map((ltr, oIdx) => {
+                                const count = mon.quizLeaderboard?.optionCounts[oIdx] ?? 0;
+                                const total = Math.max(1, mon.quizLeaderboard?.totalVotesThisRound ?? 0);
+                                const pct =
+                                  (mon.quizLeaderboard?.totalVotesThisRound ?? 0) > 0
+                                    ? Math.round((count / total) * 100)
+                                    : 0;
+                                return (
+                                  <div
+                                    key={ltr}
+                                    className="rounded border border-border bg-background/60 px-2.5 py-1.5 space-y-1 text-xs font-mono tabular-nums"
+                                  >
+                                    <div className="flex items-center justify-between">
+                                      <span className="font-bold text-primary">Option {ltr}</span>
+                                      <span className="text-foreground">
+                                        {count} ({pct}%)
+                                      </span>
+                                    </div>
+                                    <div className="h-1.5 w-full rounded-sm bg-muted overflow-hidden">
+                                      <div
+                                        className="h-full bg-primary transition-all duration-300"
+                                        style={{ width: `${pct}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+
+                            {mon.quizLeaderboard.topPlayers.length > 0 ? (
+                              <div className="overflow-x-auto">
+                                <table className="w-full text-xs">
+                                  <thead>
+                                    <tr className="border-b border-border text-left text-muted-foreground font-mono">
+                                      <th className="py-1 pr-2">#</th>
+                                      <th className="py-1 pr-2">Viewer</th>
+                                      <th className="py-1 pr-2 text-right">Streak</th>
+                                      <th className="py-1 text-right">Score</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-border/50">
+                                    {mon.quizLeaderboard.topPlayers.map((player, rankIdx) => (
+                                      <tr key={player.playerKey}>
+                                        <td className="py-1.5 pr-2 font-mono text-muted-foreground tabular-nums">
+                                          #{rankIdx + 1}
+                                        </td>
+                                        <td className="py-1.5 pr-2 font-medium text-foreground truncate max-w-[180px]">
+                                          {player.displayName}
+                                        </td>
+                                        <td className="py-1.5 pr-2 text-right font-mono text-muted-foreground tabular-nums">
+                                          {player.streak > 0 ? `${player.streak}x` : "—"}
+                                        </td>
+                                        <td className="py-1.5 text-right font-mono font-semibold text-primary tabular-nums">
+                                          {player.score} pts
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            ) : (
+                              <p className="text-xs text-muted-foreground">
+                                Waiting for viewers to type A, B, C, or D in YouTube Live Chat...
+                              </p>
+                            )}
+                          </div>
                         )}
 
                         {mon && mon.chatMessages.length > 0 && (

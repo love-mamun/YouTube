@@ -528,10 +528,11 @@ export async function getActiveCloudOffloadSummary(): Promise<{
 
 // ── Google Drive OAuth & Client Helpers ──────────────────────────────────────
 
-function resolveOriginFromRequest(req?: {
+async function resolveOriginFromRequest(req?: {
   protocol?: string;
   get: (name: string) => string | undefined;
-}): string {
+}): Promise<string> {
+  const configuredAppUrl = (await getConfig("APP_URL"))?.trim();
   const domains = process.env.REPLIT_DOMAINS?.split(",") ?? [];
   const primaryDomain = domains[0];
   let reqOrigin: string | null = null;
@@ -545,7 +546,7 @@ function resolveOriginFromRequest(req?: {
     }
   }
   const rawBase =
-    process.env.APP_URL ||
+    configuredAppUrl ||
     process.env.RENDER_EXTERNAL_URL ||
     reqOrigin ||
     (primaryDomain ? `https://${primaryDomain}` : "http://localhost:3000");
@@ -575,7 +576,7 @@ export async function getGDriveOAuthUrl(req?: {
 }): Promise<string> {
   const cfg = await getCloudStorageConfig();
   const { clientId, clientSecret } = await resolveGDriveOAuthCredentials(cfg);
-  const redirectBase = resolveOriginFromRequest(req);
+  const redirectBase = await resolveOriginFromRequest(req);
   const oauth2 = createOAuth2Client(
     clientId,
     clientSecret,
@@ -594,7 +595,7 @@ export async function handleGDriveOAuthCallback(
 ): Promise<{ email: string | null }> {
   const cfg = await getCloudStorageConfig();
   const { clientId, clientSecret } = await resolveGDriveOAuthCredentials(cfg);
-  const redirectBase = resolveOriginFromRequest(req);
+  const redirectBase = await resolveOriginFromRequest(req);
   const oauth2 = createOAuth2Client(
     clientId,
     clientSecret,

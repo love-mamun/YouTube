@@ -8,7 +8,10 @@ import { seedSettingsPassword } from "./routes/auth";
 import { syncCookiesFromDb, syncVideoStoreDirFromDb } from "./lib/ytdlp-config";
 import { startRenderKeepAliveScheduler } from "./lib/render-keepalive";
 import { startDirectPublishSchedulers } from "./lib/direct-publisher";
-import { resumeAutoStartLiveBroadcasts } from "./lib/youtube-live";
+import {
+  resumeAutoStartLiveBroadcasts,
+  startLiveAutoRefreshScheduler,
+} from "./lib/youtube-live";
 
 const rawPort = process.env["PORT"] || "3000";
 const port = Number(rawPort);
@@ -51,6 +54,7 @@ async function startServer() {
     resumeStuckJobs().catch((err) =>
       logger.error({ err }, "resumeStuckJobs failed on startup")
     );
+    startLiveAutoRefreshScheduler();
     setTimeout(() => {
       resumeAutoStartLiveBroadcasts().catch((err) =>
         logger.warn({ err }, "resumeAutoStartLiveBroadcasts failed on startup")

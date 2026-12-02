@@ -49,7 +49,7 @@ import {
   Lock,
   Cloud,
 } from "lucide-react";
-import { parseJobErrorDiagnostic } from "@/lib/ytdlp-errors";
+import { parseJobErrorDiagnostic } from "@/lib/ytdlp-diagnostics";
 import {
   AuthLoadingState,
   LockedWorkspaceState,

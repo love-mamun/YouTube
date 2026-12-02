@@ -22,16 +22,36 @@ import {
 } from "./cloud-storage";
 import { resolveDirectMediaStreams } from "./ytdlp-downloader";
 import {
+  buildAudioRelayTracksForConfig,
   buildWorldClockFfmpegArgs,
   createWorldClockWorkspace,
   generateWorldClockThumbnailBuffer,
   normalizeWorldClockConfig,
   parseWorldClockConfigJson,
   prepareWorldClockAudioSource,
+  shouldUseAudioPcmRelay,
   validatePublicHttpUrl,
   WORLD_CLOCK_AMBIENT_PRESETS,
   type WorldClockConfig,
+  type WorldClockWorkspace,
 } from "./world-clock-live";
+import {
+  startLiveAudioPcmRelay,
+  type LiveAudioRelayHandle,
+} from "./live-audio-relay";
+import {
+  finalizeQuizRound,
+  formatQuizLeaderboardBanner,
+  formatQuizVotesLine,
+  getQuizLeaderboardSnapshot,
+  markQuizRoundAnnounced,
+  recordQuizChatVote,
+  resetQuizLeaderboard,
+  syncQuizRoundState,
+  type QuizLeaderboardSnapshot,
+} from "./live-quiz-chat";
+import { generateCategoryDeck } from "./live-category-ai";
+import type { LiveCategoryId } from "./live-categories";
 import { logger } from "./logger";
 
 const execFileAsync = promisify(execFile);
@@ -95,6 +115,7 @@ export interface LiveMonitorSnapshot {
   chatMessages: LiveChatMessageItem[];
   chatSupported: boolean;
   note: string | null;
+  quizLeaderboard: QuizLeaderboardSnapshot | null;
 }
 
 // ── Pure Helpers (Unit Testable) ─────────────────────────────────────────────
@@ -806,6 +827,11 @@ interface ActiveFeederState {
   abortController: AbortController;
   proc: ChildProcess | null;
   trackProc: ChildProcess | null;
+  worldClockConfig: WorldClockConfig | null;
+  workspace: WorldClockWorkspace | null;
+  audioRelay: LiveAudioRelayHandle | null;
+  currentQuizCardIndex: number;
+  currentQuizPhase: "think" | "reveal" | "idle";
 }
 
 let activeFeeder: ActiveFeederState | null = null;
@@ -1473,6 +1499,13 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
       throw new Error(`Invalid 24/7 audio URL: ${audioCheck.error}`);
     }
     worldClockConfig.audioUrl = audioCheck.url;
+    for (const track of worldClockConfig.audioPlaylist) {
+      const trackCheck = validatePublicHttpUrl(track.url);
+      if (!trackCheck.ok) {
+        throw new Error(`Invalid playlist audio URL: ${trackCheck.error}`);
+      }
+      track.url = trackCheck.url;
+    }
   }
 
   const playlistItems = normalizeLivePlaylistItems({
@@ -1525,7 +1558,9 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
   const ambientLabel = worldClockConfig
     ? worldClockConfig.audioMode === "ambient"
       ? WORLD_CLOCK_AMBIENT_PRESETS.find((p) => p.id === worldClockConfig.ambientPreset)?.label ?? "Built-in Ambient"
-      : worldClockConfig.audioTitle || worldClockConfig.audioUrl || "24/7 Audio Stream"
+      : worldClockConfig.audioPlaylist.length > 1
+        ? `${worldClockConfig.audioPlaylist.length}-Track Playlist`
+        : worldClockConfig.audioTitle || worldClockConfig.audioUrl || "24/7 Audio Stream"
     : null;
 
   const startedAtAnchorMs = row.startedAt ? row.startedAt.getTime() : Date.now();
@@ -1547,7 +1582,9 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
     timeText: null,
     loopCount: 0,
     currentTrackIndex: 1,
-    totalTracks: isWorldClock ? 1 : playlistItems.length,
+    totalTracks: isWorldClock
+      ? Math.max(1, worldClockConfig?.audioMode === "url" ? worldClockConfig.audioPlaylist.length : 1)
+      : playlistItems.length,
     currentTrackTitle: isWorldClock
       ? `${displayPrefix} · ${ambientLabel}`
       : playlistItems[0]?.title ||
@@ -1557,6 +1594,11 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
     abortController: new AbortController(),
     proc: null,
     trackProc: null,
+    worldClockConfig,
+    workspace: null,
+    audioRelay: null,
+    currentQuizCardIndex: 0,
+    currentQuizPhase: worldClockConfig?.screenMode === "quiz" ? "think" : "idle",
   };
   activeFeeder = state;
 
@@ -1574,72 +1616,193 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
     try {
       if (isWorldClock && worldClockConfig) {
         let consecutiveFailures = 0;
-        while (!state.abortController.signal.aborted) {
-          state.loopCount += 1;
-          const runId = `${broadcastId}-${state.loopCount}`;
-          const audioWorkDir = `/tmp/n3xus-247-aud-${runId}`;
-          let ws: Awaited<ReturnType<typeof createWorldClockWorkspace>> | null = null;
-          let tickTimer: ReturnType<typeof setInterval> | null = null;
-          const beforeTimeText = state.timeText;
+        let chatPollTimer: ReturnType<typeof setTimeout> | null = null;
 
-          try {
-            const { mkdirSync, rmSync } = await import("fs");
-            rmSync(audioWorkDir, { recursive: true, force: true });
-            mkdirSync(audioWorkDir, { recursive: true });
-            const preparedAudio = await prepareWorldClockAudioSource(
-              worldClockConfig,
-              audioWorkDir,
-              state.abortController.signal
-            );
-            state.currentTrackTitle = `${displayPrefix} · ${preparedAudio.displayLabel}`;
+        const scheduleChatQuizPoll = (delayMs: number) => {
+          if (state.abortController.signal.aborted) return;
+          if (chatPollTimer) clearTimeout(chatPollTimer);
+          chatPollTimer = setTimeout(async () => {
+            if (state.abortController.signal.aborted) return;
+            let nextDelay = 12_000;
+            try {
+              const cfg = state.worldClockConfig;
+              if (cfg?.screenMode === "quiz" && cfg.chatQuiz?.enabled) {
+                const snap = await getBroadcastLiveMonitor(broadcastId);
+                nextDelay = Math.max(8_000, Math.min(25_000, snap.pollingIntervalMillis || 10_000));
+              }
+            } catch {
+              nextDelay = 15_000;
+            }
+            scheduleChatQuizPoll(nextDelay);
+          }, delayMs);
+        };
 
-            ws = await createWorldClockWorkspace(
-              runId,
-              worldClockConfig,
-              preparedAudio.displayLabel,
-              state.abortController.signal,
-              startedAtAnchorMs
-            );
-            tickTimer = setInterval(() => {
+        if (worldClockConfig.screenMode === "quiz" && worldClockConfig.chatQuiz?.enabled) {
+          scheduleChatQuizPoll(6_000);
+        }
+
+        try {
+          while (!state.abortController.signal.aborted) {
+            state.loopCount += 1;
+            const runId = `${broadcastId}-${state.loopCount}`;
+            const audioWorkDir = `/tmp/n3xus-247-aud-${runId}`;
+            let ws: WorldClockWorkspace | null = null;
+            let relay: LiveAudioRelayHandle | null = null;
+            let tickTimer: ReturnType<typeof setInterval> | null = null;
+            const beforeTimeText = state.timeText;
+
+            try {
+              const activeConfig = state.worldClockConfig ?? worldClockConfig;
+              const { mkdirSync, rmSync } = await import("fs");
+              rmSync(audioWorkDir, { recursive: true, force: true });
+              mkdirSync(audioWorkDir, { recursive: true });
+
+              ws = await createWorldClockWorkspace(
+                runId,
+                activeConfig,
+                ambientLabel || "Built-in Ambient",
+                state.abortController.signal,
+                startedAtAnchorMs
+              );
+              state.workspace = ws;
+
+              let preparedAudio;
+              if (shouldUseAudioPcmRelay(activeConfig)) {
+                const tracks = buildAudioRelayTracksForConfig(activeConfig, audioWorkDir);
+                const ambientFallback =
+                  activeConfig.ambientPreset === "soft_rain"
+                    ? "anoisesrc=color=pink:amplitude=0.06:sample_rate=44100,lowpass=f=1150,highpass=f=120,pan=stereo|c0=c0|c1=c0"
+                    : activeConfig.ambientPreset === "harmonic_chord"
+                      ? "aevalsrc=0.07*sin(2*PI*130.81*t)+0.05*sin(2*PI*196*t)+0.04*sin(2*PI*246.94*t)+0.03*sin(2*PI*329.63*t)*(0.75+0.25*sin(2*PI*0.12*t))|0.07*sin(2*PI*131.0*t)+0.05*sin(2*PI*195.8*t)+0.04*sin(2*PI*247.1*t)+0.03*sin(2*PI*329.9*t)*(0.75+0.25*cos(2*PI*0.12*t)):s=44100:c=stereo"
+                      : "aevalsrc=0.09*sin(2*PI*110*t)+0.06*sin(2*PI*165*t)+0.04*sin(2*PI*220*t)+0.03*sin(2*PI*277.18*t)|0.09*sin(2*PI*110.3*t)+0.06*sin(2*PI*164.8*t)+0.04*sin(2*PI*220.4*t)+0.03*sin(2*PI*277.5*t):s=44100:c=stereo";
+                relay = await startLiveAudioPcmRelay({
+                  tracks,
+                  fallbackLavfi: ambientFallback,
+                  signal: state.abortController.signal,
+                  onTrackPlaying: (label, idx, total) => {
+                    const formattedLabel = total > 1 ? `[${idx}/${total}] ${label}` : label;
+                    state.currentTrackIndex = idx;
+                    state.totalTracks = total;
+                    state.currentTrackTitle = `${displayPrefix} · ${formattedLabel}`;
+                    ws?.setAudioDisplayLabel(formattedLabel);
+                  },
+                });
+                state.audioRelay = relay;
+                preparedAudio = {
+                  kind: "pcm_relay" as const,
+                  url: relay.streamUrl,
+                  displayLabel: ambientLabel || "Playlist & Chimes",
+                  isInfinite: true as const,
+                  httpProxy: null,
+                  audioHeaders: null,
+                };
+              } else {
+                preparedAudio = await prepareWorldClockAudioSource(
+                  activeConfig,
+                  audioWorkDir,
+                  state.abortController.signal
+                );
+                state.currentTrackTitle = `${displayPrefix} · ${preparedAudio.displayLabel}`;
+                ws.setAudioDisplayLabel(preparedAudio.displayLabel);
+              }
+
+              let prevPomodoroPhase: string | undefined;
+              const runLiveTick = () => {
+                if (!ws) return;
+                const cfg = state.worldClockConfig ?? activeConfig;
+                const meta = ws.updateTick(new Date());
+
+                if (meta.screenMode === "pomodoro" && meta.pomodoroPhase) {
+                  if (prevPomodoroPhase && prevPomodoroPhase !== meta.pomodoroPhase && cfg.enableChimes) {
+                    relay?.triggerChime(meta.pomodoroPhase === "focus" ? "pomodoro_focus" : "pomodoro_break");
+                  }
+                  prevPomodoroPhase = meta.pomodoroPhase;
+                }
+
+                if (meta.screenMode === "quiz" && typeof meta.quizCardIndex === "number") {
+                  const phase = meta.quizPhase === "reveal" ? "reveal" : "think";
+                  state.currentQuizCardIndex = meta.quizCardIndex;
+                  state.currentQuizPhase = phase;
+                  const { transitionedToReveal } = syncQuizRoundState(broadcastId, meta.quizCardIndex, phase);
+
+                  if (transitionedToReveal) {
+                    if (cfg.enableChimes) {
+                      relay?.triggerChime("quiz_reveal");
+                    }
+                    if (cfg.chatQuiz?.enabled) {
+                      const fin = finalizeQuizRound({
+                        broadcastId,
+                        cardIndex: meta.quizCardIndex,
+                        correctIndex: meta.quizCorrectIndex ?? 0,
+                        pointsPerCorrect: cfg.chatQuiz.pointsPerCorrect,
+                        streakBonus: cfg.chatQuiz.streakBonus,
+                      });
+                      if (
+                        fin.newlyScored &&
+                        fin.shoutoutText &&
+                        cfg.chatQuiz.announceWinnersInChat &&
+                        markQuizRoundAnnounced(broadcastId, meta.quizCardIndex)
+                      ) {
+                        void postBroadcastLiveChatMessage(broadcastId, fin.shoutoutText).catch(() => {});
+                      }
+                    }
+                  }
+
+                  const snap = getQuizLeaderboardSnapshot(broadcastId, Boolean(cfg.chatQuiz?.enabled));
+                  ws.setQuizLeaderboardOverlay(
+                    formatQuizLeaderboardBanner(snap),
+                    formatQuizVotesLine(snap)
+                  );
+                }
+              };
+
+              runLiveTick();
+              tickTimer = setInterval(() => {
+                try {
+                  runLiveTick();
+                } catch {
+                  /* noop */
+                }
+              }, 1000);
+
+              const args = buildWorldClockFfmpegArgs({
+                backdropPngPath: ws.backdropPngPath,
+                liveFilterScriptPath: ws.liveFilterScriptPath,
+                rtmpDestination,
+                audio: preparedAudio,
+              });
+              await runSingleFfmpegFeederProcess(args, state);
+              consecutiveFailures = 0;
+            } catch (wcErr) {
+              if (state.abortController.signal.aborted) throw wcErr;
+              const madeProgress = Boolean(state.timeText && state.timeText !== beforeTimeText);
+              if (!madeProgress || consecutiveFailures >= 4) {
+                throw wcErr;
+              }
+              consecutiveFailures += 1;
+              logger.warn(
+                { broadcastId, consecutiveFailures, err: wcErr },
+                "24/7 World Clock stream interrupted after playback — restarting audio pipeline"
+              );
+            } finally {
+              if (tickTimer) clearInterval(tickTimer);
+              if (relay) await relay.stop().catch(() => {});
+              if (state.audioRelay === relay) state.audioRelay = null;
+              if (state.workspace === ws) state.workspace = null;
+              ws?.cleanup();
               try {
-                ws?.updateTick(new Date());
+                const { rmSync } = await import("fs");
+                rmSync(audioWorkDir, { recursive: true, force: true });
               } catch {
                 /* noop */
               }
-            }, 1000);
+            }
 
-            const args = buildWorldClockFfmpegArgs({
-              backdropPngPath: ws.backdropPngPath,
-              liveFilterScriptPath: ws.liveFilterScriptPath,
-              rtmpDestination,
-              audio: preparedAudio,
-            });
-            await runSingleFfmpegFeederProcess(args, state);
-            consecutiveFailures = 0;
-          } catch (wcErr) {
-            if (state.abortController.signal.aborted) throw wcErr;
-            const madeProgress = Boolean(state.timeText && state.timeText !== beforeTimeText);
-            if (!madeProgress || consecutiveFailures >= 4) {
-              throw wcErr;
-            }
-            consecutiveFailures += 1;
-            logger.warn(
-              { broadcastId, consecutiveFailures, err: wcErr },
-              "24/7 World Clock stream interrupted after playback — restarting audio pipeline"
-            );
-          } finally {
-            if (tickTimer) clearInterval(tickTimer);
-            ws?.cleanup();
-            try {
-              const { rmSync } = await import("fs");
-              rmSync(audioWorkDir, { recursive: true, force: true });
-            } catch {
-              /* noop */
-            }
+            if (state.abortController.signal.aborted) break;
+            await new Promise((r) => setTimeout(r, 1500));
           }
-
-          if (state.abortController.signal.aborted) break;
-          await new Promise((r) => setTimeout(r, 1500));
+        } finally {
+          if (chatPollTimer) clearTimeout(chatPollTimer);
         }
       } else if (playlistItems.length > 1) {
         await runMultiTrackPlaylistFeeder(playlistItems, rtmpDestination, loopStream, state);
@@ -1967,9 +2130,14 @@ export async function createYouTubeLiveBroadcast(input: {
   autoResume?: boolean;
   autoThumbnail?: boolean;
   thumbnailOffsetSecs?: number;
-  worldClockConfig?: (Partial<Omit<WorldClockConfig, "cities" | "pomodoro" | "category">> & {
+  worldClockConfig?: (Partial<
+    Omit<WorldClockConfig, "cities" | "pomodoro" | "category" | "audioPlaylist" | "chatQuiz" | "autoRefresh">
+  > & {
     cities?: Array<{ id?: string; label: string; timeZone: string }>;
     pomodoro?: Partial<WorldClockConfig["pomodoro"]>;
+    audioPlaylist?: Array<{ id?: string; url: string; title?: string | null }>;
+    chatQuiz?: Partial<WorldClockConfig["chatQuiz"]>;
+    autoRefresh?: Partial<WorldClockConfig["autoRefresh"]>;
     category?: Partial<Omit<NonNullable<WorldClockConfig["category"]>, "cards">> & {
       cards?: Array<{
         id?: string;
@@ -1985,7 +2153,7 @@ export async function createYouTubeLiveBroadcast(input: {
 }): Promise<MaskedLiveBroadcast> {
   let normalizedWorldClock: WorldClockConfig | null = null;
   if (input.sourceMode === "world_clock") {
-    normalizedWorldClock = normalizeWorldClockConfig(input.worldClockConfig);
+    normalizedWorldClock = normalizeWorldClockConfig(input.worldClockConfig as Partial<WorldClockConfig>);
     if (normalizedWorldClock.audioMode === "url") {
       if (!normalizedWorldClock.audioUrl) {
         throw new Error("Please paste a valid audio or YouTube URL, or switch to Built-in Ambient.");
@@ -1995,6 +2163,13 @@ export async function createYouTubeLiveBroadcast(input: {
         throw new Error(audioCheck.error);
       }
       normalizedWorldClock.audioUrl = audioCheck.url;
+      for (const track of normalizedWorldClock.audioPlaylist) {
+        const trackCheck = validatePublicHttpUrl(track.url);
+        if (!trackCheck.ok) {
+          throw new Error(trackCheck.error);
+        }
+        track.url = trackCheck.url;
+      }
     }
   }
 
@@ -2560,6 +2735,12 @@ export async function getBroadcastLiveMonitor(
     .limit(1);
 
   if (!row) throw new Error("Broadcast not found.");
+  const wcCfg = parseWorldClockConfigJson(row.worldClockConfigJson);
+  const isQuizBroadcast = wcCfg?.screenMode === "quiz";
+  const quizLeaderboard = isQuizBroadcast
+    ? getQuizLeaderboardSnapshot(broadcastId, Boolean(wcCfg?.chatQuiz?.enabled))
+    : null;
+
   if (!row.youtubeBroadcastId) {
     return {
       broadcastId,
@@ -2572,6 +2753,7 @@ export async function getBroadcastLiveMonitor(
       chatMessages: [],
       chatSupported: false,
       note: "Broadcast does not have a YouTube video ID yet.",
+      quizLeaderboard,
     };
   }
 
@@ -2641,15 +2823,35 @@ export async function getBroadcastLiveMonitor(
           item.snippet?.textMessageDetails?.messageText ||
           "";
         if (!msgId || !text) continue;
+        const authorName = item.authorDetails?.displayName || "Viewer";
+        const playerKey = item.authorDetails?.channelId || authorName;
+
         incoming.push({
           id: msgId,
-          authorName: item.authorDetails?.displayName || "Viewer",
+          authorName,
           authorProfileImageUrl: item.authorDetails?.profileImageUrl || null,
           isOwner: Boolean(item.authorDetails?.isChatOwner),
           isModerator: Boolean(item.authorDetails?.isChatModerator),
           messageText: text,
           publishedAt: item.snippet?.publishedAt || null,
         });
+
+        if (
+          isQuizBroadcast &&
+          wcCfg?.chatQuiz?.enabled &&
+          activeFeeder?.broadcastId === broadcastId &&
+          !item.authorDetails?.isChatOwner
+        ) {
+          recordQuizChatVote({
+            broadcastId,
+            messageId: msgId,
+            playerKey,
+            displayName: authorName,
+            messageText: text,
+            cardIndex: activeFeeder.currentQuizCardIndex,
+            phase: activeFeeder.currentQuizPhase,
+          });
+        }
       }
 
       const seen = new Set(cached.messages.map((m) => m.id));
@@ -2690,6 +2892,9 @@ export async function getBroadcastLiveMonitor(
     chatMessages: cached.messages,
     chatSupported,
     note,
+    quizLeaderboard: isQuizBroadcast
+      ? getQuizLeaderboardSnapshot(broadcastId, Boolean(wcCfg?.chatQuiz?.enabled))
+      : null,
   };
 }
 
@@ -2749,3 +2954,178 @@ export async function postBroadcastLiveChatMessage(
 
   return item;
 }
+
+export function resetBroadcastQuizLeaderboard(broadcastId: number): QuizLeaderboardSnapshot {
+  const snap = resetQuizLeaderboard(broadcastId);
+  if (activeFeeder?.broadcastId === broadcastId && activeFeeder.workspace) {
+    activeFeeder.workspace.setQuizLeaderboardOverlay(
+      formatQuizLeaderboardBanner(snap),
+      formatQuizVotesLine(snap)
+    );
+  }
+  return snap;
+}
+
+export async function refreshBroadcastCategoryDeckNow(
+  broadcastId: number,
+  opts?: {
+    allowFallback?: boolean;
+    provider?: "gemini" | "nvidia";
+    language?: string;
+    count?: number;
+  }
+): Promise<{
+  broadcast: MaskedLiveBroadcast;
+  providerUsed: "gemini" | "nvidia";
+  model: string;
+  cardCount: number;
+}> {
+  const [row] = await db
+    .select()
+    .from(liveBroadcastsTable)
+    .where(eq(liveBroadcastsTable.id, broadcastId))
+    .limit(1);
+
+  if (!row) throw new Error("Broadcast not found.");
+  if (row.sourceMode !== "world_clock") {
+    throw new Error("Only 24/7 Live Category or Quiz broadcasts can refresh AI decks.");
+  }
+
+  const currentConfig = normalizeWorldClockConfig(
+    parseWorldClockConfigJson(row.worldClockConfigJson) ?? {}
+  );
+  if (
+    (currentConfig.screenMode !== "category_cards" && currentConfig.screenMode !== "quiz") ||
+    !currentConfig.category
+  ) {
+    throw new Error("Switch this 24/7 broadcast to a Category or Quiz mode to refresh AI cards.");
+  }
+
+  const categoryId = currentConfig.category.categoryId as LiveCategoryId;
+  const excludeHeadlines = currentConfig.category.cards.map((c) => c.headline).slice(0, 12);
+  const targetProvider = opts?.provider ?? currentConfig.autoRefresh.provider;
+  const targetLanguage = opts?.language?.trim() || currentConfig.autoRefresh.language || "English";
+  const targetCount = opts?.count
+    ? Math.max(4, Math.min(20, opts.count))
+    : Math.max(8, Math.min(16, currentConfig.category.cards.length || 10));
+
+  try {
+    const generated = await generateCategoryDeck({
+      categoryId,
+      topicPrompt: currentConfig.category.topicPrompt,
+      count: targetCount,
+      language: targetLanguage,
+      provider: targetProvider,
+      excludeHeadlines,
+      allowFallback: opts?.allowFallback !== false,
+    });
+
+    const nextConfig: WorldClockConfig = {
+      ...currentConfig,
+      category: {
+        ...currentConfig.category,
+        cards: generated.cards,
+      },
+      autoRefresh: {
+        ...currentConfig.autoRefresh,
+        lastRefreshedAt: new Date().toISOString(),
+        refreshCount: (currentConfig.autoRefresh.refreshCount || 0) + 1,
+        lastError: null,
+      },
+    };
+
+    const [updated] = await db
+      .update(liveBroadcastsTable)
+      .set({
+        worldClockConfigJson: JSON.stringify(nextConfig),
+        updatedAt: new Date(),
+      })
+      .where(eq(liveBroadcastsTable.id, broadcastId))
+      .returning();
+
+    if (activeFeeder?.broadcastId === broadcastId) {
+      activeFeeder.worldClockConfig = nextConfig;
+      activeFeeder.workspace?.updateConfig(nextConfig);
+    }
+
+    logger.info(
+      {
+        broadcastId,
+        categoryId,
+        providerUsed: generated.providerUsed,
+        cardCount: generated.cards.length,
+        refreshCount: nextConfig.autoRefresh.refreshCount,
+      },
+      "Refreshed 24/7 Live AI category/quiz deck in-place"
+    );
+
+    return {
+      broadcast: maskBroadcastRecord(updated),
+      providerUsed: generated.providerUsed,
+      model: generated.model,
+      cardCount: generated.cards.length,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Scheduled AI refresh failed.";
+    const erroredConfig: WorldClockConfig = {
+      ...currentConfig,
+      autoRefresh: {
+        ...currentConfig.autoRefresh,
+        lastError: msg.slice(0, 220),
+      },
+    };
+    await db
+      .update(liveBroadcastsTable)
+      .set({
+        worldClockConfigJson: JSON.stringify(erroredConfig),
+        updatedAt: new Date(),
+      })
+      .where(eq(liveBroadcastsTable.id, broadcastId))
+      .catch(() => {});
+    throw err;
+  }
+}
+
+let autoRefreshTimer: ReturnType<typeof setInterval> | null = null;
+let autoRefreshRunning = false;
+
+export function startLiveAutoRefreshScheduler(): void {
+  if (autoRefreshTimer) return;
+  autoRefreshTimer = setInterval(async () => {
+    if (autoRefreshRunning) return;
+    autoRefreshRunning = true;
+    try {
+      const targetId = activeFeeder?.broadcastId ?? null;
+      if (!targetId) return;
+      const [row] = await db
+        .select()
+        .from(liveBroadcastsTable)
+        .where(eq(liveBroadcastsTable.id, targetId))
+        .limit(1);
+      if (!row || row.status === "complete" || row.sourceMode !== "world_clock") return;
+
+      const cfg = normalizeWorldClockConfig(parseWorldClockConfigJson(row.worldClockConfigJson) ?? {});
+      if (
+        !cfg.autoRefresh.enabled ||
+        (cfg.screenMode !== "category_cards" && cfg.screenMode !== "quiz")
+      ) {
+        return;
+      }
+
+      const intervalMs = Math.max(1, cfg.autoRefresh.intervalHours) * 3_600_000;
+      const lastMs = cfg.autoRefresh.lastRefreshedAt
+        ? Date.parse(cfg.autoRefresh.lastRefreshedAt)
+        : row.startedAt
+          ? row.startedAt.getTime()
+          : 0;
+      if (!Number.isFinite(lastMs) || Date.now() - lastMs >= intervalMs) {
+        await refreshBroadcastCategoryDeckNow(targetId, { allowFallback: true });
+      }
+    } catch (err) {
+      logger.warn({ err }, "Scheduled 24/7 Live AI auto-refresh tick failed");
+    } finally {
+      autoRefreshRunning = false;
+    }
+  }, 60_000);
+}
+

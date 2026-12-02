@@ -4,7 +4,7 @@ import {
   parseJobErrorDiagnostic,
   previewNetscapeCookiesClient,
   previewProxyListClient,
-} from "./ytdlp-errors";
+} from "./ytdlp-diagnostics";
 
 test("parseJobErrorDiagnostic handles explicit bracketed codes including multiline text", () => {
   const diag = parseJobErrorDiagnostic(

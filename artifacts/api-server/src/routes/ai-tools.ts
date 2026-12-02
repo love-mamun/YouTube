@@ -1,31 +1,48 @@
 import { Router, type IRouter } from "express";
+import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
+import { getConfigWithSource } from "../lib/app-config";
 
 const router: IRouter = Router();
 
 async function callGemini(prompt: string): Promise<string> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) throw new Error("GEMINI_API_KEY not set");
+  const dbOrEnv = await getConfigWithSource("GEMINI_API_KEY");
+  const integrationKey = process.env.AI_INTEGRATIONS_GEMINI_API_KEY?.trim();
+  const integrationBase = process.env.AI_INTEGRATIONS_GEMINI_BASE_URL?.trim();
 
-  const response = await fetch(
-    `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { maxOutputTokens: 3000, temperature: 0.9 },
-      }),
-    }
-  );
-  if (!response.ok) {
-    const err = await response.text();
-    throw new Error(`Gemini API error ${response.status}: ${err}`);
+  let ai: GoogleGenAI;
+  if (dbOrEnv.source === "db" && dbOrEnv.value) {
+    ai = new GoogleGenAI({
+      apiKey: dbOrEnv.value,
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+    });
+  } else if (integrationKey && integrationBase) {
+    ai = new GoogleGenAI({
+      apiKey: integrationKey,
+      httpOptions: {
+        apiVersion: "",
+        baseUrl: integrationBase,
+        headers: { "User-Agent": "aistudio-build" },
+      },
+    });
+  } else if (dbOrEnv.value) {
+    ai = new GoogleGenAI({
+      apiKey: dbOrEnv.value,
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+    });
+  } else {
+    throw new Error("GEMINI_API_KEY not configured. Add it in Settings > API Keys.");
   }
-  const data = (await response.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-  };
-  return data.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
+
+  const response = await ai.models.generateContent({
+    model: "gemini-4-hydrogen",
+    contents: prompt,
+    config: {
+      responseMimeType: "application/json",
+      maxOutputTokens: 3000,
+    },
+  });
+  return response.text ?? "";
 }
 
 function parseJson<T>(raw: string): T {

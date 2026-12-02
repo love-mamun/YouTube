@@ -11,6 +11,8 @@ import {
   getBroadcastLiveMonitor,
   listLiveBroadcastsMasked,
   postBroadcastLiveChatMessage,
+  refreshBroadcastCategoryDeckNow,
+  resetBroadcastQuizLeaderboard,
   startLiveFeeder,
   stopLiveFeeder,
   syncYouTubeLiveBroadcast,
@@ -81,6 +83,29 @@ const LiveCategoryConfigSchema = zod.object({
   cards: zod.array(LiveCategoryCardSchema).min(1).max(30),
 });
 
+const WorldClockAudioTrackSchema = zod.object({
+  id: zod.string().max(48).optional(),
+  url: zod.string().trim().min(1).max(2048),
+  title: zod.string().trim().max(120).nullable().optional(),
+});
+
+const ChatQuizConfigSchema = zod.object({
+  enabled: zod.boolean().default(true),
+  announceWinnersInChat: zod.boolean().default(false),
+  pointsPerCorrect: zod.number().int().min(1).max(100).default(10),
+  streakBonus: zod.number().int().min(0).max(50).default(5),
+});
+
+const AiAutoRefreshConfigSchema = zod.object({
+  enabled: zod.boolean().default(false),
+  intervalHours: zod.union([zod.literal(2), zod.literal(4), zod.literal(6), zod.literal(12), zod.literal(24)]).default(6),
+  provider: zod.enum(["gemini", "nvidia"]).default("gemini"),
+  language: zod.string().trim().max(40).default("English"),
+  lastRefreshedAt: zod.string().nullable().optional(),
+  refreshCount: zod.number().int().min(0).default(0),
+  lastError: zod.string().max(300).nullable().optional(),
+});
+
 const WorldClockConfigSchema = zod.object({
   screenMode: zod.enum(["world_clock", "pomodoro", "category_cards", "quiz"]).default("world_clock"),
   theme: zod
@@ -94,10 +119,14 @@ const WorldClockConfigSchema = zod.object({
   audioMode: zod.enum(["ambient", "url"]).default("ambient"),
   audioUrl: zod.string().trim().max(2048).nullable().optional(),
   audioTitle: zod.string().trim().max(120).nullable().optional(),
+  audioPlaylist: zod.array(WorldClockAudioTrackSchema).max(12).optional(),
+  enableChimes: zod.boolean().default(true),
   ambientPreset: zod.enum(["warm_drone", "soft_rain", "harmonic_chord"]).default("warm_drone"),
   backgroundImageUrl: zod.string().trim().max(2048).nullable().optional(),
   pomodoro: PomodoroConfigSchema.optional(),
   category: LiveCategoryConfigSchema.optional(),
+  chatQuiz: ChatQuizConfigSchema.optional(),
+  autoRefresh: AiAutoRefreshConfigSchema.optional(),
 });
 
 const PlaylistItemSchema = zod.object({
@@ -201,10 +230,10 @@ router.get("/live/sources", async (_req, res): Promise<void> => {
   }
 });
 
-router.get("/live/categories/presets", (_req, res): void => {
+router.get("/live/categories/presets", async (_req, res): Promise<void> => {
   res.json({
     presets: LIVE_CATEGORY_PRESETS,
-    aiStatus: getCategoryAiStatus(),
+    aiStatus: await getCategoryAiStatus(),
   });
 });
 
@@ -481,6 +510,51 @@ router.post("/live/broadcasts/:id/chat", async (req, res): Promise<void> => {
   try {
     const item = await postBroadcastLiveChatMessage(id, parsed.data.message);
     res.status(201).json(item);
+  } catch (err) {
+    sendLiveError(res, err, 400);
+  }
+});
+
+router.post("/live/broadcasts/:id/refresh-deck", async (req, res): Promise<void> => {
+  const id = parseIdParam(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: "Invalid broadcast ID." });
+    return;
+  }
+
+  const bodySchema = zod
+    .object({
+      provider: zod.enum(["gemini", "nvidia"]).optional(),
+      language: zod.string().trim().max(40).optional(),
+      count: zod.number().int().min(4).max(20).optional(),
+    })
+    .optional();
+  const parsed = bodySchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid AI deck refresh parameters." });
+    return;
+  }
+
+  try {
+    const result = await refreshBroadcastCategoryDeckNow(id, parsed.data ?? {});
+    res.json(result);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Failed to refresh AI deck.";
+    const status = /not configured|API key/i.test(message) ? 400 : 502;
+    res.status(status).json({ error: message });
+  }
+});
+
+router.post("/live/broadcasts/:id/quiz-reset", async (req, res): Promise<void> => {
+  const id = parseIdParam(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: "Invalid broadcast ID." });
+    return;
+  }
+
+  try {
+    const leaderboard = resetBroadcastQuizLeaderboard(id);
+    res.json({ ok: true, leaderboard });
   } catch (err) {
     sendLiveError(res, err, 400);
   }

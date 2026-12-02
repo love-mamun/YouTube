@@ -20,9 +20,6 @@ services:
         value: "2"
       - key: SESSION_SECRET
         generateValue: true
-      - key: SETTINGS_PASSWORD
-        sync: false
       - key: DATABASE_URL
         sync: false
-      - key: GEMINI_API_KEY
-        sync: false
+      # Optional: manage GEMINI_API_KEY, NVIDIA_API_KEY, OAuth credentials, and Settings password directly in the Settings page

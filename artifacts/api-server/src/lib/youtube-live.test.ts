@@ -27,6 +27,7 @@ import {
   isValidIanaTimeZone,
   normalizePomodoroConfig,
   normalizeWorldClockConfig,
+  shouldUseAudioPcmRelay,
   wrapStudyQuoteLines,
 } from "./world-clock-live";
 import {
@@ -36,7 +37,20 @@ import {
   normalizeCategoryConfig,
   wrapTextLines,
 } from "./live-categories";
+import {
+  finalizeQuizRound,
+  formatQuizLeaderboardBanner,
+  formatQuizVotesLine,
+  getQuizLeaderboardSnapshot,
+  parseChatQuizVote,
+  recordQuizChatVote,
+  resetQuizLeaderboard,
+  syncQuizRoundState,
+} from "./live-quiz-chat";
+import { generateChimePcmBuffer, mixPcmStereo16Clamp } from "./live-audio-relay";
 import { getCategoryAiStatus } from "./live-category-ai";
+import { deleteConfig, getConfig, getConfigWithSource, setConfig } from "./app-config";
+import { ALLOWED_CREDENTIAL_KEYS } from "../routes/settings";
 import type { LiveBroadcast } from "@workspace/db";
 
 test("maskStreamKey hides stream secret while keeping short tail suffix", () => {
@@ -620,7 +634,7 @@ test("normalizeWorldClockConfig and normalizeCategoryConfig sanitize category_ca
   assert.ok(emptyCat.cards.length >= 5);
 });
 
-test("computeCategoryBroadcastState rotates cards and runs Quiz think -> reveal countdowns", () => {
+test("computeCategoryBroadcastState rotates cards and runs Quiz think -> reveal countdowns", async () => {
   const quizCat = normalizeCategoryConfig({
     categoryId: "quiz",
     cardDurationSecs: 20,
@@ -701,10 +715,284 @@ test("computeCategoryBroadcastState rotates cards and runs Quiz think -> reveal 
   assert.equal(lines.length, 2);
   assert.ok(lines[0].length <= 14);
 
-  const aiStatus = getCategoryAiStatus();
+  const aiStatus = await getCategoryAiStatus();
   assert.equal(typeof aiStatus.geminiConfigured, "boolean");
   assert.equal(typeof aiStatus.nvidiaConfigured, "boolean");
 });
+
+test("Settings DB secrets override or supplement environment variables cleanly", async () => {
+  assert.ok(ALLOWED_CREDENTIAL_KEYS.includes("GEMINI_API_KEY"));
+  assert.ok(ALLOWED_CREDENTIAL_KEYS.includes("NVIDIA_API_KEY"));
+  assert.ok(ALLOWED_CREDENTIAL_KEYS.includes("NVIDIA_NIM_MODEL"));
+  assert.ok(ALLOWED_CREDENTIAL_KEYS.includes("APP_URL"));
+
+  const prevNvidia = process.env.NVIDIA_API_KEY;
+  try {
+    delete process.env.NVIDIA_API_KEY;
+    await deleteConfig("NVIDIA_API_KEY");
+    assert.equal((await getConfigWithSource("NVIDIA_API_KEY")).source, "none");
+
+    await setConfig("NVIDIA_API_KEY", "nvapi-from-settings-db");
+    const fromDb = await getConfigWithSource("NVIDIA_API_KEY");
+    assert.equal(fromDb.source, "db");
+    assert.equal(fromDb.value, "nvapi-from-settings-db");
+    assert.equal((await getCategoryAiStatus()).nvidiaConfigured, true);
+
+    // DB takes priority if an env fallback also exists
+    process.env.NVIDIA_API_KEY = "nvapi-from-env";
+    assert.equal(await getConfig("NVIDIA_API_KEY"), "nvapi-from-settings-db");
+
+    // Removing from DB falls back cleanly to env
+    await deleteConfig("NVIDIA_API_KEY");
+    const fromEnv = await getConfigWithSource("NVIDIA_API_KEY");
+    assert.equal(fromEnv.source, "env");
+    assert.equal(fromEnv.value, "nvapi-from-env");
+  } finally {
+    await deleteConfig("NVIDIA_API_KEY");
+    if (prevNvidia === undefined) {
+      delete process.env.NVIDIA_API_KEY;
+    } else {
+      process.env.NVIDIA_API_KEY = prevNvidia;
+    }
+  }
+});
+
+test("chat quiz parser accepts A/B/C/D and 1-4 votes while ignoring casual chat", () => {
+  assert.equal(parseChatQuizVote("A"), 0);
+  assert.equal(parseChatQuizVote(" !b "), 1);
+  assert.equal(parseChatQuizVote("[C]"), 2);
+  assert.equal(parseChatQuizVote("option d"), 3);
+  assert.equal(parseChatQuizVote("2"), 1);
+  assert.equal(parseChatQuizVote("answer: D!"), 3);
+  assert.equal(parseChatQuizVote("Hello everyone how is the stream going today?"), null);
+  assert.equal(parseChatQuizVote("E"), null);
+  assert.equal(parseChatQuizVote("nice music!"), null);
+});
+
+test("chat quiz session locks first vote per round, awards points + streaks, and resets cleanly", () => {
+  const bId = 90042;
+  resetQuizLeaderboard(bId);
+  syncQuizRoundState(bId, 0, "think");
+
+  // Casual chatter returns accepted: false
+  assert.equal(
+    recordQuizChatVote({
+      broadcastId: bId,
+      messageId: "m1",
+      playerKey: "user-1",
+      displayName: "Alice",
+      messageText: "Hi chat!",
+      cardIndex: 0,
+      phase: "think",
+    }).accepted,
+    false
+  );
+
+  // First valid vote B locks in; second attempt A in same round is ignored
+  assert.deepEqual(
+    recordQuizChatVote({
+      broadcastId: bId,
+      messageId: "m2",
+      playerKey: "user-1",
+      displayName: "Alice",
+      messageText: "B",
+      cardIndex: 0,
+      phase: "think",
+    }),
+    { accepted: true, choice: 1 }
+  );
+  assert.equal(
+    recordQuizChatVote({
+      broadcastId: bId,
+      messageId: "m3",
+      playerKey: "user-1",
+      displayName: "Alice",
+      messageText: "A",
+      cardIndex: 0,
+      phase: "think",
+    }).accepted,
+    false
+  );
+
+  // Second viewer votes A (wrong)
+  assert.deepEqual(
+    recordQuizChatVote({
+      broadcastId: bId,
+      messageId: "m4",
+      playerKey: "user-2",
+      displayName: "Bob",
+      messageText: "!a",
+      cardIndex: 0,
+      phase: "think",
+    }),
+    { accepted: true, choice: 0 }
+  );
+
+  // Duplicate message ID ignored
+  assert.equal(
+    recordQuizChatVote({
+      broadcastId: bId,
+      messageId: "m4",
+      playerKey: "user-2",
+      displayName: "Bob",
+      messageText: "!c",
+      cardIndex: 0,
+      phase: "think",
+    }).accepted,
+    false
+  );
+
+  // Votes during reveal phase are rejected
+  assert.equal(
+    recordQuizChatVote({
+      broadcastId: bId,
+      messageId: "m5",
+      playerKey: "user-3",
+      displayName: "Cara",
+      messageText: "B",
+      cardIndex: 0,
+      phase: "reveal",
+    }).accepted,
+    false
+  );
+
+  const preFinalize = getQuizLeaderboardSnapshot(bId, true);
+  assert.deepEqual(preFinalize.optionCounts, [1, 1, 0, 0]);
+  assert.equal(preFinalize.totalVotesThisRound, 2);
+
+  // Score round 0 where B (index 1) is correct
+  const res1 = finalizeQuizRound({
+    broadcastId: bId,
+    cardIndex: 0,
+    correctIndex: 1,
+    pointsPerCorrect: 10,
+    streakBonus: 5,
+  });
+  assert.equal(res1.winnersThisRound.length, 1);
+  assert.equal(res1.winnersThisRound[0].displayName, "Alice");
+  assert.equal(res1.winnersThisRound[0].score, 10);
+  assert.equal(res1.winnersThisRound[0].streak, 1);
+
+  // Advance to round 1 -> Alice answers C correctly (gets 10 + 5 streak bonus = 25 total)
+  syncQuizRoundState(bId, 1, "think");
+  assert.deepEqual(
+    recordQuizChatVote({
+      broadcastId: bId,
+      messageId: "m6",
+      playerKey: "user-1",
+      displayName: "Alice",
+      messageText: "C",
+      cardIndex: 1,
+      phase: "think",
+    }),
+    { accepted: true, choice: 2 }
+  );
+  finalizeQuizRound({
+    broadcastId: bId,
+    cardIndex: 1,
+    correctIndex: 2,
+    pointsPerCorrect: 10,
+    streakBonus: 5,
+  });
+
+  const snap = getQuizLeaderboardSnapshot(bId, true);
+  assert.equal(snap.topPlayers[0].displayName, "Alice");
+  assert.equal(snap.topPlayers[0].score, 25);
+  assert.equal(snap.topPlayers[0].streak, 2);
+  assert.match(formatQuizLeaderboardBanner(snap), /1\. Alice \(25 x2\)/);
+  assert.match(formatQuizVotesLine(snap), /CHAT VOTES/);
+
+  const cleared = resetQuizLeaderboard(bId);
+  assert.equal(cleared.topPlayers.length, 0);
+  assert.equal(cleared.totalVotesThisRound, 0);
+});
+
+test("chime generator and 16-bit PCM mixer clamp safely and match expected frame alignment", () => {
+  const focusChime = generateChimePcmBuffer("pomodoro_focus");
+  const breakChime = generateChimePcmBuffer("pomodoro_break");
+  const quizChime = generateChimePcmBuffer("quiz_reveal");
+
+  // 4 bytes per stereo 16-bit frame
+  assert.equal(focusChime.length % 4, 0);
+  assert.equal(breakChime.length % 4, 0);
+  assert.equal(quizChime.length % 4, 0);
+  assert.ok(focusChime.length > 44_100 * 4 * 0.5);
+
+  // Verify non-zero audio energy inside chime
+  let peak = 0;
+  for (let i = 0; i < Math.min(focusChime.length, 40000); i += 2) {
+    peak = Math.max(peak, Math.abs(focusChime.readInt16LE(i)));
+  }
+  assert.ok(peak > 100);
+
+  // Verify clamping saturation prevents integer wraparound
+  const base = Buffer.alloc(8);
+  base.writeInt16LE(30000, 0);
+  base.writeInt16LE(-30000, 2);
+  const overlay = Buffer.alloc(8);
+  overlay.writeInt16LE(15000, 0);
+  overlay.writeInt16LE(-15000, 2);
+
+  const mixed = mixPcmStereo16Clamp(base, overlay, 0, 1.0);
+  assert.equal(mixed.readInt16LE(0), 32767);
+  assert.equal(mixed.readInt16LE(2), -32767);
+});
+
+test("normalizeWorldClockConfig preserves audioPlaylist, enableChimes, chatQuiz, autoRefresh and configures pcm_relay", () => {
+  const cfg = normalizeWorldClockConfig({
+    screenMode: "quiz",
+    audioMode: "url",
+    enableChimes: true,
+    audioPlaylist: [
+      { url: "https://cdn.example.com/track1.mp3", title: "Track One" },
+      { url: "https://cdn.example.com/track2.mp3", title: "Track Two" },
+    ],
+    chatQuiz: {
+      enabled: true,
+      announceWinnersInChat: true,
+      pointsPerCorrect: 15,
+      streakBonus: 5,
+    },
+    autoRefresh: {
+      enabled: true,
+      intervalHours: 6,
+      provider: "nvidia",
+      language: "Bengali",
+    },
+  });
+
+  assert.equal(cfg.audioPlaylist.length, 2);
+  assert.equal(cfg.audioUrl, "https://cdn.example.com/track1.mp3");
+  assert.equal(cfg.audioTitle, "Track One");
+  assert.equal(cfg.enableChimes, true);
+  assert.equal(cfg.chatQuiz.enabled, true);
+  assert.equal(cfg.chatQuiz.announceWinnersInChat, true);
+  assert.equal(cfg.chatQuiz.pointsPerCorrect, 15);
+  assert.equal(cfg.autoRefresh.enabled, true);
+  assert.equal(cfg.autoRefresh.intervalHours, 6);
+  assert.equal(cfg.autoRefresh.provider, "nvidia");
+  assert.equal(cfg.autoRefresh.language, "Bengali");
+  assert.equal(shouldUseAudioPcmRelay(cfg), true);
+
+  const relayArgs = buildWorldClockFfmpegArgs({
+    backdropPngPath: "/tmp/backdrop.png",
+    liveFilterScriptPath: "/tmp/live.vf",
+    rtmpDestination: "rtmp://a.rtmp.youtube.com/live2/secret-key",
+    audio: {
+      kind: "pcm_relay",
+      url: "http://127.0.0.1:45555/audio.pcm",
+      displayLabel: "Track One",
+      isInfinite: true,
+      httpProxy: null,
+      audioHeaders: null,
+    },
+  });
+  assert.ok(relayArgs.includes("s16le"));
+  assert.ok(relayArgs.includes("44100"));
+  assert.ok(relayArgs.includes("http://127.0.0.1:45555/audio.pcm"));
+  assert.equal(relayArgs.slice(-3).join(" "), "-f flv rtmp://a.rtmp.youtube.com/live2/secret-key");
+});
+
 
 
 

@@ -124,7 +124,8 @@ function createMockDb(): DrizzleDb {
           } else if ((col as any).defaultNow) {
             row[jsKey] = new Date();
           } else if ((col as any).hasDefault && (col as any).default !== undefined) {
-            row[jsKey] = (col as any).default;
+            const def = (col as any).default;
+            row[jsKey] = def && typeof def === "object" && "queryChunks" in def ? new Date() : def;
           } else {
             row[jsKey] = null;
           }

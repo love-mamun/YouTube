@@ -24,14 +24,15 @@ function getRequestOrigin(req?: {
   return `${proto}://${host}`;
 }
 
-function getOrigin(req?: {
+async function getOrigin(req?: {
   protocol?: string;
   get: (name: string) => string | undefined;
-}) {
+}): Promise<string> {
+  const configuredAppUrl = (await getConfig("APP_URL"))?.trim();
   const domains = process.env.REPLIT_DOMAINS?.split(",") ?? [];
   const primary = domains[0];
   const raw =
-    process.env.APP_URL ||
+    configuredAppUrl ||
     process.env.RENDER_EXTERNAL_URL ||
     getRequestOrigin(req) ||
     (primary ? `https://${primary}` : "http://localhost:3000");
@@ -46,7 +47,7 @@ router.get("/auth/facebook", async (req, res): Promise<void> => {
       res.status(400).json({ error: "FACEBOOK_APP_ID is not configured — add it in Settings first." });
       return;
     }
-    const redirectUri = encodeURIComponent(getRedirectUri(getOrigin(req)));
+    const redirectUri = encodeURIComponent(getRedirectUri(await getOrigin(req)));
     const scopes = "pages_show_list,pages_manage_posts,pages_read_engagement,business_management";
     const url = `https://www.facebook.com/v19.0/dialog/oauth?client_id=${appId}&redirect_uri=${redirectUri}&scope=${scopes}&response_type=code&auth_type=rerequest`;
     res.redirect(url);
@@ -72,7 +73,7 @@ router.get("/auth/facebook/callback", async (req, res): Promise<void> => {
     const appSecret = (await getConfig("FACEBOOK_APP_SECRET"))?.trim();
     if (!appId || !appSecret) throw new Error("Facebook App ID and Secret not configured");
 
-    const origin = getOrigin(req);
+    const origin = await getOrigin(req);
     const redirectUri = encodeURIComponent(getRedirectUri(origin));
 
     // Exchange code for short-lived user token

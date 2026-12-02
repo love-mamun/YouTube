@@ -1,6 +1,7 @@
 import { eq } from "drizzle-orm";
 import { db, appConfigTable } from "@workspace/db";
 import { isPrivateOrLoopbackHost } from "./youtube-live";
+import { getConfig } from "./app-config";
 import { logger } from "./logger";
 
 export const RENDER_KEEPALIVE_DB_KEY = "RENDER_KEEPALIVE_CONFIG";
@@ -35,8 +36,9 @@ export function notePublicRequestOrigin(origin: string | null | undefined): void
   }
 }
 
-export function getAutoDetectedKeepAliveUrl(): string | null {
+export function getAutoDetectedKeepAliveUrl(dbAppUrl?: string | null): string | null {
   const candidates = [
+    dbAppUrl,
     process.env.RENDER_EXTERNAL_URL,
     process.env.APP_URL,
     process.env.REPLIT_DOMAINS
@@ -160,8 +162,8 @@ async function executeScheduledKeepAlivePing(): Promise<void> {
 }
 
 export async function getKeepAliveStatus(): Promise<KeepAlivePublicStatus> {
-  const cfg = await readStoredConfig();
-  const autoDetectedUrl = getAutoDetectedKeepAliveUrl();
+  const [cfg, dbAppUrl] = await Promise.all([readStoredConfig(), getConfig("APP_URL")]);
+  const autoDetectedUrl = getAutoDetectedKeepAliveUrl(dbAppUrl);
   const effectiveTargetUrl = cfg.targetUrl ?? autoDetectedUrl;
   return {
     ...cfg,
@@ -205,8 +207,8 @@ export async function pingKeepAliveTargetNow(): Promise<KeepAlivePublicStatus> {
 
   pingInFlight = true;
   const started = Date.now();
-  const cfg = await readStoredConfig();
-  const autoDetected = getAutoDetectedKeepAliveUrl();
+  const [cfg, dbAppUrl] = await Promise.all([readStoredConfig(), getConfig("APP_URL")]);
+  const autoDetected = getAutoDetectedKeepAliveUrl(dbAppUrl);
   const resolvedTarget = cfg.targetUrl ?? autoDetected;
 
   try {

@@ -1,4 +1,5 @@
 import { GoogleGenAI } from "@google/genai";
+import { getConfigWithSource } from "./app-config";
 import { logger } from "./logger";
 
 export type AiCopyStyle = "short" | "long";
@@ -15,9 +16,19 @@ export interface AiContentResult {
   hashtags: string;
 }
 
-function getGeminiClient(): GoogleGenAI {
-  const integrationKey = process.env.AI_INTEGRATIONS_GEMINI_API_KEY;
-  const integrationBase = process.env.AI_INTEGRATIONS_GEMINI_BASE_URL;
+async function getGeminiClient(): Promise<GoogleGenAI> {
+  const dbOrEnv = await getConfigWithSource("GEMINI_API_KEY");
+  if (dbOrEnv.source === "db" && dbOrEnv.value) {
+    return new GoogleGenAI({
+      apiKey: dbOrEnv.value,
+      httpOptions: {
+        headers: { "User-Agent": "aistudio-build" },
+      },
+    });
+  }
+
+  const integrationKey = process.env.AI_INTEGRATIONS_GEMINI_API_KEY?.trim();
+  const integrationBase = process.env.AI_INTEGRATIONS_GEMINI_BASE_URL?.trim();
 
   if (integrationKey && integrationBase) {
     return new GoogleGenAI({
@@ -25,27 +36,31 @@ function getGeminiClient(): GoogleGenAI {
       httpOptions: {
         apiVersion: "",
         baseUrl: integrationBase,
+        headers: { "User-Agent": "aistudio-build" },
       },
     });
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (apiKey) {
-    return new GoogleGenAI({ apiKey });
+  if (dbOrEnv.value) {
+    return new GoogleGenAI({
+      apiKey: dbOrEnv.value,
+      httpOptions: {
+        headers: { "User-Agent": "aistudio-build" },
+      },
+    });
   }
 
-  throw new Error("No Gemini API key configured. Set GEMINI_API_KEY in Secrets.");
+  throw new Error("No Gemini API key configured. Add GEMINI_API_KEY in Settings > API Keys.");
 }
 
 async function callGemini(prompt: string): Promise<string> {
-  const ai = getGeminiClient();
+  const ai = await getGeminiClient();
   const response = await ai.models.generateContent({
     model: "gemini-4-hydrogen",
     contents: [{ role: "user", parts: [{ text: prompt }] }],
     config: {
       responseMimeType: "application/json",
       maxOutputTokens: 4096,
-      temperature: 0.9,
     },
   });
   return response.text ?? "";

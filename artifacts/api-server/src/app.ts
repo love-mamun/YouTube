@@ -5,6 +5,7 @@ import session from "express-session";
 import router from "./routes";
 import { logger } from "./lib/logger";
 import { existsSync } from "fs";
+import * as crypto from "crypto";
 import * as path from "path";
 import * as url from "url";
 
@@ -13,6 +14,16 @@ const app: Express = express();
 app.use(
   pinoHttp({
     logger,
+    autoLogging: {
+      ignore: (req) => {
+        const pathname = req.url?.split("?")[0] || "";
+        return (
+          pathname.startsWith("/assets/") ||
+          pathname === "/favicon.svg" ||
+          pathname === "/_aistudio-iframe.js"
+        );
+      },
+    },
     serializers: {
       req(req) {
         return {
@@ -75,7 +86,7 @@ app.use(express.urlencoded({ extended: true }));
 
 // Session — used for settings auth gate
 const sessionSecret =
-  process.env.SESSION_SECRET || "n3xus-dev-session-secret-change-in-production";
+  process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString("hex");
 app.use(
   session({
     secret: sessionSecret,
