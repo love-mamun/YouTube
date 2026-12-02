@@ -22,6 +22,7 @@ import {
 } from "./cloud-storage";
 import { resolveDirectMediaStreams } from "./ytdlp-downloader";
 import {
+  buildAmbientAudioFilter,
   buildAudioRelayTracksForConfig,
   buildWorldClockFfmpegArgs,
   createWorldClockWorkspace,
@@ -38,6 +39,7 @@ import {
 import {
   startLiveAudioPcmRelay,
   type LiveAudioRelayHandle,
+  type LiveChimeKind,
 } from "./live-audio-relay";
 import {
   finalizeQuizRound,
@@ -50,6 +52,25 @@ import {
   syncQuizRoundState,
   type QuizLeaderboardSnapshot,
 } from "./live-quiz-chat";
+import {
+  closeLivePoll,
+  formatSubGoalBarText,
+  formatTickerOverlayText,
+  getLiveInteractiveSnapshot,
+  processInteractiveChatMessage,
+  setLiveBreakingBanner,
+  setLiveChannelStats,
+  setLiveSceneOverride,
+  startLivePoll,
+  type LiveInteractiveSnapshot,
+  type WorldClockSceneVisual,
+} from "./live-chat-commands";
+import {
+  getQuranReciter,
+  getQuranSurah,
+  type QuranReciterId,
+  type SacredCityId,
+} from "./sacred-live";
 import { generateCategoryDeck } from "./live-category-ai";
 import type { LiveCategoryId } from "./live-categories";
 import { logger } from "./logger";
@@ -82,6 +103,8 @@ export interface LiveFeederTelemetry {
   totalTracks: number | null;
   currentTrackTitle: string | null;
   startedAt: string | null;
+  audioEnergy: number | null;
+  currentSurahNumber: number | null;
 }
 
 export interface MaskedLiveBroadcast
@@ -110,12 +133,14 @@ export interface LiveMonitorSnapshot {
   status: string;
   concurrentViewers: number | null;
   likeCount: number | null;
+  subscriberCount: number | null;
   activeLiveChatId: string | null;
   pollingIntervalMillis: number;
   chatMessages: LiveChatMessageItem[];
   chatSupported: boolean;
   note: string | null;
   quizLeaderboard: QuizLeaderboardSnapshot | null;
+  interactive: LiveInteractiveSnapshot | null;
 }
 
 // ── Pure Helpers (Unit Testable) ─────────────────────────────────────────────
@@ -824,6 +849,8 @@ interface ActiveFeederState {
   currentTrackIndex: number | null;
   totalTracks: number | null;
   currentTrackTitle: string | null;
+  currentSurahNumber: number | null;
+  cachedSubscriberCount: number | null;
   abortController: AbortController;
   proc: ChildProcess | null;
   trackProc: ChildProcess | null;
@@ -852,6 +879,8 @@ export function getLiveFeederTelemetry(broadcastId?: number): LiveFeederTelemetr
     totalTracks: activeFeeder.totalTracks,
     currentTrackTitle: activeFeeder.currentTrackTitle,
     startedAt: new Date(activeFeeder.startedAt).toISOString(),
+    audioEnergy: activeFeeder.audioRelay ? activeFeeder.audioRelay.getAudioEnergyLevel() : null,
+    currentSurahNumber: activeFeeder.currentSurahNumber,
   };
 }
 
@@ -1556,22 +1585,29 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
   }
 
   const ambientLabel = worldClockConfig
-    ? worldClockConfig.audioMode === "ambient"
-      ? WORLD_CLOCK_AMBIENT_PRESETS.find((p) => p.id === worldClockConfig.ambientPreset)?.label ?? "Built-in Ambient"
-      : worldClockConfig.audioPlaylist.length > 1
-        ? `${worldClockConfig.audioPlaylist.length}-Track Playlist`
-        : worldClockConfig.audioTitle || worldClockConfig.audioUrl || "24/7 Audio Stream"
+    ? worldClockConfig.audioMode === "quran_all"
+      ? `All 114 Surahs · ${getQuranReciter(worldClockConfig.quranConfig?.reciterId).name}`
+      : worldClockConfig.audioMode === "ambient"
+        ? WORLD_CLOCK_AMBIENT_PRESETS.find((p) => p.id === worldClockConfig.ambientPreset)?.label ?? "Built-in Ambient"
+        : worldClockConfig.audioPlaylist.length > 1
+          ? `${worldClockConfig.audioPlaylist.length}-Track Playlist`
+          : worldClockConfig.audioTitle || worldClockConfig.audioUrl || "24/7 Audio Stream"
     : null;
 
   const startedAtAnchorMs = row.startedAt ? row.startedAt.getTime() : Date.now();
   const displayPrefix =
-    worldClockConfig?.screenMode === "pomodoro"
-      ? "Pomodoro Study"
-      : worldClockConfig?.screenMode === "quiz"
-        ? "Quiz Live"
-        : worldClockConfig?.screenMode === "category_cards"
-          ? `${worldClockConfig.category?.categoryId || "Category"} 24/7`
-          : "World Time";
+    worldClockConfig?.screenMode === "makkah_madinah"
+      ? "Makkah & Madinah 24/7"
+      : worldClockConfig?.screenMode === "pomodoro"
+        ? "Pomodoro Study"
+        : worldClockConfig?.screenMode === "quiz"
+          ? "Quiz Live"
+          : worldClockConfig?.screenMode === "category_cards"
+            ? `${worldClockConfig.category?.categoryId || "Category"} 24/7`
+            : "World Time";
+
+  const initialSurahNum =
+    worldClockConfig?.audioMode === "quran_all" ? (worldClockConfig.quranConfig?.startSurah ?? 1) : null;
 
   const state: ActiveFeederState = {
     broadcastId,
@@ -1583,7 +1619,9 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
     loopCount: 0,
     currentTrackIndex: 1,
     totalTracks: isWorldClock
-      ? Math.max(1, worldClockConfig?.audioMode === "url" ? worldClockConfig.audioPlaylist.length : 1)
+      ? worldClockConfig?.audioMode === "quran_all"
+        ? 114
+        : Math.max(1, worldClockConfig?.audioMode === "url" ? worldClockConfig.audioPlaylist.length : 1)
       : playlistItems.length,
     currentTrackTitle: isWorldClock
       ? `${displayPrefix} · ${ambientLabel}`
@@ -1591,6 +1629,8 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
         (playlistItems[0]?.type === "cloud_job"
           ? `Mission #${playlistItems[0].jobId}`
           : playlistItems[0]?.url || null),
+    currentSurahNumber: initialSurahNum,
+    cachedSubscriberCount: null,
     abortController: new AbortController(),
     proc: null,
     trackProc: null,
@@ -1626,8 +1666,14 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
             let nextDelay = 12_000;
             try {
               const cfg = state.worldClockConfig;
-              if (cfg?.screenMode === "quiz" && cfg.chatQuiz?.enabled) {
+              const needsChatPoll =
+                (cfg?.screenMode === "quiz" && cfg.chatQuiz?.enabled) ||
+                Boolean(cfg?.chatInteractive?.enabled);
+              if (needsChatPoll) {
                 const snap = await getBroadcastLiveMonitor(broadcastId);
+                if (typeof snap.subscriberCount === "number") {
+                  state.cachedSubscriberCount = snap.subscriberCount;
+                }
                 nextDelay = Math.max(8_000, Math.min(25_000, snap.pollingIntervalMillis || 10_000));
               }
             } catch {
@@ -1637,9 +1683,19 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
           }, delayMs);
         };
 
-        if (worldClockConfig.screenMode === "quiz" && worldClockConfig.chatQuiz?.enabled) {
+        if (
+          (worldClockConfig.screenMode === "quiz" && worldClockConfig.chatQuiz?.enabled) ||
+          worldClockConfig.chatInteractive?.enabled
+        ) {
           scheduleChatQuizPoll(6_000);
         }
+
+        // Prime subscriber count asynchronously for Sub Goal bar
+        void fetchChannelSubscriberCount(row.channelId)
+          .then((count) => {
+            if (typeof count === "number") state.cachedSubscriberCount = count;
+          })
+          .catch(() => {});
 
         try {
           while (!state.abortController.signal.aborted) {
@@ -1669,12 +1725,7 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
               let preparedAudio;
               if (shouldUseAudioPcmRelay(activeConfig)) {
                 const tracks = buildAudioRelayTracksForConfig(activeConfig, audioWorkDir);
-                const ambientFallback =
-                  activeConfig.ambientPreset === "soft_rain"
-                    ? "anoisesrc=color=pink:amplitude=0.06:sample_rate=44100,lowpass=f=1150,highpass=f=120,pan=stereo|c0=c0|c1=c0"
-                    : activeConfig.ambientPreset === "harmonic_chord"
-                      ? "aevalsrc=0.07*sin(2*PI*130.81*t)+0.05*sin(2*PI*196*t)+0.04*sin(2*PI*246.94*t)+0.03*sin(2*PI*329.63*t)*(0.75+0.25*sin(2*PI*0.12*t))|0.07*sin(2*PI*131.0*t)+0.05*sin(2*PI*195.8*t)+0.04*sin(2*PI*247.1*t)+0.03*sin(2*PI*329.9*t)*(0.75+0.25*cos(2*PI*0.12*t)):s=44100:c=stereo"
-                      : "aevalsrc=0.09*sin(2*PI*110*t)+0.06*sin(2*PI*165*t)+0.04*sin(2*PI*220*t)+0.03*sin(2*PI*277.18*t)|0.09*sin(2*PI*110.3*t)+0.06*sin(2*PI*164.8*t)+0.04*sin(2*PI*220.4*t)+0.03*sin(2*PI*277.5*t):s=44100:c=stereo";
+                const ambientFallback = buildAmbientAudioFilter(activeConfig.ambientPreset);
                 relay = await startLiveAudioPcmRelay({
                   tracks,
                   fallbackLavfi: ambientFallback,
@@ -1685,6 +1736,21 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
                     state.totalTracks = total;
                     state.currentTrackTitle = `${displayPrefix} · ${formattedLabel}`;
                     ws?.setAudioDisplayLabel(formattedLabel);
+
+                    if (activeConfig.audioMode === "quran_all") {
+                      const startNum = activeConfig.quranConfig?.startSurah ?? 1;
+                      const surahNum = ((startNum - 1 + (idx - 1)) % 114) + 1;
+                      const surahMeta = getQuranSurah(surahNum);
+                      const reciter = getQuranReciter(activeConfig.quranConfig?.reciterId);
+                      state.currentSurahNumber = surahMeta.number;
+                      const fullTitle = `${surahMeta.number}. ${surahMeta.name} — ${surahMeta.meaning} (${surahMeta.ayahs} Ayahs · ${surahMeta.revelation})`;
+                      const counterStr = `SURAH ${String(surahMeta.number).padStart(3, "0")} OF 114  ·  ${reciter.name.toUpperCase().slice(0, 32)}`;
+                      setLiveChannelStats(broadcastId, {
+                        currentSurahNumber: surahMeta.number,
+                        currentSurahLabel: `${surahMeta.number}. ${surahMeta.name}`,
+                      });
+                      ws?.setSurahOverlay(fullTitle, counterStr);
+                    }
                   },
                 });
                 state.audioRelay = relay;
@@ -1711,6 +1777,23 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
                 if (!ws) return;
                 const cfg = state.worldClockConfig ?? activeConfig;
                 const meta = ws.updateTick(new Date());
+
+                const iSnap = getLiveInteractiveSnapshot(broadcastId);
+                ws.setSubGoalOverlay(
+                  formatSubGoalBarText(
+                    state.cachedSubscriberCount ?? iSnap.lastSubscriberCount,
+                    cfg.subGoal.targetCount,
+                    cfg.subGoal.label
+                  )
+                );
+                ws.setTickerOverlay(
+                  formatTickerOverlayText(cfg.ticker.items, iSnap.breakingBanner ?? cfg.ticker.breakingText)
+                );
+                ws.setInteractiveOverlay(
+                  iSnap.poll.active
+                    ? iSnap.activePollSummaryLine
+                    : `${iSnap.reactionsSummaryLine}  ·  ${iSnap.activePollSummaryLine}`
+                );
 
                 if (meta.screenMode === "pomodoro" && meta.pomodoroPhase) {
                   if (prevPomodoroPhase && prevPomodoroPhase !== meta.pomodoroPhase && cfg.enableChimes) {
@@ -1768,6 +1851,7 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
               const args = buildWorldClockFfmpegArgs({
                 backdropPngPath: ws.backdropPngPath,
                 liveFilterScriptPath: ws.liveFilterScriptPath,
+                complexFilterScriptPath: ws.complexFilterScriptPath,
                 rtmpDestination,
                 audio: preparedAudio,
               });
@@ -2033,7 +2117,7 @@ export async function toggleLiveBroadcastAutoResume(
 }
 
 export function selectAutoResumeBroadcastCandidate<
-  T extends { id: number; sourceMode: string; autoResume: boolean; status: string }
+  T extends { id: number; title?: string; sourceMode: string; autoResume: boolean; status: string }
 >(rows: T[]): T | null {
   for (const row of rows) {
     if (
@@ -2130,14 +2214,19 @@ export async function createYouTubeLiveBroadcast(input: {
   autoResume?: boolean;
   autoThumbnail?: boolean;
   thumbnailOffsetSecs?: number;
-  worldClockConfig?: (Partial<
-    Omit<WorldClockConfig, "cities" | "pomodoro" | "category" | "audioPlaylist" | "chatQuiz" | "autoRefresh">
+  worldClockConfig?: Partial<
+    Omit<WorldClockConfig, "cities" | "pomodoro" | "category" | "audioPlaylist" | "chatQuiz" | "autoRefresh" | "sacred" | "quranConfig" | "subGoal" | "ticker" | "chatInteractive">
   > & {
     cities?: Array<{ id?: string; label: string; timeZone: string }>;
     pomodoro?: Partial<WorldClockConfig["pomodoro"]>;
     audioPlaylist?: Array<{ id?: string; url: string; title?: string | null }>;
     chatQuiz?: Partial<WorldClockConfig["chatQuiz"]>;
     autoRefresh?: Partial<WorldClockConfig["autoRefresh"]>;
+    sacred?: Partial<WorldClockConfig["sacred"]>;
+    quranConfig?: Partial<WorldClockConfig["quranConfig"]>;
+    subGoal?: Partial<WorldClockConfig["subGoal"]>;
+    ticker?: Partial<WorldClockConfig["ticker"]>;
+    chatInteractive?: Partial<WorldClockConfig["chatInteractive"]>;
     category?: Partial<Omit<NonNullable<WorldClockConfig["category"]>, "cards">> & {
       cards?: Array<{
         id?: string;
@@ -2149,7 +2238,7 @@ export async function createYouTubeLiveBroadcast(input: {
         correctIndex?: number;
       }>;
     };
-  }) | null;
+  } | null;
 }): Promise<MaskedLiveBroadcast> {
   let normalizedWorldClock: WorldClockConfig | null = null;
   if (input.sourceMode === "world_clock") {
@@ -2716,6 +2805,31 @@ export async function captureAndUploadLiveThumbnail(
   }
 }
 
+const subscriberCountCache = new Map<number, { count: number | null; fetchedAt: number }>();
+
+async function fetchChannelSubscriberCount(channelId: number | null): Promise<number | null> {
+  const key = channelId ?? 0;
+  const cached = subscriberCountCache.get(key);
+  if (cached && Date.now() - cached.fetchedAt < 120_000) {
+    return cached.count;
+  }
+  try {
+    const oauth2Client = await getYouTubeOAuth2Client(channelId);
+    const yt = createYouTubeClient(oauth2Client);
+    const res = await yt.channels.list({
+      mine: true,
+      part: ["statistics"],
+    });
+    const rawCount = res.data.items?.[0]?.statistics?.subscriberCount;
+    const count = rawCount ? parseInt(rawCount, 10) : NaN;
+    const val = !Number.isNaN(count) && count >= 0 ? count : null;
+    subscriberCountCache.set(key, { count: val, fetchedAt: Date.now() });
+    return val;
+  } catch {
+    return cached?.count ?? null;
+  }
+}
+
 const liveChatCache = new Map<
   number,
   {
@@ -2740,6 +2854,10 @@ export async function getBroadcastLiveMonitor(
   const quizLeaderboard = isQuizBroadcast
     ? getQuizLeaderboardSnapshot(broadcastId, Boolean(wcCfg?.chatQuiz?.enabled))
     : null;
+  const subscriberCount = await fetchChannelSubscriberCount(row.channelId);
+  if (wcCfg) {
+    setLiveChannelStats(broadcastId, { subscriberCount });
+  }
 
   if (!row.youtubeBroadcastId) {
     return {
@@ -2748,12 +2866,14 @@ export async function getBroadcastLiveMonitor(
       status: row.status,
       concurrentViewers: null,
       likeCount: null,
+      subscriberCount,
       activeLiveChatId: null,
       pollingIntervalMillis: 10_000,
       chatMessages: [],
       chatSupported: false,
       note: "Broadcast does not have a YouTube video ID yet.",
       quizLeaderboard,
+      interactive: wcCfg ? getLiveInteractiveSnapshot(broadcastId) : null,
     };
   }
 
@@ -2825,12 +2945,13 @@ export async function getBroadcastLiveMonitor(
         if (!msgId || !text) continue;
         const authorName = item.authorDetails?.displayName || "Viewer";
         const playerKey = item.authorDetails?.channelId || authorName;
+        const isOwner = Boolean(item.authorDetails?.isChatOwner);
 
         incoming.push({
           id: msgId,
           authorName,
           authorProfileImageUrl: item.authorDetails?.profileImageUrl || null,
-          isOwner: Boolean(item.authorDetails?.isChatOwner),
+          isOwner,
           isModerator: Boolean(item.authorDetails?.isChatModerator),
           messageText: text,
           publishedAt: item.snippet?.publishedAt || null,
@@ -2840,7 +2961,7 @@ export async function getBroadcastLiveMonitor(
           isQuizBroadcast &&
           wcCfg?.chatQuiz?.enabled &&
           activeFeeder?.broadcastId === broadcastId &&
-          !item.authorDetails?.isChatOwner
+          !isOwner
         ) {
           recordQuizChatVote({
             broadcastId,
@@ -2851,6 +2972,49 @@ export async function getBroadcastLiveMonitor(
             cardIndex: activeFeeder.currentQuizCardIndex,
             phase: activeFeeder.currentQuizPhase,
           });
+        }
+
+        if (wcCfg?.chatInteractive?.enabled) {
+          const cmdRes = processInteractiveChatMessage({
+            broadcastId,
+            messageId: msgId,
+            playerKey,
+            displayName: authorName,
+            messageText: text,
+            isOwner,
+            autoSwitchThreshold: wcCfg.chatInteractive.autoSwitchVotes,
+          });
+          if (cmdRes.matched) {
+            if (
+              cmdRes.requestedSurahNumber &&
+              wcCfg.chatInteractive.allowSurahCommands &&
+              activeFeeder?.broadcastId === broadcastId &&
+              activeFeeder.audioRelay &&
+              wcCfg.audioMode === "quran_all"
+            ) {
+              const startNum = wcCfg.quranConfig?.startSurah ?? 1;
+              const queueIdx = (cmdRes.requestedSurahNumber - startNum + 114) % 114;
+              activeFeeder.audioRelay.jumpToTrack(queueIdx);
+              if (wcCfg.enableChimes) {
+                activeFeeder.audioRelay.triggerChime("makkah_chime");
+              }
+            }
+            if (
+              cmdRes.switchedSceneVisual &&
+              wcCfg.chatInteractive.allowSceneCommands &&
+              activeFeeder?.broadcastId === broadcastId
+            ) {
+              const nextCfg: WorldClockConfig = {
+                ...wcCfg,
+                sceneVisual: cmdRes.switchedSceneVisual,
+              };
+              activeFeeder.worldClockConfig = nextCfg;
+              activeFeeder.workspace?.updateConfig(nextCfg);
+              if (wcCfg.enableChimes) {
+                activeFeeder.audioRelay?.triggerChime("soft_bell");
+              }
+            }
+          }
         }
       }
 
@@ -2887,6 +3051,7 @@ export async function getBroadcastLiveMonitor(
     status: row.status,
     concurrentViewers,
     likeCount,
+    subscriberCount,
     activeLiveChatId,
     pollingIntervalMillis,
     chatMessages: cached.messages,
@@ -2895,6 +3060,7 @@ export async function getBroadcastLiveMonitor(
     quizLeaderboard: isQuizBroadcast
       ? getQuizLeaderboardSnapshot(broadcastId, Boolean(wcCfg?.chatQuiz?.enabled))
       : null,
+    interactive: wcCfg ? getLiveInteractiveSnapshot(broadcastId) : null,
   };
 }
 
@@ -2964,6 +3130,181 @@ export function resetBroadcastQuizLeaderboard(broadcastId: number): QuizLeaderbo
     );
   }
   return snap;
+}
+
+export type BroadcastDirectorAction =
+  | { type: "set_scene"; sceneVisual: WorldClockSceneVisual }
+  | { type: "set_sacred_city"; cityId: SacredCityId }
+  | { type: "jump_surah"; surahNumber: number; reciterId?: QuranReciterId }
+  | { type: "push_breaking"; text: string | null }
+  | { type: "start_poll"; question: string; option1: string; option2: string }
+  | { type: "close_poll" }
+  | { type: "trigger_chime"; chime: LiveChimeKind }
+  | { type: "simulate_chat"; viewerName?: string; messageText: string };
+
+export async function executeBroadcastDirectorAction(
+  broadcastId: number,
+  action: BroadcastDirectorAction
+): Promise<{
+  ok: true;
+  broadcast: MaskedLiveBroadcast;
+  interactive: LiveInteractiveSnapshot;
+  quizLeaderboard: QuizLeaderboardSnapshot | null;
+}> {
+  const [row] = await db
+    .select()
+    .from(liveBroadcastsTable)
+    .where(eq(liveBroadcastsTable.id, broadcastId))
+    .limit(1);
+  if (!row) throw new Error("Broadcast not found.");
+
+  let cfg = normalizeWorldClockConfig(parseWorldClockConfigJson(row.worldClockConfigJson) ?? {});
+  let persistConfig = false;
+
+  if (action.type === "set_scene") {
+    cfg = { ...cfg, sceneVisual: action.sceneVisual };
+    persistConfig = true;
+    setLiveSceneOverride(broadcastId, action.sceneVisual);
+    if (activeFeeder?.broadcastId === broadcastId) {
+      activeFeeder.worldClockConfig = cfg;
+      activeFeeder.workspace?.updateConfig(cfg);
+      activeFeeder.audioRelay?.triggerChime("soft_bell");
+    }
+  } else if (action.type === "set_sacred_city") {
+    cfg = {
+      ...cfg,
+      sacred: { ...cfg.sacred, cityId: action.cityId },
+      sceneVisual:
+        action.cityId === "madinah"
+          ? "madinah_nabawi"
+          : action.cityId === "makkah"
+            ? "makkah_haram"
+            : cfg.sceneVisual,
+    };
+    persistConfig = true;
+    if (activeFeeder?.broadcastId === broadcastId) {
+      activeFeeder.worldClockConfig = cfg;
+      activeFeeder.workspace?.updateConfig(cfg);
+    }
+  } else if (action.type === "jump_surah") {
+    const surah = getQuranSurah(action.surahNumber);
+    const reciter = getQuranReciter(action.reciterId ?? cfg.quranConfig.reciterId);
+    cfg = {
+      ...cfg,
+      quranConfig: {
+        ...cfg.quranConfig,
+        reciterId: reciter.id,
+        startSurah: cfg.quranConfig.startSurah,
+      },
+    };
+    setLiveChannelStats(broadcastId, {
+      currentSurahNumber: surah.number,
+      currentSurahLabel: `${surah.number}. ${surah.name}`,
+    });
+    if (activeFeeder?.broadcastId === broadcastId) {
+      activeFeeder.currentSurahNumber = surah.number;
+      if (activeFeeder.audioRelay && cfg.audioMode === "quran_all") {
+        const startNum = cfg.quranConfig.startSurah || 1;
+        const queueIdx = (surah.number - startNum + 114) % 114;
+        activeFeeder.audioRelay.jumpToTrack(queueIdx);
+        activeFeeder.audioRelay.triggerChime("makkah_chime");
+      }
+      activeFeeder.workspace?.setSurahOverlay(
+        `${surah.number}. ${surah.name} — ${surah.meaning} (${surah.ayahs} Ayahs · ${surah.revelation})`,
+        `SURAH ${String(surah.number).padStart(3, "0")} OF 114  ·  ${reciter.name.toUpperCase().slice(0, 32)}`
+      );
+    }
+  } else if (action.type === "push_breaking") {
+    const clean = action.text ? action.text.trim().slice(0, 110) : null;
+    cfg = { ...cfg, ticker: { ...cfg.ticker, breakingText: clean || null } };
+    persistConfig = true;
+    setLiveBreakingBanner(broadcastId, clean);
+    if (activeFeeder?.broadcastId === broadcastId) {
+      activeFeeder.worldClockConfig = cfg;
+      activeFeeder.workspace?.setTickerOverlay(
+        formatTickerOverlayText(cfg.ticker.items, clean)
+      );
+      if (clean) activeFeeder.audioRelay?.triggerChime("soft_bell");
+    }
+  } else if (action.type === "start_poll") {
+    const snap = startLivePoll(broadcastId, action.question, action.option1, action.option2);
+    if (activeFeeder?.broadcastId === broadcastId) {
+      activeFeeder.workspace?.setInteractiveOverlay(snap.activePollSummaryLine);
+      activeFeeder.audioRelay?.triggerChime("quiz_reveal");
+    }
+  } else if (action.type === "close_poll") {
+    const snap = closeLivePoll(broadcastId);
+    if (activeFeeder?.broadcastId === broadcastId) {
+      activeFeeder.workspace?.setInteractiveOverlay(snap.reactionsSummaryLine);
+    }
+  } else if (action.type === "trigger_chime") {
+    if (activeFeeder?.broadcastId === broadcastId) {
+      activeFeeder.audioRelay?.triggerChime(action.chime);
+    }
+  } else if (action.type === "simulate_chat") {
+    const viewerName = action.viewerName?.trim().slice(0, 26) || "Viewer";
+    const msgId = `sim-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const playerKey = `sim-${viewerName.toLowerCase()}`;
+
+    if (cfg.screenMode === "quiz" && cfg.chatQuiz.enabled) {
+      recordQuizChatVote({
+        broadcastId,
+        messageId: msgId,
+        playerKey,
+        displayName: viewerName,
+        messageText: action.messageText,
+        cardIndex: activeFeeder?.broadcastId === broadcastId ? activeFeeder.currentQuizCardIndex : 0,
+        phase: activeFeeder?.broadcastId === broadcastId ? activeFeeder.currentQuizPhase : "think",
+      });
+    }
+
+    const res = processInteractiveChatMessage({
+      broadcastId,
+      messageId: msgId,
+      playerKey,
+      displayName: viewerName,
+      messageText: action.messageText,
+      bypassCooldown: true,
+      autoSwitchThreshold: 1,
+    });
+
+    if (res.switchedSceneVisual) {
+      cfg = { ...cfg, sceneVisual: res.switchedSceneVisual };
+      persistConfig = true;
+      if (activeFeeder?.broadcastId === broadcastId) {
+        activeFeeder.worldClockConfig = cfg;
+        activeFeeder.workspace?.updateConfig(cfg);
+      }
+    }
+    if (res.requestedSurahNumber && activeFeeder?.broadcastId === broadcastId && activeFeeder.audioRelay && cfg.audioMode === "quran_all") {
+      const startNum = cfg.quranConfig.startSurah || 1;
+      const queueIdx = (res.requestedSurahNumber - startNum + 114) % 114;
+      activeFeeder.audioRelay.jumpToTrack(queueIdx);
+    }
+  }
+
+  let updatedRow = row;
+  if (persistConfig) {
+    const [saved] = await db
+      .update(liveBroadcastsTable)
+      .set({
+        worldClockConfigJson: JSON.stringify(cfg),
+        updatedAt: new Date(),
+      })
+      .where(eq(liveBroadcastsTable.id, broadcastId))
+      .returning();
+    if (saved) updatedRow = saved;
+  }
+
+  return {
+    ok: true,
+    broadcast: maskBroadcastRecord(updatedRow),
+    interactive: getLiveInteractiveSnapshot(broadcastId),
+    quizLeaderboard:
+      cfg.screenMode === "quiz"
+        ? getQuizLeaderboardSnapshot(broadcastId, Boolean(cfg.chatQuiz?.enabled))
+        : null,
+  };
 }
 
 export async function refreshBroadcastCategoryDeckNow(

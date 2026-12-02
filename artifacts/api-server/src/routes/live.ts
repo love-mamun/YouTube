@@ -7,6 +7,7 @@ import {
   captureAndUploadLiveThumbnail,
   createYouTubeLiveBroadcast,
   deleteYouTubeLiveBroadcast,
+  executeBroadcastDirectorAction,
   extractYouTubeApiError,
   getBroadcastLiveMonitor,
   listLiveBroadcastsMasked,
@@ -106,27 +107,89 @@ const AiAutoRefreshConfigSchema = zod.object({
   lastError: zod.string().max(300).nullable().optional(),
 });
 
+const SceneVisualSchema = zod.enum([
+  "auto",
+  "makkah_haram",
+  "madinah_nabawi",
+  "cosmos_earth",
+  "coral_aquarium",
+  "lofi_study",
+  "custom_video",
+]);
+
+const SacredLiveConfigSchema = zod.object({
+  cityId: zod.enum(["makkah", "madinah", "dhaka", "istanbul", "london", "new_york", "jakarta"]).default("makkah"),
+  showMadinahClock: zod.boolean().default(true),
+  showPrayerTimes: zod.boolean().default(true),
+  showHijriDate: zod.boolean().default(true),
+  reflectionRotateSeconds: zod.number().int().min(10).max(300).default(35),
+});
+
+const QuranPlaylistConfigSchema = zod.object({
+  reciterId: zod.enum(["sudais", "maher", "alafasy"]).default("sudais"),
+  startSurah: zod.number().int().min(1).max(114).default(1),
+  autoContinue: zod.boolean().default(true),
+});
+
+const LiveSubGoalConfigSchema = zod.object({
+  enabled: zod.boolean().default(true),
+  targetCount: zod.number().int().min(10).max(100_000_000).default(1000),
+  label: zod.string().trim().max(60).default("Subscribe to join 24/7 Live"),
+});
+
+const LiveTickerConfigSchema = zod.object({
+  enabled: zod.boolean().default(true),
+  items: zod.array(zod.string().trim().max(100)).max(10).default([]),
+  breakingText: zod.string().trim().max(110).nullable().optional(),
+});
+
+const LiveChatInteractiveConfigSchema = zod.object({
+  enabled: zod.boolean().default(true),
+  allowSceneCommands: zod.boolean().default(true),
+  allowSurahCommands: zod.boolean().default(true),
+  autoSwitchVotes: zod.number().int().min(1).max(50).default(3),
+});
+
 const WorldClockConfigSchema = zod.object({
-  screenMode: zod.enum(["world_clock", "pomodoro", "category_cards", "quiz"]).default("world_clock"),
+  screenMode: zod
+    .enum(["makkah_madinah", "world_clock", "pomodoro", "category_cards", "quiz"])
+    .default("world_clock"),
   theme: zod
     .enum(["obsidian", "observatory", "emerald", "amber_archive", "violet_cosmos"])
     .default("obsidian"),
+  sceneVisual: SceneVisualSchema.default("auto"),
   headline: zod.string().trim().max(60).optional(),
   tagline: zod.string().trim().max(90).optional(),
   timeFormat: zod.enum(["12h", "24h"]).default("12h"),
   showSeconds: zod.boolean().default(true),
   cities: zod.array(WorldClockCitySchema).min(1).max(7).optional(),
-  audioMode: zod.enum(["ambient", "url"]).default("ambient"),
+  audioMode: zod.enum(["ambient", "url", "quran_all"]).default("ambient"),
   audioUrl: zod.string().trim().max(2048).nullable().optional(),
   audioTitle: zod.string().trim().max(120).nullable().optional(),
   audioPlaylist: zod.array(WorldClockAudioTrackSchema).max(12).optional(),
   enableChimes: zod.boolean().default(true),
-  ambientPreset: zod.enum(["warm_drone", "soft_rain", "harmonic_chord"]).default("warm_drone"),
+  ambientPreset: zod
+    .enum([
+      "warm_drone",
+      "soft_rain",
+      "harmonic_chord",
+      "makkah_peace",
+      "ocean_waves",
+      "midnight_lofi",
+      "rain_thunder",
+    ])
+    .default("warm_drone"),
   backgroundImageUrl: zod.string().trim().max(2048).nullable().optional(),
+  backgroundVideoUrl: zod.string().trim().max(2048).nullable().optional(),
   pomodoro: PomodoroConfigSchema.optional(),
   category: LiveCategoryConfigSchema.optional(),
   chatQuiz: ChatQuizConfigSchema.optional(),
   autoRefresh: AiAutoRefreshConfigSchema.optional(),
+  sacred: SacredLiveConfigSchema.optional(),
+  quranConfig: QuranPlaylistConfigSchema.optional(),
+  subGoal: LiveSubGoalConfigSchema.optional(),
+  ticker: LiveTickerConfigSchema.optional(),
+  chatInteractive: LiveChatInteractiveConfigSchema.optional(),
 });
 
 const PlaylistItemSchema = zod.object({
@@ -555,6 +618,75 @@ router.post("/live/broadcasts/:id/quiz-reset", async (req, res): Promise<void> =
   try {
     const leaderboard = resetBroadcastQuizLeaderboard(id);
     res.json({ ok: true, leaderboard });
+  } catch (err) {
+    sendLiveError(res, err, 400);
+  }
+});
+
+const DirectorActionSchema = zod.discriminatedUnion("type", [
+  zod.object({
+    type: zod.literal("set_scene"),
+    sceneVisual: SceneVisualSchema,
+  }),
+  zod.object({
+    type: zod.literal("set_sacred_city"),
+    cityId: zod.enum(["makkah", "madinah", "dhaka", "istanbul", "london", "new_york", "jakarta"]),
+  }),
+  zod.object({
+    type: zod.literal("jump_surah"),
+    surahNumber: zod.number().int().min(1).max(114),
+    reciterId: zod.enum(["sudais", "maher", "alafasy"]).optional(),
+  }),
+  zod.object({
+    type: zod.literal("push_breaking"),
+    text: zod.string().trim().max(110).nullable(),
+  }),
+  zod.object({
+    type: zod.literal("start_poll"),
+    question: zod.string().trim().min(1).max(90),
+    option1: zod.string().trim().min(1).max(32),
+    option2: zod.string().trim().min(1).max(32),
+  }),
+  zod.object({
+    type: zod.literal("close_poll"),
+  }),
+  zod.object({
+    type: zod.literal("trigger_chime"),
+    chime: zod.enum([
+      "pomodoro_focus",
+      "pomodoro_break",
+      "quiz_reveal",
+      "makkah_chime",
+      "sub_milestone",
+      "applause_swell",
+      "soft_bell",
+    ]),
+  }),
+  zod.object({
+    type: zod.literal("simulate_chat"),
+    viewerName: zod.string().trim().max(26).optional(),
+    messageText: zod.string().trim().min(1).max(96),
+  }),
+]);
+
+router.post("/live/broadcasts/:id/director", async (req, res): Promise<void> => {
+  const id = parseIdParam(req.params.id);
+  if (!id) {
+    res.status(400).json({ error: "Invalid broadcast ID." });
+    return;
+  }
+
+  const parsed = DirectorActionSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({
+      error: parsed.error.issues[0]?.message || "Invalid live director action.",
+    });
+    return;
+  }
+
+  try {
+    const result = await executeBroadcastDirectorAction(id, parsed.data);
+    res.json(result);
   } catch (err) {
     sendLiveError(res, err, 400);
   }

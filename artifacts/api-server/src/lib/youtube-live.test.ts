@@ -20,6 +20,7 @@ import {
 } from "./youtube-live";
 import {
   buildAmbientAudioFilter,
+  buildAudioRelayTracksForConfig,
   buildWorldClockFfmpegArgs,
   computePomodoroState,
   formatWorldClockLines,
@@ -27,6 +28,7 @@ import {
   isValidIanaTimeZone,
   normalizePomodoroConfig,
   normalizeWorldClockConfig,
+  resolveSceneBackdropFileName,
   shouldUseAudioPcmRelay,
   wrapStudyQuoteLines,
 } from "./world-clock-live";
@@ -48,6 +50,24 @@ import {
   syncQuizRoundState,
 } from "./live-quiz-chat";
 import { generateChimePcmBuffer, mixPcmStereo16Clamp } from "./live-audio-relay";
+import {
+  QURAN_SURAHS,
+  buildSurahAudioUrls,
+  computeSacredTimesSnapshot,
+  formatHijriDate,
+  getQuranSurah,
+  parseSurahQuery,
+} from "./sacred-live";
+import {
+  closeLivePoll,
+  formatSubGoalBarText,
+  formatTickerOverlayText,
+  getLiveInteractiveSnapshot,
+  parseLiveChatCommand,
+  processInteractiveChatMessage,
+  resetLiveInteractiveState,
+  startLivePoll,
+} from "./live-chat-commands";
 import { getCategoryAiStatus } from "./live-category-ai";
 import { deleteConfig, getConfig, getConfigWithSource, setConfig } from "./app-config";
 import { ALLOWED_CREDENTIAL_KEYS } from "../routes/settings";
@@ -433,7 +453,7 @@ test("world-clock-live normalizes config, validates timezones, formats cities, a
   assert.ok(ambientArgs.includes("stillimage"));
   assert.ok(ambientArgs.includes("-threads"));
   assert.ok(ambientArgs.includes("1"));
-  assert.ok(ambientArgs.includes("300k"));
+  assert.ok(ambientArgs.includes("350k"));
   assert.ok(ambientArgs.includes("-filter_script:v"));
   assert.equal(ambientArgs.slice(-3).join(" "), "-f flv rtmp://a.rtmp.youtube.com/live2/secret-key");
 
@@ -991,6 +1011,177 @@ test("normalizeWorldClockConfig preserves audioPlaylist, enableChimes, chatQuiz,
   assert.ok(relayArgs.includes("44100"));
   assert.ok(relayArgs.includes("http://127.0.0.1:45555/audio.pcm"));
   assert.equal(relayArgs.slice(-3).join(" "), "-f flv rtmp://a.rtmp.youtube.com/live2/secret-key");
+});
+
+test("sacred-live provides all 114 Surahs sequentially, parses queries, and computes prayer times & Hijri date", () => {
+  assert.equal(QURAN_SURAHS.length, 114);
+  assert.equal(getQuranSurah(1).name, "Al-Fatihah");
+  assert.equal(getQuranSurah(36).name, "Ya-Sin");
+  assert.equal(getQuranSurah(114).name, "An-Nas");
+
+  assert.equal(parseSurahQuery("36"), 36);
+  assert.equal(parseSurahQuery("yasin"), 36);
+  assert.equal(parseSurahQuery("al-kahf"), 18);
+  assert.equal(parseSurahQuery("999"), null);
+
+  const surah36Urls = buildSurahAudioUrls("sudais", 36);
+  assert.equal(surah36Urls.paddedNumber, "036");
+  assert.match(surah36Urls.primaryUrl, /\/036\.mp3$/);
+  assert.ok(surah36Urls.fallbackUrl);
+
+  const makkahSnap = computeSacredTimesSnapshot({
+    cityId: "makkah",
+    date: new Date("2026-12-01T10:00:00Z"),
+    timeFormat: "12h",
+  });
+  assert.equal(makkahSnap.prayers.length, 6);
+  assert.equal(makkahSnap.prayers.filter((p) => p.isNext).length, 1);
+  assert.match(makkahSnap.countdownText, /^\d{2}:\d{2}:\d{2}$/);
+  assert.ok(formatHijriDate(new Date("2026-12-01T10:00:00Z")).length > 5);
+});
+
+test("live-chat-commands parses viewer commands, enforces scene vote threshold & polls cleanly", () => {
+  assert.deepEqual(parseLiveChatCommand("!makkah"), {
+    type: "scene",
+    scene: "makkah",
+    sceneVisual: "makkah_haram",
+  });
+  assert.deepEqual(parseLiveChatCommand("!madinah"), {
+    type: "scene",
+    scene: "madinah",
+    sceneVisual: "madinah_nabawi",
+  });
+  assert.deepEqual(parseLiveChatCommand("!earth"), {
+    type: "scene",
+    scene: "earth",
+    sceneVisual: "cosmos_earth",
+  });
+  assert.deepEqual(parseLiveChatCommand("!surah 36"), {
+    type: "surah",
+    query: "36",
+    surahNumber: 36,
+  });
+  assert.deepEqual(parseLiveChatCommand("!poll 2"), {
+    type: "poll",
+    option: 2,
+  });
+  assert.equal(parseLiveChatCommand("hello everyone"), null);
+
+  const bId = 88421;
+  resetLiveInteractiveState(bId);
+  startLivePoll(bId, "Next Backdrop?", "Makkah", "Madinah");
+
+  const vote1 = processInteractiveChatMessage({
+    broadcastId: bId,
+    messageId: "c1",
+    playerKey: "u1",
+    displayName: "Zayd",
+    messageText: "!poll 1",
+    autoSwitchThreshold: 2,
+  });
+  assert.equal(vote1.matched, true);
+
+  // Duplicate poll vote from same user does not double count
+  processInteractiveChatMessage({
+    broadcastId: bId,
+    messageId: "c2",
+    playerKey: "u1",
+    displayName: "Zayd",
+    messageText: "!poll 2",
+    bypassCooldown: true,
+    autoSwitchThreshold: 2,
+  });
+
+  // 2 votes for !madinah crosses threshold=2 -> triggers scene switch
+  processInteractiveChatMessage({
+    broadcastId: bId,
+    messageId: "c3",
+    playerKey: "u2",
+    displayName: "Amina",
+    messageText: "!madinah",
+    autoSwitchThreshold: 2,
+  });
+  const sRes = processInteractiveChatMessage({
+    broadcastId: bId,
+    messageId: "c4",
+    playerKey: "u3",
+    displayName: "Bilal",
+    messageText: "!madinah",
+    autoSwitchThreshold: 2,
+  });
+  assert.equal(sRes.switchedSceneVisual, "madinah_nabawi");
+
+  const snap = getLiveInteractiveSnapshot(bId);
+  assert.equal(snap.poll.count1, 1);
+  assert.equal(snap.poll.count2, 0);
+  closeLivePoll(bId);
+  assert.equal(getLiveInteractiveSnapshot(bId).poll.active, false);
+
+  assert.match(formatSubGoalBarText(450, 1000), /450 \/ 1,000.*45%/);
+  assert.match(formatTickerOverlayText(["Item A", "Item B"], "Breaking"), /LIVE ALERT: Breaking/);
+});
+
+test("quran_all builds 114 sequential tracks, new ambient filters validate, and FFmpeg complexFilterScript wires showfreqs", () => {
+  const cfg = normalizeWorldClockConfig({
+    screenMode: "makkah_madinah",
+    audioMode: "quran_all",
+    quranConfig: {
+      reciterId: "sudais",
+      startSurah: 18,
+      autoContinue: true,
+    },
+  });
+  assert.equal(cfg.screenMode, "makkah_madinah");
+  assert.equal(shouldUseAudioPcmRelay(cfg), true);
+
+  const tracks = buildAudioRelayTracksForConfig(cfg, "/tmp/test-aud");
+  assert.equal(tracks.length, 114);
+  assert.match(tracks[0].label, /^Surah 018/);
+  assert.match(tracks[1].label, /^Surah 019/);
+  assert.match(tracks[tracks.length - 1].label, /^Surah 017/);
+
+  for (const preset of ["makkah_peace", "ocean_waves", "midnight_lofi", "rain_thunder"] as const) {
+    const f = buildAmbientAudioFilter(preset);
+    assert.match(f, /44100/);
+  }
+  // Ensure ocean_waves and rain_thunder keep tremolo frequency >= 0.1
+  assert.match(buildAmbientAudioFilter("ocean_waves"), /tremolo=f=0\.14/);
+  assert.match(buildAmbientAudioFilter("rain_thunder"), /tremolo=f=0\.11/);
+
+  assert.equal(
+    resolveSceneBackdropFileName(
+      cfg.sceneVisual,
+      cfg.screenMode,
+      cfg.category?.categoryId,
+      cfg.sacred.cityId
+    ),
+    "makkah-haram.jpg"
+  );
+
+  const complexArgs = buildWorldClockFfmpegArgs({
+    backdropPngPath: "/tmp/backdrop.png",
+    liveFilterScriptPath: "/tmp/live.vf",
+    complexFilterScriptPath: "/tmp/complex.vf",
+    rtmpDestination: "rtmp://a.rtmp.youtube.com/live2/secret-key",
+    audio: {
+      kind: "lavfi",
+      lavfiInput: buildAmbientAudioFilter("makkah_peace"),
+      displayLabel: "Haramain Sanctuary",
+      isInfinite: true,
+      httpProxy: null,
+      audioHeaders: null,
+    },
+  });
+  assert.ok(complexArgs.includes("-filter_complex_script"));
+  assert.ok(complexArgs.includes("/tmp/complex.vf"));
+  assert.ok(complexArgs.includes("[vout]"));
+  assert.ok(complexArgs.includes("[aout]"));
+  assert.equal(complexArgs.includes("-filter_script:v"), false);
+
+  const makkahChime = generateChimePcmBuffer("makkah_chime");
+  const subChime = generateChimePcmBuffer("sub_milestone");
+  assert.ok(makkahChime.length > 44_100 * 4);
+  assert.ok(subChime.length > 44_100 * 4);
 });
 
 

@@ -8,6 +8,11 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import {
+  BroadcastStage,
+  type StageBurstItem,
+  type WorldClockSceneVisual,
+} from "@/components/broadcast-stage";
+import {
   Clock,
   Music,
   Radio,
@@ -39,24 +44,16 @@ import {
   RotateCcw,
   Pause,
   Brain,
-  Gamepad2,
-  CloudRain,
-  Rocket,
-  Newspaper,
-  Cpu,
-  Puzzle,
-  Hourglass,
-  TrendingUp,
-  Landmark,
-  Waves,
-  Globe,
-  Palette,
   Wand2,
   Pencil,
   Check,
   Trophy,
   Bell,
   ListMusic,
+  MoonStar,
+  Sliders,
+  Megaphone,
+  BookOpen,
 } from "lucide-react";
 import {
   AuthLoadingState,
@@ -72,13 +69,44 @@ import {
   type LiveCategoryId,
   type LiveCategoryPreset,
 } from "@/lib/live-categories";
+import {
+  QURAN_RECITERS,
+  QURAN_SURAHS,
+  SACRED_CITIES,
+  buildSurahAudioUrls,
+  getQuranReciter,
+  getQuranSurah,
+  type QuranReciterId,
+  type SacredCityId,
+} from "@/lib/sacred-live";
 
 const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
 
-type WorldClockScreenMode = "world_clock" | "pomodoro" | "category_cards" | "quiz";
+type WorldClockScreenMode =
+  | "makkah_madinah"
+  | "world_clock"
+  | "pomodoro"
+  | "category_cards"
+  | "quiz";
 type WorldClockTheme = LiveBroadcastThemeId;
-type WorldClockAudioMode = "ambient" | "url";
-type WorldClockAmbientPreset = "warm_drone" | "soft_rain" | "harmonic_chord";
+type WorldClockAudioMode = "ambient" | "url" | "quran_all";
+type WorldClockAmbientPreset =
+  | "makkah_peace"
+  | "ocean_waves"
+  | "midnight_lofi"
+  | "rain_thunder"
+  | "warm_drone"
+  | "soft_rain"
+  | "harmonic_chord";
+
+type LiveChimeKind =
+  | "pomodoro_focus"
+  | "pomodoro_break"
+  | "quiz_reveal"
+  | "makkah_chime"
+  | "sub_milestone"
+  | "applause_swell"
+  | "soft_bell";
 
 interface WorldClockCity {
   id: string;
@@ -121,9 +149,43 @@ interface AiAutoRefreshConfig {
   lastError: string | null;
 }
 
+interface SacredLiveConfig {
+  cityId: SacredCityId;
+  showMadinahClock: boolean;
+  showPrayerTimes: boolean;
+  showHijriDate: boolean;
+  reflectionRotateSeconds: number;
+}
+
+interface QuranPlaylistConfig {
+  reciterId: QuranReciterId;
+  startSurah: number;
+  autoContinue: boolean;
+}
+
+interface LiveSubGoalConfig {
+  enabled: boolean;
+  targetCount: number;
+  label: string;
+}
+
+interface LiveTickerConfig {
+  enabled: boolean;
+  items: string[];
+  breakingText: string | null;
+}
+
+interface LiveChatInteractiveConfig {
+  enabled: boolean;
+  allowSceneCommands: boolean;
+  allowSurahCommands: boolean;
+  autoSwitchVotes: number;
+}
+
 interface WorldClockConfig {
   screenMode?: WorldClockScreenMode;
   theme: WorldClockTheme;
+  sceneVisual?: WorldClockSceneVisual;
   headline: string;
   tagline: string;
   timeFormat: "12h" | "24h";
@@ -136,10 +198,16 @@ interface WorldClockConfig {
   enableChimes?: boolean;
   ambientPreset: WorldClockAmbientPreset;
   backgroundImageUrl: string | null;
+  backgroundVideoUrl?: string | null;
   pomodoro?: PomodoroConfig;
   category?: LiveCategoryConfig;
   chatQuiz?: ChatQuizConfig;
   autoRefresh?: AiAutoRefreshConfig;
+  sacred?: SacredLiveConfig;
+  quranConfig?: QuranPlaylistConfig;
+  subGoal?: LiveSubGoalConfig;
+  ticker?: LiveTickerConfig;
+  chatInteractive?: LiveChatInteractiveConfig;
 }
 
 interface YouTubeChannelItem {
@@ -161,6 +229,8 @@ interface LiveFeederTelemetry {
   totalTracks: number | null;
   currentTrackTitle: string | null;
   startedAt: string | null;
+  audioEnergy?: number | null;
+  currentSurahNumber?: number | null;
 }
 
 interface LiveBroadcastItem {
@@ -220,18 +290,47 @@ interface QuizLeaderboardSnapshot {
   lastRoundWinnerShoutout: string | null;
 }
 
+interface LiveInteractiveSnapshot {
+  broadcastId: number;
+  reactions: Record<"ameen" | "sub" | "heart" | "fire", number>;
+  recentShoutouts: Array<{
+    id: string;
+    viewer: string;
+    text: string;
+    kind: string;
+    timestamp: string;
+  }>;
+  sceneVotes: Record<"makkah" | "madinah" | "earth" | "aquarium" | "lofi" | "space", number>;
+  activeSceneOverride: WorldClockSceneVisual | null;
+  poll: {
+    active: boolean;
+    question: string;
+    option1: string;
+    option2: string;
+    count1: number;
+    count2: number;
+    startedAt: string | null;
+  };
+  breakingBanner: string | null;
+  lastSubscriberCount: number | null;
+  currentSurahNumber: number | null;
+  currentSurahLabel: string | null;
+}
+
 interface LiveMonitorSnapshot {
   broadcastId: number;
   youtubeBroadcastId: string | null;
   status: string;
   concurrentViewers: number | null;
   likeCount: number | null;
+  subscriberCount?: number | null;
   activeLiveChatId: string | null;
   pollingIntervalMillis: number;
   chatMessages: LiveChatMessageItem[];
   chatSupported: boolean;
   note: string | null;
   quizLeaderboard?: QuizLeaderboardSnapshot | null;
+  interactive?: LiveInteractiveSnapshot | null;
 }
 
 const THEME_STYLES: Record<
@@ -293,41 +392,6 @@ const THEME_STYLES: Record<
   },
 };
 
-function renderCategoryIcon(id: LiveCategoryId, className = "w-4 h-4") {
-  switch (id) {
-    case "education":
-      return <Brain className={className} />;
-    case "gaming":
-      return <Gamepad2 className={className} />;
-    case "music":
-      return <Music className={className} />;
-    case "nature":
-      return <CloudRain className={className} />;
-    case "space":
-      return <Rocket className={className} />;
-    case "news":
-      return <Newspaper className={className} />;
-    case "technology":
-      return <Cpu className={className} />;
-    case "quiz":
-      return <Puzzle className={className} />;
-    case "productivity":
-      return <Hourglass className={className} />;
-    case "finance":
-      return <TrendingUp className={className} />;
-    case "history":
-      return <Landmark className={className} />;
-    case "relaxation":
-      return <Waves className={className} />;
-    case "geography":
-      return <Globe className={className} />;
-    case "science":
-      return <FlaskConical className={className} />;
-    case "creativity":
-      return <Palette className={className} />;
-  }
-}
-
 const QUICK_CITY_PRESETS: WorldClockCity[] = [
   { id: "dhaka", label: "Dhaka", timeZone: "Asia/Dhaka" },
   { id: "london", label: "London", timeZone: "Europe/London" },
@@ -335,8 +399,8 @@ const QUICK_CITY_PRESETS: WorldClockCity[] = [
   { id: "dubai", label: "Dubai", timeZone: "Asia/Dubai" },
   { id: "tokyo", label: "Tokyo", timeZone: "Asia/Tokyo" },
   { id: "sydney", label: "Sydney", timeZone: "Australia/Sydney" },
-  { id: "singapore", label: "Singapore", timeZone: "Asia/Singapore" },
-  { id: "riyadh", label: "Riyadh", timeZone: "Asia/Riyadh" },
+  { id: "makkah", label: "Makkah", timeZone: "Asia/Riyadh" },
+  { id: "istanbul", label: "Istanbul", timeZone: "Europe/Istanbul" },
   { id: "paris", label: "Paris", timeZone: "Europe/Paris" },
   { id: "toronto", label: "Toronto", timeZone: "America/Toronto" },
   { id: "mumbai", label: "Mumbai", timeZone: "Asia/Kolkata" },
@@ -349,20 +413,53 @@ const AMBIENT_PRESETS: Array<{
   detail: string;
 }> = [
   {
+    id: "makkah_peace",
+    label: "Haramain Peaceful Sanctuary",
+    detail: "Serene D-minor golden shimmer & warm harmonic fifths (great with Makkah/Madinah)",
+  },
+  {
+    id: "ocean_waves",
+    label: "Ocean Waves & Deep Tide",
+    detail: "Rolling stereo surf & slow tidal pink noise wash for 24/7 chill streams",
+  },
+  {
+    id: "midnight_lofi",
+    label: "Midnight Lo-Fi Chord Pad",
+    detail: "Warm analog Fmaj7 tape synth with subtle flutter & low-pass haze",
+  },
+  {
+    id: "rain_thunder",
+    label: "Night Rain & Soft Thunder",
+    detail: "Layered gentle rainfall paired with distant warm low-end thunder swells",
+  },
+  {
     id: "warm_drone",
     label: "Warm Analog Drone",
-    detail: "Soft harmonic fifth sustain (zero network/RAM overhead)",
+    detail: "Soft harmonic fifth sustain (ultra-low CPU, zero network overhead)",
   },
   {
     id: "soft_rain",
     label: "Soft Filtered Rain",
-    detail: "Warm low-pass pink noise breeze for calm study streams",
+    detail: "Calm pink-noise rain breeze for steady reading & study sessions",
   },
   {
     id: "harmonic_chord",
     label: "Celestial Harmonic Pad",
-    detail: "Slowly breathing Cmaj7 ambient chord with stereo motion",
+    detail: "Slowly breathing Cmaj7 ambient chord with gentle stereo motion",
   },
+];
+
+const SCENE_VISUAL_OPTIONS: Array<{
+  id: WorldClockSceneVisual;
+  label: string;
+}> = [
+  { id: "auto", label: "Auto Match Mode" },
+  { id: "makkah_haram", label: "Makkah Haram" },
+  { id: "madinah_nabawi", label: "Madinah Nabawi" },
+  { id: "cosmos_earth", label: "Cosmos Earth" },
+  { id: "coral_aquarium", label: "Coral Aquarium" },
+  { id: "lofi_study", label: "Lo-Fi Study" },
+  { id: "custom_video", label: "Custom Video URL" },
 ];
 
 const DEFAULT_STUDY_QUOTES: string[] = [
@@ -378,13 +475,18 @@ const DEFAULT_STUDY_QUOTES: string[] = [
   "Slow, steady attention turns hard topics into second nature.",
 ];
 
-const DEFAULT_WORLD_HEADLINE = "WORLD TIME · 24/7 LIVE";
-const DEFAULT_WORLD_TAGLINE = "Synchronized Global Clock & Continuous Ambient Audio";
-const DEFAULT_WORLD_TITLE = "24/7 World Time Clock Live · Multi-City Global Time & Ambient Audio";
+const DEFAULT_MAKKAH_HEADLINE = "MAKKAH & MADINAH · 24/7 LIVE";
+const DEFAULT_MAKKAH_TAGLINE = "All 114 Surahs Sequential · Live Prayer Schedule & Hijri Date";
+const DEFAULT_MAKKAH_TITLE =
+  "Makkah & Madinah 24/7 Live · Full Quran 114 Surahs, Prayer Times & Hijri Date";
 
-const DEFAULT_POMO_HEADLINE = "24/7 FOCUS STUDY · POMODORO LIVE";
-const DEFAULT_POMO_TAGLINE = "Deep Work Cycles, Break Timer & Ambient Soundscape";
-const DEFAULT_POMO_TITLE = "24/7 Pomodoro Study With Me · Focus Timer, Quotes & Ambient Audio";
+const DEFAULT_WORLD_HEADLINE = "WORLD TIME · 24/7 LIVE";
+const DEFAULT_WORLD_TAGLINE = "Synchronized Global Clock & Continuous Ambient Soundscape";
+const DEFAULT_WORLD_TITLE = "24/7 World Time & Earth Live · Multi-City Clock & Ambient Audio";
+
+const DEFAULT_POMO_HEADLINE = "24/7 RELAX & FOCUS · POMODORO LIVE";
+const DEFAULT_POMO_TAGLINE = "Deep Work Timer, Study Quotes & Lo-Fi Rain Soundscape";
+const DEFAULT_POMO_TITLE = "24/7 Focus & Study With Me · Pomodoro Timer & Ambient Soundscape";
 
 function formatMmSs(totalSecs: number): string {
   const safe = Math.max(0, Math.floor(totalSecs));
@@ -440,9 +542,14 @@ function computePomodoroPreview(params: {
   }
 
   const remainingSecs = Math.max(0, totalPhaseSecs - phaseElapsed);
-  const progressPct = Math.max(0, Math.min(100, Math.round((phaseElapsed / Math.max(1, totalPhaseSecs)) * 100)));
+  const progressPct = Math.max(
+    0,
+    Math.min(100, Math.round((phaseElapsed / Math.max(1, totalPhaseSecs)) * 100))
+  );
   const activeQuotes = params.quotes.length > 0 ? params.quotes : DEFAULT_STUDY_QUOTES;
-  const quoteIndex = Math.floor(Math.max(0, params.elapsedSecs) / Math.max(10, params.quoteRotateSeconds)) % activeQuotes.length;
+  const quoteIndex =
+    Math.floor(Math.max(0, params.elapsedSecs) / Math.max(10, params.quoteRotateSeconds)) %
+    activeQuotes.length;
 
   const phaseLabel =
     phase === "focus"
@@ -453,7 +560,11 @@ function computePomodoroPreview(params: {
 
   const nextLabel =
     phase === "focus"
-      ? `NEXT: ${cycleNumber === totalCycles ? `${params.longBreakMinutes}M LONG BREAK` : `${params.breakMinutes}M SHORT BREAK`}`
+      ? `NEXT: ${
+          cycleNumber === totalCycles
+            ? `${params.longBreakMinutes}M LONG BREAK`
+            : `${params.breakMinutes}M SHORT BREAK`
+        }`
       : `NEXT: FOCUS CYCLE ${cycleNumber === totalCycles ? 1 : cycleNumber + 1}`;
 
   return {
@@ -535,6 +646,31 @@ function getStatusAccent(status: LiveBroadcastItem["status"]) {
   }
 }
 
+function buildPinkNoiseBuffer(ctx: AudioContext, seconds = 3): AudioBuffer {
+  const bufferSize = ctx.sampleRate * seconds;
+  const noiseBuffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+  const output = noiseBuffer.getChannelData(0);
+  let b0 = 0,
+    b1 = 0,
+    b2 = 0,
+    b3 = 0,
+    b4 = 0,
+    b5 = 0,
+    b6 = 0;
+  for (let i = 0; i < bufferSize; i++) {
+    const white = Math.random() * 2 - 1;
+    b0 = 0.99886 * b0 + white * 0.0555179;
+    b1 = 0.99332 * b1 + white * 0.0750759;
+    b2 = 0.969 * b2 + white * 0.153852;
+    b3 = 0.8665 * b3 + white * 0.3104856;
+    b4 = 0.55 * b4 + white * 0.5329522;
+    b5 = -0.7616 * b5 - white * 0.016898;
+    output[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.06;
+    b6 = white * 0.115926;
+  }
+  return noiseBuffer;
+}
+
 export default function TwentyFourSevenLive() {
   const { authed, isLoading: authChecking } = useAuthStatus();
   const [locked, setLocked] = useState(false);
@@ -543,15 +679,71 @@ export default function TwentyFourSevenLive() {
   const [channels, setChannels] = useState<YouTubeChannelItem[]>([]);
   const [now, setNow] = useState<Date>(() => new Date());
 
-  // Visual screen mode + config state
-  const [screenMode, setScreenMode] = useState<WorldClockScreenMode>("world_clock");
-  const [theme, setTheme] = useState<WorldClockTheme>("obsidian");
-  const [headline, setHeadline] = useState(DEFAULT_WORLD_HEADLINE);
-  const [tagline, setTagline] = useState(DEFAULT_WORLD_TAGLINE);
+  // 4 Flagship Screen Modes (Defaulting to Makkah & Madinah or World Clock cleanly)
+  const [screenMode, setScreenMode] = useState<WorldClockScreenMode>("makkah_madinah");
+  const [theme, setTheme] = useState<WorldClockTheme>("amber_archive");
+  const [sceneVisual, setSceneVisual] = useState<WorldClockSceneVisual>("makkah_haram");
+  const [headline, setHeadline] = useState(DEFAULT_MAKKAH_HEADLINE);
+  const [tagline, setTagline] = useState(DEFAULT_MAKKAH_TAGLINE);
   const [timeFormat, setTimeFormat] = useState<"12h" | "24h">("12h");
   const [showSeconds, setShowSeconds] = useState(true);
   const [backgroundImageUrl, setBackgroundImageUrl] = useState("");
+  const [backgroundVideoUrl, setBackgroundVideoUrl] = useState("");
   const [cities, setCities] = useState<WorldClockCity[]>(QUICK_CITY_PRESETS.slice(0, 7));
+
+  // Makkah & Madinah Sacred Live state
+  const [sacredCityId, setSacredCityId] = useState<SacredCityId>("makkah");
+  const [sacredShowMadinahClock, setSacredShowMadinahClock] = useState(true);
+  const [sacredShowPrayerTimes, setSacredShowPrayerTimes] = useState(true);
+  const [sacredShowHijriDate, setSacredShowHijriDate] = useState(true);
+  const [sacredReflectionRotateSecs, setSacredReflectionRotateSecs] = useState(35);
+  const [sacredElapsedSecs, setSacredElapsedSecs] = useState(0);
+
+  // All 114 Surahs Sequential Recitation state
+  const [quranReciterId, setQuranReciterId] = useState<QuranReciterId>("sudais");
+  const [quranStartSurah, setQuranStartSurah] = useState<number>(1);
+  const [quranAutoContinue, setQuranAutoContinue] = useState<boolean>(true);
+  const [previewSurahNumber, setPreviewSurahNumber] = useState<number>(1);
+  const [quranPreviewPlaying, setQuranPreviewPlaying] = useState(false);
+  const quranAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  // Sub Goal, Live Ticker & Interactive Chat Command Settings
+  const [subGoalEnabled, setSubGoalEnabled] = useState(true);
+  const [subGoalTarget, setSubGoalTarget] = useState(1000);
+  const [subGoalLabel, setSubGoalLabel] = useState("Subscribe to join 24/7 Live");
+  const [tickerEnabled, setTickerEnabled] = useState(true);
+  const [tickerItemsText, setTickerItemsText] = useState(
+    "Subscribe & Turn On Notifications\nType !ameen !sub !makkah !madinah !surah 36 in Live Chat\nAll 114 Surahs Recited Continuously 24/7"
+  );
+  const [breakingBannerText, setBreakingBannerText] = useState<string>("");
+  const [chatInteractiveEnabled, setChatInteractiveEnabled] = useState(true);
+  const [allowSceneCommands, setAllowSceneCommands] = useState(true);
+  const [allowSurahCommands, setAllowSurahCommands] = useState(true);
+  const [autoSwitchVotes, setAutoSwitchVotes] = useState(3);
+
+  // Local Interactive Stage State (works both standalone preview & synced with active broadcast)
+  const [localReactions, setLocalReactions] = useState<
+    Record<"ameen" | "sub" | "heart" | "fire", number>
+  >({ ameen: 12, sub: 5, heart: 18, fire: 9 });
+  const [localPoll, setLocalPoll] = useState({
+    active: false,
+    question: "Which Sanctuary Backdrop Next?",
+    option1: "Makkah Haram",
+    option2: "Madinah Nabawi",
+    count1: 0,
+    count2: 0,
+  });
+  const [burstQueue, setBurstQueue] = useState<StageBurstItem[]>([]);
+
+  // On-Air Director Deck Controls
+  const [directorTargetId, setDirectorTargetId] = useState<string>("preview");
+  const [directorJumpSurah, setDirectorJumpSurah] = useState<number>(36);
+  const [directorBreakingInput, setDirectorBreakingInput] = useState("");
+  const [pollQuestionInput, setPollQuestionInput] = useState("Which Reciter or Vibe Next?");
+  const [pollOption1Input, setPollOption1Input] = useState("Al-Sudais");
+  const [pollOption2Input, setPollOption2Input] = useState("Al-Afasy");
+  const [directorBusy, setDirectorBusy] = useState(false);
+  const [directorFeedback, setDirectorFeedback] = useState<string | null>(null);
 
   // Pomodoro state
   const [pomoFocusMins, setPomoFocusMins] = useState(25);
@@ -566,15 +758,15 @@ export default function TwentyFourSevenLive() {
   const [pomoPreviewRunning, setPomoPreviewRunning] = useState(true);
   const [pomoPreviewElapsed, setPomoPreviewElapsed] = useState(0);
 
-  // 15 Automated Content Categories + Gemini/NVIDIA AI deck state
+  // Automated Content Presets + Gemini/NVIDIA AI deck state (Simplified inside Quiz & AI)
   const [categoryPresets, setCategoryPresets] = useState<LiveCategoryPreset[]>([]);
   const [aiStatus, setAiStatus] = useState<CategoryAiStatus>({
     geminiConfigured: true,
     nvidiaConfigured: false,
   });
-  const [selectedCategoryId, setSelectedCategoryId] = useState<LiveCategoryId>("education");
+  const [selectedCategoryId, setSelectedCategoryId] = useState<LiveCategoryId>("quiz");
   const [categoryTopicPrompt, setCategoryTopicPrompt] = useState(
-    "Fascinating verified facts across science, history, and human knowledge"
+    "Engaging general knowledge, science & Islamic history trivia questions"
   );
   const [categoryCardDurationSecs, setCategoryCardDurationSecs] = useState(25);
   const [categoryRevealDurationSecs, setCategoryRevealDurationSecs] = useState(7);
@@ -600,9 +792,9 @@ export default function TwentyFourSevenLive() {
   const [customCityTz, setCustomCityTz] = useState("Asia/Karachi");
   const [cityInputError, setCityInputError] = useState<string | null>(null);
 
-  // Audio, playlist & chimes state
-  const [audioMode, setAudioMode] = useState<WorldClockAudioMode>("ambient");
-  const [ambientPreset, setAmbientPreset] = useState<WorldClockAmbientPreset>("warm_drone");
+  // Audio, playlist & chimes state (defaulting to quran_all for Makkah & Madinah)
+  const [audioMode, setAudioMode] = useState<WorldClockAudioMode>("quran_all");
+  const [ambientPreset, setAmbientPreset] = useState<WorldClockAmbientPreset>("makkah_peace");
   const [audioUrl, setAudioUrl] = useState("");
   const [audioTitle, setAudioTitle] = useState("");
   const [audioPlaylist, setAudioPlaylist] = useState<WorldClockAudioTrack[]>([]);
@@ -623,13 +815,14 @@ export default function TwentyFourSevenLive() {
   const [autoRefreshEnabled, setAutoRefreshEnabled] = useState(false);
   const [autoRefreshIntervalHours, setAutoRefreshIntervalHours] = useState<2 | 4 | 6 | 12 | 24>(6);
 
-  // In-browser Web Audio preview
+  // In-browser Web Audio preview + AnalyserNode for Stage Visualizer
   const [previewPlaying, setPreviewPlaying] = useState(false);
+  const [analyserNode, setAnalyserNode] = useState<AnalyserNode | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
 
   // Broadcast form state
   const [channelId, setChannelId] = useState<string>("");
-  const [title, setTitle] = useState(DEFAULT_WORLD_TITLE);
+  const [title, setTitle] = useState(DEFAULT_MAKKAH_TITLE);
   const [privacyStatus, setPrivacyStatus] = useState<"public" | "unlisted" | "private">("unlisted");
   const [latencyPreference, setLatencyPreference] = useState<"normal" | "low" | "ultraLow">("normal");
   const [autoThumbnail, setAutoThumbnail] = useState(true);
@@ -641,7 +834,9 @@ export default function TwentyFourSevenLive() {
 
   // Broadcast list actions & monitor
   const [actionBusy, setActionBusy] = useState<Record<number, string>>({});
-  const [rowError, setRowError] = useState<Record<number, { message: string; needsReconnect?: boolean }>>({});
+  const [rowError, setRowError] = useState<
+    Record<number, { message: string; needsReconnect?: boolean }>
+  >({});
   const [expandedMonitorIds, setExpandedMonitorIds] = useState<Record<number, boolean>>({});
   const [monitorData, setMonitorData] = useState<Record<number, LiveMonitorSnapshot>>({});
   const [monitorLoading, setMonitorLoading] = useState<Record<number, boolean>>({});
@@ -654,6 +849,7 @@ export default function TwentyFourSevenLive() {
   useEffect(() => {
     const timer = setInterval(() => {
       setNow(new Date());
+      setSacredElapsedSecs((prev) => prev + 1);
       if (pomoPreviewRunning) {
         setPomoPreviewElapsed((prev) => prev + 1);
       }
@@ -664,12 +860,23 @@ export default function TwentyFourSevenLive() {
     return () => clearInterval(timer);
   }, [pomoPreviewRunning, categoryPreviewRunning]);
 
+  const pushStageBurst = useCallback(
+    (label: string, kind: StageBurstItem["kind"]) => {
+      const id = `burst-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      setBurstQueue((prev) => [...prev.slice(-6), { id, label, kind }]);
+      setTimeout(() => {
+        setBurstQueue((prev) => prev.filter((item) => item.id !== id));
+      }, 3200);
+    },
+    []
+  );
+
   const applyCategoryPreset = useCallback(
     (preset: LiveCategoryPreset, keepExistingDeck = true) => {
       setSelectedCategoryId(preset.id);
-      setScreenMode(preset.screenMode);
+      setScreenMode(preset.screenMode === "pomodoro" ? "pomodoro" : preset.screenMode);
       setTheme(preset.recommendedTheme);
-      setAmbientPreset(preset.recommendedAmbientPreset);
+      setAmbientPreset(preset.recommendedAmbientPreset as WorldClockAmbientPreset);
       setHeadline(preset.headline);
       setTagline(preset.tagline);
       setTitle(`24/7 ${preset.name} Live · ${preset.focusLabel} & Ambient Audio`);
@@ -681,6 +888,13 @@ export default function TwentyFourSevenLive() {
       setEditingCardIdx(null);
       setGeneratorError(null);
       setGeneratorNotice(null);
+      if (preset.id === "nature" || preset.id === "relaxation") {
+        setSceneVisual("coral_aquarium");
+      } else if (preset.id === "music" || preset.id === "creativity") {
+        setSceneVisual("lofi_study");
+      } else {
+        setSceneVisual("cosmos_earth");
+      }
       setCategoryDecksById((prev) => {
         if (keepExistingDeck && prev[preset.id]?.length) return prev;
         return { ...prev, [preset.id]: preset.starterCards };
@@ -689,37 +903,60 @@ export default function TwentyFourSevenLive() {
     []
   );
 
-  const handleSwitchScreenMode = (nextMode: WorldClockScreenMode) => {
-    if (nextMode === "world_clock") {
+  const handleSelectFlagshipMode = (
+    tab: "makkah_madinah" | "world_clock" | "pomodoro" | "quiz_ai"
+  ) => {
+    if (tab === "makkah_madinah") {
+      setScreenMode("makkah_madinah");
+      setTheme("amber_archive");
+      setSceneVisual(sacredCityId === "madinah" ? "madinah_nabawi" : "makkah_haram");
+      setHeadline(DEFAULT_MAKKAH_HEADLINE);
+      setTagline(DEFAULT_MAKKAH_TAGLINE);
+      setTitle(DEFAULT_MAKKAH_TITLE);
+      setAudioMode("quran_all");
+      setAmbientPreset("makkah_peace");
+      return;
+    }
+    if (tab === "world_clock") {
       setScreenMode("world_clock");
       setTheme("obsidian");
+      setSceneVisual("cosmos_earth");
       setHeadline(DEFAULT_WORLD_HEADLINE);
       setTagline(DEFAULT_WORLD_TAGLINE);
       setTitle(DEFAULT_WORLD_TITLE);
-      return;
-    }
-    if (nextMode === "pomodoro") {
-      const prodPreset = categoryPresets.find((p) => p.id === "productivity");
-      setSelectedCategoryId("productivity");
-      setScreenMode("pomodoro");
-      if (prodPreset) {
-        setTheme(prodPreset.recommendedTheme);
-        setHeadline(prodPreset.headline);
-        setTagline(prodPreset.tagline);
-      } else {
-        setHeadline(DEFAULT_POMO_HEADLINE);
-        setTagline(DEFAULT_POMO_TAGLINE);
+      if (audioMode === "quran_all") {
+        setAudioMode("ambient");
+        setAmbientPreset("ocean_waves");
       }
-      setTitle(DEFAULT_POMO_TITLE);
       return;
     }
-    const fallbackPreset =
+    if (tab === "pomodoro") {
+      setScreenMode("pomodoro");
+      setTheme("emerald");
+      setSceneVisual("lofi_study");
+      setHeadline(DEFAULT_POMO_HEADLINE);
+      setTagline(DEFAULT_POMO_TAGLINE);
+      setTitle(DEFAULT_POMO_TITLE);
+      if (audioMode === "quran_all") {
+        setAudioMode("ambient");
+        setAmbientPreset("midnight_lofi");
+      }
+      return;
+    }
+    // quiz_ai
+    if (audioMode === "quran_all") {
+      setAudioMode("ambient");
+      setAmbientPreset("warm_drone");
+    }
+    const targetPreset =
       categoryPresets.find((p) => p.id === selectedCategoryId && p.id !== "productivity") ??
+      categoryPresets.find((p) => p.id === "quiz") ??
       categoryPresets[0];
-    if (fallbackPreset) {
-      applyCategoryPreset(fallbackPreset, true);
+    if (targetPreset) {
+      applyCategoryPreset(targetPreset, true);
     } else {
-      setScreenMode(nextMode);
+      setScreenMode("quiz");
+      setSceneVisual("cosmos_earth");
     }
   };
 
@@ -728,62 +965,99 @@ export default function TwentyFourSevenLive() {
       void audioCtxRef.current.close().catch(() => {});
       audioCtxRef.current = null;
     }
+    setAnalyserNode(null);
     setPreviewPlaying(false);
+  }, []);
+
+  const stopQuranAudioPreview = useCallback(() => {
+    if (quranAudioRef.current) {
+      quranAudioRef.current.pause();
+      quranAudioRef.current = null;
+    }
+    setQuranPreviewPlaying(false);
   }, []);
 
   useEffect(() => {
     return () => {
       stopAmbientPreview();
+      stopQuranAudioPreview();
     };
-  }, [stopAmbientPreview]);
+  }, [stopAmbientPreview, stopQuranAudioPreview]);
 
   const toggleAmbientPreview = () => {
     if (previewPlaying) {
       stopAmbientPreview();
       return;
     }
+    stopQuranAudioPreview();
     try {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const ctx = new AudioCtx();
       const master = ctx.createGain();
-      master.gain.value = 0.14;
-      master.connect(ctx.destination);
+      master.gain.value = 0.16;
 
-      if (ambientPreset === "soft_rain") {
-        const bufferSize = ctx.sampleRate * 2;
-        const noiseBuffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-        const output = noiseBuffer.getChannelData(0);
-        let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
-        for (let i = 0; i < bufferSize; i++) {
-          const white = Math.random() * 2 - 1;
-          b0 = 0.99886 * b0 + white * 0.0555179;
-          b1 = 0.99332 * b1 + white * 0.0750759;
-          b2 = 0.96900 * b2 + white * 0.1538520;
-          b3 = 0.86650 * b3 + white * 0.3104856;
-          b4 = 0.55000 * b4 + white * 0.5329522;
-          b5 = -0.7616 * b5 - white * 0.0168980;
-          output[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.06;
-          b6 = white * 0.115926;
-        }
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 64;
+      master.connect(analyser);
+      analyser.connect(ctx.destination);
+
+      if (ambientPreset === "soft_rain" || ambientPreset === "rain_thunder") {
         const src = ctx.createBufferSource();
-        src.buffer = noiseBuffer;
+        src.buffer = buildPinkNoiseBuffer(ctx, 3);
         src.loop = true;
         const lp = ctx.createBiquadFilter();
         lp.type = "lowpass";
-        lp.frequency.value = 1150;
+        lp.frequency.value = ambientPreset === "rain_thunder" ? 900 : 1200;
         src.connect(lp);
         lp.connect(master);
         src.start();
+
+        if (ambientPreset === "rain_thunder") {
+          const sub = ctx.createOscillator();
+          sub.type = "sine";
+          sub.frequency.value = 54;
+          const subGain = ctx.createGain();
+          subGain.gain.value = 0.08;
+          sub.connect(subGain);
+          subGain.connect(master);
+          sub.start();
+        }
+      } else if (ambientPreset === "ocean_waves") {
+        const src = ctx.createBufferSource();
+        src.buffer = buildPinkNoiseBuffer(ctx, 4);
+        src.loop = true;
+        const bp = ctx.createBiquadFilter();
+        bp.type = "lowpass";
+        bp.frequency.value = 620;
+
+        const waveGain = ctx.createGain();
+        waveGain.gain.value = 0.55;
+        const lfo = ctx.createOscillator();
+        lfo.frequency.value = 0.14;
+        const lfoDepth = ctx.createGain();
+        lfoDepth.gain.value = 0.35;
+        lfo.connect(lfoDepth);
+        lfoDepth.connect(waveGain.gain);
+
+        src.connect(bp);
+        bp.connect(waveGain);
+        waveGain.connect(master);
+        src.start();
+        lfo.start();
       } else {
         const freqs =
-          ambientPreset === "harmonic_chord"
-            ? [130.81, 196.0, 246.94, 329.63]
-            : [110.0, 165.0, 220.0, 277.18];
+          ambientPreset === "makkah_peace"
+            ? [146.83, 220.0, 293.66, 349.23, 440.0]
+            : ambientPreset === "midnight_lofi"
+              ? [174.61, 220.0, 261.63, 329.63]
+              : ambientPreset === "harmonic_chord"
+                ? [130.81, 196.0, 246.94, 329.63]
+                : [110.0, 165.0, 220.0, 277.18];
         for (const f of freqs) {
           const osc = ctx.createOscillator();
-          osc.type = "sine";
+          osc.type = ambientPreset === "midnight_lofi" ? "triangle" : "sine";
           osc.frequency.value = f;
           const g = ctx.createGain();
           g.gain.value = 0.22 / freqs.length;
@@ -794,10 +1068,44 @@ export default function TwentyFourSevenLive() {
       }
 
       audioCtxRef.current = ctx;
+      setAnalyserNode(analyser);
       setPreviewPlaying(true);
     } catch {
       stopAmbientPreview();
     }
+  };
+
+  const playSurahInBrowser = (surahNum: number) => {
+    stopAmbientPreview();
+    if (quranPreviewPlaying && previewSurahNumber === surahNum) {
+      stopQuranAudioPreview();
+      return;
+    }
+    stopQuranAudioPreview();
+    const urls = buildSurahAudioUrls(quranReciterId, surahNum);
+    const el = new Audio(urls.primaryUrl);
+    el.volume = 0.7;
+    el.onended = () => {
+      if (quranAutoContinue) {
+        const nextNum = surahNum >= 114 ? 1 : surahNum + 1;
+        setPreviewSurahNumber(nextNum);
+        playSurahInBrowser(nextNum);
+      } else {
+        setQuranPreviewPlaying(false);
+      }
+    };
+    el.onerror = () => {
+      if (urls.fallbackUrl && el.src !== urls.fallbackUrl) {
+        el.src = urls.fallbackUrl;
+        void el.play().catch(() => setQuranPreviewPlaying(false));
+      } else {
+        setQuranPreviewPlaying(false);
+      }
+    };
+    quranAudioRef.current = el;
+    setPreviewSurahNumber(surahNum);
+    setQuranPreviewPlaying(true);
+    void el.play().catch(() => setQuranPreviewPlaying(false));
   };
 
   useEffect(() => {
@@ -824,7 +1132,18 @@ export default function TwentyFourSevenLive() {
       setLocked(false);
       if (bRes.ok) {
         const all = (await bRes.json()) as LiveBroadcastItem[];
-        setBroadcasts(Array.isArray(all) ? all.filter((b) => b.sourceMode === "world_clock") : []);
+        const worldClocks = Array.isArray(all)
+          ? all.filter((b) => b.sourceMode === "world_clock")
+          : [];
+        setBroadcasts(worldClocks);
+        // Auto-target first non-complete broadcast if still set to preview and one is active
+        const liveFirst =
+          worldClocks.find(
+            (b) => b.feederStatus === "streaming" || b.status === "live" || b.status === "testing"
+          ) ?? worldClocks.find((b) => b.status !== "complete");
+        if (liveFirst) {
+          setDirectorTargetId((prev) => (prev === "preview" ? String(liveFirst.id) : prev));
+        }
       }
       if (cRes.ok) {
         const cData = (await cRes.json()) as YouTubeChannelItem[];
@@ -879,32 +1198,173 @@ export default function TwentyFourSevenLive() {
     return () => clearInterval(timer);
   }, [authed, locked, broadcasts, loadWorkspace]);
 
-  const playTestChimePreview = () => {
+  const playChimeInBrowser = (chimeKind: LiveChimeKind = "soft_bell") => {
     try {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const ctx = new AudioCtx();
-      const notes = screenMode === "quiz" ? [523.25, 659.25, 783.99] : [659.25, 880.0];
+      const notes =
+        chimeKind === "makkah_chime"
+          ? [440, 587.33, 659.25, 880]
+          : chimeKind === "sub_milestone" || chimeKind === "applause_swell"
+            ? [523.25, 659.25, 783.99, 1046.5]
+            : chimeKind === "quiz_reveal"
+              ? [523.25, 659.25, 783.99]
+              : chimeKind === "pomodoro_break"
+                ? [587.33, 739.99, 880]
+                : [659.25, 880.0];
+
       notes.forEach((freq, idx) => {
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
-        const startAt = ctx.currentTime + idx * 0.14;
+        const startAt = ctx.currentTime + idx * 0.12;
         osc.type = "sine";
         osc.frequency.setValueAtTime(freq, startAt);
         gain.gain.setValueAtTime(0.0001, startAt);
-        gain.gain.linearRampToValueAtTime(0.18, startAt + 0.02);
-        gain.gain.exponentialRampToValueAtTime(0.0001, startAt + 0.65);
+        gain.gain.linearRampToValueAtTime(0.16, startAt + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, startAt + 0.72);
         osc.connect(gain);
         gain.connect(ctx.destination);
         osc.start(startAt);
-        osc.stop(startAt + 0.7);
+        osc.stop(startAt + 0.78);
       });
       setTimeout(() => {
         void ctx.close().catch(() => {});
-      }, 1500);
+      }, 1700);
     } catch {
       /* ignore browser audio restrictions */
+    }
+  };
+
+  const executeDirectorAction = async (
+    payload:
+      | { type: "set_scene"; sceneVisual: WorldClockSceneVisual }
+      | { type: "set_sacred_city"; cityId: SacredCityId }
+      | { type: "jump_surah"; surahNumber: number; reciterId?: QuranReciterId }
+      | { type: "push_breaking"; text: string | null }
+      | { type: "start_poll"; question: string; option1: string; option2: string }
+      | { type: "close_poll" }
+      | { type: "trigger_chime"; chime: LiveChimeKind }
+      | { type: "simulate_chat"; viewerName?: string; messageText: string }
+  ) => {
+    // Always apply immediately to Stage Preview for snappy feedback
+    if (payload.type === "set_scene") {
+      setSceneVisual(payload.sceneVisual);
+      pushStageBurst(`Scene -> ${payload.sceneVisual}`, "scene");
+    } else if (payload.type === "set_sacred_city") {
+      setSacredCityId(payload.cityId);
+      if (payload.cityId === "madinah") setSceneVisual("madinah_nabawi");
+      else if (payload.cityId === "makkah") setSceneVisual("makkah_haram");
+      pushStageBurst(`Sacred City -> ${payload.cityId.toUpperCase()}`, "scene");
+    } else if (payload.type === "jump_surah") {
+      const s = getQuranSurah(payload.surahNumber);
+      setPreviewSurahNumber(s.number);
+      setQuranStartSurah(s.number);
+      if (quranPreviewPlaying) playSurahInBrowser(s.number);
+      pushStageBurst(`Surah #${s.number} ${s.name}`, "surah");
+    } else if (payload.type === "push_breaking") {
+      setBreakingBannerText(payload.text || "");
+      if (payload.text) pushStageBurst("Live Alert Updated", "scene");
+    } else if (payload.type === "start_poll") {
+      setLocalPoll({
+        active: true,
+        question: payload.question,
+        option1: payload.option1,
+        option2: payload.option2,
+        count1: 0,
+        count2: 0,
+      });
+      pushStageBurst("Live Poll Started!", "poll");
+    } else if (payload.type === "close_poll") {
+      setLocalPoll((prev) => ({ ...prev, active: false }));
+    } else if (payload.type === "trigger_chime") {
+      playChimeInBrowser(payload.chime);
+      pushStageBurst(`Chime: ${payload.chime.replace("_", " ")}`, "scene");
+    } else if (payload.type === "simulate_chat") {
+      const msg = payload.messageText.trim().toLowerCase();
+      if (msg.startsWith("!ameen")) {
+        setLocalReactions((prev) => ({ ...prev, ameen: prev.ameen + 1 }));
+        pushStageBurst("Ameen +1", "ameen");
+      } else if (msg.startsWith("!sub")) {
+        setLocalReactions((prev) => ({ ...prev, sub: prev.sub + 1 }));
+        pushStageBurst("New Subscriber!", "sub");
+      } else if (msg.startsWith("!heart")) {
+        setLocalReactions((prev) => ({ ...prev, heart: prev.heart + 1 }));
+        pushStageBurst("Heart +1", "heart");
+      } else if (msg.startsWith("!fire")) {
+        setLocalReactions((prev) => ({ ...prev, fire: prev.fire + 1 }));
+        pushStageBurst("MashaAllah!", "fire");
+      } else if (msg.startsWith("!makkah")) {
+        setSceneVisual("makkah_haram");
+        pushStageBurst("!makkah -> Makkah Scene", "scene");
+      } else if (msg.startsWith("!madinah")) {
+        setSceneVisual("madinah_nabawi");
+        pushStageBurst("!madinah -> Madinah Scene", "scene");
+      } else if (msg.startsWith("!earth") || msg.startsWith("!space")) {
+        setSceneVisual("cosmos_earth");
+        pushStageBurst("!earth -> Cosmos Scene", "scene");
+      } else if (msg.startsWith("!aquarium")) {
+        setSceneVisual("coral_aquarium");
+        pushStageBurst("!aquarium -> Coral Reef", "scene");
+      } else if (msg.startsWith("!lofi") || msg.startsWith("!rain")) {
+        setSceneVisual("lofi_study");
+        pushStageBurst("!lofi -> Study Rain", "scene");
+      } else if (msg.startsWith("!poll 1")) {
+        setLocalPoll((prev) => ({ ...prev, count1: prev.count1 + 1 }));
+        pushStageBurst("Poll Vote #1", "poll");
+      } else if (msg.startsWith("!poll 2")) {
+        setLocalPoll((prev) => ({ ...prev, count2: prev.count2 + 1 }));
+        pushStageBurst("Poll Vote #2", "poll");
+      } else if (msg.startsWith("!surah ")) {
+        const n = Number(msg.replace("!surah", "").trim());
+        if (Number.isInteger(n) && n >= 1 && n <= 114) {
+          setPreviewSurahNumber(n);
+          pushStageBurst(`!surah -> #${n}`, "surah");
+        }
+      }
+    }
+
+    const targetBroadcastId = Number(directorTargetId);
+    if (!Number.isInteger(targetBroadcastId) || targetBroadcastId <= 0) {
+      setDirectorFeedback("Applied to Stage Preview.");
+      return;
+    }
+
+    setDirectorBusy(true);
+    setDirectorFeedback(null);
+    try {
+      const res = await fetch(`${BASE}/api/live/broadcasts/${targetBroadcastId}/director`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setDirectorFeedback(data.error || "Live director command failed.");
+      } else {
+        setDirectorFeedback(`Live Broadcast #${targetBroadcastId} updated!`);
+        if (data.interactive || data.quizLeaderboard) {
+          setMonitorData((prev) => {
+            const existing = prev[targetBroadcastId];
+            if (!existing) return prev;
+            return {
+              ...prev,
+              [targetBroadcastId]: {
+                ...existing,
+                interactive: data.interactive ?? existing.interactive,
+                quizLeaderboard: data.quizLeaderboard ?? existing.quizLeaderboard,
+              },
+            };
+          });
+        }
+        await loadWorkspace();
+      }
+    } catch {
+      setDirectorFeedback("Network error sending live director command.");
+    } finally {
+      setDirectorBusy(false);
     }
   };
 
@@ -1002,7 +1462,13 @@ export default function TwentyFourSevenLive() {
       setCityInputError("Maximum 7 cities supported on the 16:9 board.");
       return;
     }
-    if (cities.some((c) => c.timeZone.toLowerCase() === city.timeZone.toLowerCase() && c.label.toLowerCase() === city.label.toLowerCase())) {
+    if (
+      cities.some(
+        (c) =>
+          c.timeZone.toLowerCase() === city.timeZone.toLowerCase() &&
+          c.label.toLowerCase() === city.label.toLowerCase()
+      )
+    ) {
       return;
     }
     setCities((prev) => [...prev, { ...city, id: `${city.id}-${Date.now().toString(36)}` }]);
@@ -1012,7 +1478,9 @@ export default function TwentyFourSevenLive() {
     const tz = customCityTz.trim();
     const label = customCityLabel.trim() || tz.split("/").pop()?.replace(/_/g, " ") || tz;
     if (!tz || !isValidTimeZone(tz)) {
-      setCityInputError(`"${tz || "empty"}" is not a valid IANA timezone (try Asia/Dhaka, Europe/London).`);
+      setCityInputError(
+        `"${tz || "empty"}" is not a valid IANA timezone (try Asia/Dhaka, Europe/London).`
+      );
       return;
     }
     addCity({ id: `custom-${Date.now().toString(36)}`, label: label.slice(0, 28), timeZone: tz });
@@ -1103,6 +1571,7 @@ export default function TwentyFourSevenLive() {
       setFormError("Broadcast title is required.");
       return;
     }
+
     const effectiveUrlTracks: WorldClockAudioTrack[] =
       audioMode === "url"
         ? audioUrl.trim()
@@ -1114,7 +1583,8 @@ export default function TwentyFourSevenLive() {
                     {
                       id: `trk-primary-${Date.now().toString(36)}`,
                       url: audioUrl.trim(),
-                      title: (audioTitle.trim() || audioProbeInfo?.title || "").slice(0, 120) || null,
+                      title:
+                        (audioTitle.trim() || audioProbeInfo?.title || "").slice(0, 120) || null,
                     },
                   ]),
             ].slice(0, 12)
@@ -1122,29 +1592,38 @@ export default function TwentyFourSevenLive() {
         : [];
 
     if (audioMode === "url" && effectiveUrlTracks.length === 0) {
-      setFormError("Add at least one audio or YouTube URL, or switch Audio Source to Built-in Ambient.");
+      setFormError(
+        "Add at least one audio or YouTube URL, or switch Audio Source to Built-in Ambient / All 114 Surahs."
+      );
       return;
     }
     if (
       (screenMode === "category_cards" || screenMode === "quiz") &&
       activeCategoryCards.length === 0
     ) {
-      setFormError("Add at least one card to this category deck before launching.");
+      setFormError("Add at least one card to this deck before launching.");
       return;
     }
 
     setCreating(true);
     try {
       const descriptionText =
-        screenMode === "pomodoro"
-          ? "24/7 Pomodoro Focus Study Timer, rotating motivational quotes & continuous ambient audio."
-          : screenMode === "quiz"
-            ? "24/7 Live Quiz Arena featuring timed MCQs, live chat A/B/C/D leaderboard & ambient audio."
-            : screenMode === "category_cards"
-              ? `24/7 ${activeCategoryPreset?.name || "Automated"} Live Studio featuring continuous curated & AI cards with ambient audio.`
-              : "24/7 World Time Multi-City Clock & Date live broadcast with continuous ambient audio.";
+        screenMode === "makkah_madinah"
+          ? "24/7 Makkah & Madinah Live · Full 114 Surahs Sequential Recitation, Live Prayer Schedule & Umm al-Qura Hijri Date."
+          : screenMode === "pomodoro"
+            ? "24/7 Pomodoro Focus Study Timer, rotating motivational quotes & continuous ambient audio."
+            : screenMode === "quiz"
+              ? "24/7 Live Quiz Arena featuring timed MCQs, live chat A/B/C/D leaderboard & ambient audio."
+              : screenMode === "category_cards"
+                ? `24/7 ${activeCategoryPreset?.name || "Automated"} Live Studio featuring continuous curated & AI cards with ambient audio.`
+                : "24/7 World Time & Earth Multi-City Clock live broadcast with continuous ambient soundscape.";
 
       const primaryTrack = effectiveUrlTracks[0] ?? null;
+      const tickerItems = tickerItemsText
+        .split(/\r?\n|,/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 10);
 
       const res = await fetch(`${BASE}/api/live/broadcasts`, {
         method: "POST",
@@ -1167,16 +1646,21 @@ export default function TwentyFourSevenLive() {
           worldClockConfig: {
             screenMode,
             theme,
+            sceneVisual,
             headline:
               headline.trim() ||
-              (screenMode === "pomodoro"
-                ? DEFAULT_POMO_HEADLINE
-                : activeCategoryPreset?.headline || DEFAULT_WORLD_HEADLINE),
+              (screenMode === "makkah_madinah"
+                ? DEFAULT_MAKKAH_HEADLINE
+                : screenMode === "pomodoro"
+                  ? DEFAULT_POMO_HEADLINE
+                  : activeCategoryPreset?.headline || DEFAULT_WORLD_HEADLINE),
             tagline:
               tagline.trim() ||
-              (screenMode === "pomodoro"
-                ? DEFAULT_POMO_TAGLINE
-                : activeCategoryPreset?.tagline || DEFAULT_WORLD_TAGLINE),
+              (screenMode === "makkah_madinah"
+                ? DEFAULT_MAKKAH_TAGLINE
+                : screenMode === "pomodoro"
+                  ? DEFAULT_POMO_TAGLINE
+                  : activeCategoryPreset?.tagline || DEFAULT_WORLD_TAGLINE),
             timeFormat,
             showSeconds,
             cities,
@@ -1187,6 +1671,35 @@ export default function TwentyFourSevenLive() {
             enableChimes,
             ambientPreset,
             backgroundImageUrl: backgroundImageUrl.trim() || null,
+            backgroundVideoUrl: backgroundVideoUrl.trim() || null,
+            sacred: {
+              cityId: sacredCityId,
+              showMadinahClock: sacredShowMadinahClock,
+              showPrayerTimes: sacredShowPrayerTimes,
+              showHijriDate: sacredShowHijriDate,
+              reflectionRotateSeconds: sacredReflectionRotateSecs,
+            },
+            quranConfig: {
+              reciterId: quranReciterId,
+              startSurah: quranStartSurah,
+              autoContinue: quranAutoContinue,
+            },
+            subGoal: {
+              enabled: subGoalEnabled,
+              targetCount: subGoalTarget,
+              label: subGoalLabel.trim() || "Subscribe to join 24/7 Live",
+            },
+            ticker: {
+              enabled: tickerEnabled,
+              items: tickerItems,
+              breakingText: breakingBannerText.trim() || null,
+            },
+            chatInteractive: {
+              enabled: chatInteractiveEnabled,
+              allowSceneCommands,
+              allowSurahCommands,
+              autoSwitchVotes,
+            },
             pomodoro: {
               focusMinutes: pomoFocusMins,
               breakMinutes: pomoBreakMins,
@@ -1205,7 +1718,8 @@ export default function TwentyFourSevenLive() {
               ? {
                   category: {
                     categoryId: selectedCategoryId,
-                    topicPrompt: categoryTopicPrompt.trim() || activeCategoryPreset?.defaultTopicPrompt,
+                    topicPrompt:
+                      categoryTopicPrompt.trim() || activeCategoryPreset?.defaultTopicPrompt,
                     cardDurationSecs: categoryCardDurationSecs,
                     revealDurationSecs: screenMode === "quiz" ? categoryRevealDurationSecs : 0,
                     showLocalClock: categoryShowLocalClock,
@@ -1242,6 +1756,7 @@ export default function TwentyFourSevenLive() {
         setFormError(data.error || "Could not launch 24/7 Live stream.");
         setNeedsReconnect(Boolean(data.needsReconnect));
       } else {
+        if (data?.id) setDirectorTargetId(String(data.id));
         await loadWorkspace();
       }
     } catch {
@@ -1380,16 +1895,23 @@ export default function TwentyFourSevenLive() {
   }
 
   const palette = THEME_STYLES[theme];
-  const heroCity = cities[0] ?? QUICK_CITY_PRESETS[0];
-  const heroNow = formatCityNow(heroCity.timeZone, now, timeFormat, showSeconds);
-  const utcNow = formatCityNow("UTC", now, "24h", showSeconds);
-  const secondaryCities = cities.slice(1, 7);
+  const targetBroadcast =
+    broadcasts.find((b) => String(b.id) === directorTargetId) ?? null;
+  const targetMonitor = targetBroadcast ? monitorData[targetBroadcast.id] : undefined;
+
+  const activeSurahNum =
+    targetBroadcast?.telemetry?.currentSurahNumber ??
+    targetMonitor?.interactive?.currentSurahNumber ??
+    (quranPreviewPlaying ? previewSurahNumber : quranStartSurah);
+
   const activeAudioLabel =
-    audioMode === "ambient"
-      ? AMBIENT_PRESETS.find((p) => p.id === ambientPreset)?.label ?? "Warm Analog Drone"
-      : audioPlaylist.length > 0
-        ? `${audioPlaylist[0].title || audioPlaylist[0].url}${audioPlaylist.length > 1 ? ` (+${audioPlaylist.length - 1} more)` : ""}`
-        : audioTitle.trim() || audioProbeInfo?.title || audioUrl.trim() || "Paste Audio URL";
+    audioMode === "quran_all"
+      ? `Surah #${activeSurahNum} ${getQuranSurah(activeSurahNum).name} · ${getQuranReciter(quranReciterId).name}`
+      : audioMode === "ambient"
+        ? AMBIENT_PRESETS.find((p) => p.id === ambientPreset)?.label ?? "Haramain Peaceful Sanctuary"
+        : audioPlaylist.length > 0
+          ? `${audioPlaylist[0].title || audioPlaylist[0].url}${audioPlaylist.length > 1 ? ` (+${audioPlaylist.length - 1} more)` : ""}`
+          : audioTitle.trim() || audioProbeInfo?.title || audioUrl.trim() || "Paste Audio URL";
 
   const parsedPomoQuotes = pomoQuotesText
     .split(/\r?\n/)
@@ -1423,11 +1945,14 @@ export default function TwentyFourSevenLive() {
     cardDurationSecs: categoryCardDurationSecs,
     revealDurationSecs: categoryRevealDurationSecs,
     elapsedSecs: categoryPreviewElapsed,
-    categoryName: activeCategoryPreset?.name || "Category",
+    categoryName: activeCategoryPreset?.name || "Quiz & Trivia",
   });
 
   const handleSkipPomoPreviewPhase = () => {
-    setPomoPreviewElapsed((prev) => prev + Math.max(60, pomoState.totalPhaseSecs - (prev % Math.max(60, pomoState.totalPhaseSecs))));
+    setPomoPreviewElapsed(
+      (prev) =>
+        prev + Math.max(60, pomoState.totalPhaseSecs - (prev % Math.max(60, pomoState.totalPhaseSecs)))
+    );
   };
 
   const handleNextCategoryCardPreview = () => {
@@ -1442,140 +1967,180 @@ export default function TwentyFourSevenLive() {
     });
   };
 
+  const currentTab: "makkah_madinah" | "world_clock" | "pomodoro" | "quiz_ai" =
+    screenMode === "makkah_madinah"
+      ? "makkah_madinah"
+      : screenMode === "world_clock"
+        ? "world_clock"
+        : screenMode === "pomodoro"
+          ? "pomodoro"
+          : "quiz_ai";
+
+  const parsedTickerItems = tickerItemsText
+    .split(/\r?\n|,/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const stageToolbar =
+    screenMode === "pomodoro" ? (
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => setPomoPreviewRunning((p) => !p)}
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground whitespace-nowrap shrink-0"
+        >
+          {pomoPreviewRunning ? (
+            <>
+              <Pause className="w-3 h-3" /> Pause
+            </>
+          ) : (
+            <>
+              <Play className="w-3 h-3" /> Tick
+            </>
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={handleSkipPomoPreviewPhase}
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground whitespace-nowrap shrink-0"
+        >
+          <SkipForward className="w-3 h-3" /> Next Phase
+        </button>
+        <button
+          type="button"
+          onClick={() => setPomoPreviewElapsed(0)}
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground whitespace-nowrap shrink-0"
+        >
+          <RotateCcw className="w-3 h-3" /> Reset
+        </button>
+      </div>
+    ) : screenMode === "category_cards" || screenMode === "quiz" ? (
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => setCategoryPreviewRunning((p) => !p)}
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground whitespace-nowrap shrink-0"
+        >
+          {categoryPreviewRunning ? (
+            <>
+              <Pause className="w-3 h-3" /> Pause
+            </>
+          ) : (
+            <>
+              <Play className="w-3 h-3" /> Tick
+            </>
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={handleNextCategoryCardPreview}
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground whitespace-nowrap shrink-0"
+        >
+          <SkipForward className="w-3 h-3" />{" "}
+          {screenMode === "quiz" && categoryPreviewState.cardPhase === "think"
+            ? "Reveal"
+            : "Next"}
+        </button>
+      </div>
+    ) : null;
+
   return (
     <Layout>
-      <div className="space-y-8">
-        {/* Studio Header */}
+      <div className="space-y-7">
+        {/* Studio Header & 4 Simple Flagship Modes */}
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 border-b border-border/80 pb-6">
-          <div className="space-y-2">
-            <div className="flex items-center gap-2.5 text-primary text-xs font-mono uppercase tracking-wider">
-              {screenMode === "pomodoro" ? (
+          <div className="space-y-2.5">
+            <div className="flex items-center gap-2 text-primary text-xs font-mono uppercase tracking-wider">
+              {currentTab === "makkah_madinah" ? (
+                <MoonStar className="w-4 h-4" />
+              ) : currentTab === "pomodoro" ? (
                 <Timer className="w-4 h-4" />
-              ) : screenMode === "category_cards" || screenMode === "quiz" ? (
-                renderCategoryIcon(selectedCategoryId, "w-4 h-4")
+              ) : currentTab === "quiz_ai" ? (
+                <Brain className="w-4 h-4" />
               ) : (
                 <Clock className="w-4 h-4" />
               )}
-              <span>Continuous Still-Image Engine</span>
+              <span>24/7 Visual Broadcast Studio · Animated Scenes + Audio Visualizer</span>
             </div>
+
             <h1 className="text-3xl font-display font-bold tracking-tight text-foreground">
-              {screenMode === "pomodoro"
-                ? "24/7 Pomodoro Study & Quotes"
-                : screenMode === "quiz"
-                  ? "24/7 Live Quiz & IQ Arena"
-                  : screenMode === "category_cards"
-                    ? `24/7 ${activeCategoryPreset?.name || "Automated"} Live Studio`
-                    : "24/7 Live World Clock"}
+              {currentTab === "makkah_madinah"
+                ? "Makkah & Madinah 24/7 Live"
+                : currentTab === "world_clock"
+                  ? "World Time & Cosmos Earth Live"
+                  : currentTab === "pomodoro"
+                    ? "Relax & Focus Study Studio"
+                    : `${activeCategoryPreset?.name || "Quiz & AI"} Live Arena`}
             </h1>
+
             <p className="text-sm text-muted-foreground max-w-2xl">
-              {screenMode === "pomodoro"
-                ? "Stream an automated Focus/Break Pomodoro study timer with rotating quotes and limitless looping audio to YouTube Live at ~380 kbps."
-                : screenMode === "quiz"
-                  ? "Broadcast timed 4-option MCQ, IQ, and riddle challenges with automatic answer reveals and live chat engagement at ~380 kbps."
-                  : screenMode === "category_cards"
-                    ? "Stream automated Gemini-generated and curated content cards across 15 categories paired with limitless ambient or URL audio at ~380 kbps."
-                    : "Stream a synchronized Multi-City World Time & Date display with limitless looping background audio to YouTube Live at ultra-low bandwidth and RAM."}
+              {currentTab === "makkah_madinah"
+                ? "Stream Haramain sanctuary clocks, Hijri dates, 5 Prayer countdowns, and all 114 Surahs recited one by one with live spectrum audio."
+                : currentTab === "world_clock"
+                  ? "Multi-city synchronized clocks layered over an animated Earth & starfield backdrop with built-in ocean/ambient soundscapes."
+                  : currentTab === "pomodoro"
+                    ? "Animated lo-fi rain study room with automatic Focus/Break cycles, motivational quotes, and deep soundscapes."
+                    : "Interactive YouTube chat Quiz A/B/C/D arena and Gemini AI topic cards with live leaderboard & viewer votes."}
             </p>
 
-            {/* Visual Mode Switcher */}
-            <div className="inline-grid grid-cols-1 sm:grid-cols-3 gap-1 p-1 rounded-lg bg-muted/60 border border-border pt-1">
+            {/* 4 Clean Flagship Mode Tabs */}
+            <div className="grid grid-cols-2 sm:inline-grid sm:grid-cols-4 gap-1 p-1 rounded-lg bg-muted/60 border border-border">
               <button
                 type="button"
-                onClick={() => handleSwitchScreenMode("world_clock")}
-                className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
-                  screenMode === "world_clock"
+                onClick={() => handleSelectFlagshipMode("makkah_madinah")}
+                className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  currentTab === "makkah_madinah"
+                    ? "bg-card text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <MoonStar className="w-3.5 h-3.5 text-primary shrink-0" />
+                Makkah &amp; Madinah
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectFlagshipMode("world_clock")}
+                className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  currentTab === "world_clock"
                     ? "bg-card text-foreground shadow-xs"
                     : "text-muted-foreground hover:text-foreground"
                 }`}
               >
                 <Clock className="w-3.5 h-3.5 text-primary shrink-0" />
-                World Time Clock
+                World Time &amp; Earth
               </button>
               <button
                 type="button"
-                onClick={() => handleSwitchScreenMode("category_cards")}
-                className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
-                  screenMode === "category_cards" || screenMode === "quiz"
-                    ? "bg-card text-foreground shadow-xs"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                <Sparkles className="w-3.5 h-3.5 text-primary shrink-0" />
-                Automated Categories (15)
-              </button>
-              <button
-                type="button"
-                onClick={() => handleSwitchScreenMode("pomodoro")}
-                className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
-                  screenMode === "pomodoro"
+                onClick={() => handleSelectFlagshipMode("pomodoro")}
+                className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  currentTab === "pomodoro"
                     ? "bg-card text-foreground shadow-xs"
                     : "text-muted-foreground hover:text-foreground"
                 }`}
               >
                 <Timer className="w-3.5 h-3.5 text-primary shrink-0" />
-                Pomodoro Study Timer
+                Relax &amp; Focus
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectFlagshipMode("quiz_ai")}
+                className={`inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
+                  currentTab === "quiz_ai"
+                    ? "bg-card text-foreground shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                <Sparkles className="w-3.5 h-3.5 text-primary shrink-0" />
+                Quiz &amp; AI
               </button>
             </div>
           </div>
+
           <div className="text-left lg:text-right font-mono text-xs text-muted-foreground tabular-nums space-y-1 shrink-0">
-            <div className="text-foreground font-medium">~380 kbps · ~2.8 MB/min</div>
-            <div>720p · 10 FPS · stillimage x264</div>
+            <div className="text-foreground font-medium">HD Backdrop + Live Spectrum</div>
+            <div>720p · 10 FPS RTMP · Interactive Chat</div>
           </div>
         </div>
-
-        {/* 15 Automated Content Categories Channel Selector */}
-        {categoryPresets.length > 0 && (
-          <Card className="p-4 space-y-3 border-border">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <span className="font-display font-semibold text-sm text-foreground">
-                  Automated Content Channels
-                </span>
-                <span className="text-xs text-muted-foreground">
-                  · 15 Categories · Click any channel to configure &amp; preview live
-                </span>
-              </div>
-              <span className="text-xs font-mono text-muted-foreground tabular-nums">
-                {screenMode === "world_clock"
-                  ? "Active: World Clock"
-                  : `Selected: ${activeCategoryPreset?.name || selectedCategoryId}`}
-              </span>
-            </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2">
-              {categoryPresets.map((preset) => {
-                const isSelected =
-                  screenMode !== "world_clock" && selectedCategoryId === preset.id;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => applyCategoryPreset(preset, true)}
-                    className={`flex items-start gap-2.5 p-2.5 rounded-md border text-left transition-colors ${
-                      isSelected
-                        ? "border-primary bg-primary/10 text-foreground"
-                        : "border-border bg-muted/25 text-foreground hover:bg-muted/60"
-                    }`}
-                  >
-                    <span
-                      className={`mt-0.5 shrink-0 ${
-                        isSelected ? "text-primary" : "text-muted-foreground"
-                      }`}
-                    >
-                      {renderCategoryIcon(preset.id, "w-4 h-4")}
-                    </span>
-                    <div className="min-w-0">
-                      <div className="text-xs font-semibold truncate">{preset.name}</div>
-                      <div className="text-[11px] text-muted-foreground truncate">
-                        {preset.focusLabel}
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </Card>
-        )}
 
         {/* Channel Prerequisite Notice */}
         {!loading && channels.length === 0 && (
@@ -1600,521 +2165,371 @@ export default function TwentyFourSevenLive() {
 
         {/* Main Studio Grid */}
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-          {/* Left: Live 16:9 Stage Preview + Config */}
+          {/* Left: Animated Stage + Director Deck + Visual Settings */}
           <div className="xl:col-span-7 space-y-6">
-            {/* Live Interactive 16:9 Studio Monitor */}
-            <Card className="overflow-hidden border-border">
-              <div className="px-4 py-2.5 border-b border-border/80 flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground font-mono">
-                <span>16:9 Broadcast Stage Preview (1280×720)</span>
-                {screenMode === "pomodoro" ? (
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setPomoPreviewRunning((p) => !p)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground whitespace-nowrap"
-                    >
-                      {pomoPreviewRunning ? (
-                        <>
-                          <Pause className="w-3 h-3" /> Pause
-                        </>
-                      ) : (
-                        <>
-                          <Play className="w-3 h-3" /> Tick
-                        </>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleSkipPomoPreviewPhase}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground whitespace-nowrap"
-                    >
-                      <SkipForward className="w-3 h-3" /> Next Phase
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPomoPreviewElapsed(0)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground whitespace-nowrap"
-                    >
-                      <RotateCcw className="w-3 h-3" /> Reset
-                    </button>
-                  </div>
-                ) : screenMode === "category_cards" || screenMode === "quiz" ? (
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setCategoryPreviewRunning((p) => !p)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground whitespace-nowrap"
-                    >
-                      {categoryPreviewRunning ? (
-                        <>
-                          <Pause className="w-3 h-3" /> Pause
-                        </>
-                      ) : (
-                        <>
-                          <Play className="w-3 h-3" /> Tick
-                        </>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleNextCategoryCardPreview}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground whitespace-nowrap"
-                    >
-                      <SkipForward className="w-3 h-3" />{" "}
-                      {screenMode === "quiz" && categoryPreviewState.cardPhase === "think"
-                        ? "Reveal Answer"
-                        : "Next Card"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setCategoryPreviewElapsed(0)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border bg-muted/40 hover:text-foreground whitespace-nowrap"
-                    >
-                      <RotateCcw className="w-3 h-3" /> Reset
-                    </button>
-                  </div>
-                ) : (
-                  <span className="tabular-nums">
-                    {cities.length} {cities.length === 1 ? "City" : "Cities"} · {palette.name}
-                  </span>
-                )}
-              </div>
-              <div
-                className="relative aspect-video w-full p-4 sm:p-6 flex flex-col justify-between overflow-hidden select-none"
-                style={{
-                  backgroundColor: palette.bg,
-                  color: palette.text,
-                }}
-              >
-                {backgroundImageUrl.trim() && (
-                  <>
-                    <img
-                      src={backgroundImageUrl.trim()}
-                      alt=""
-                      className="absolute inset-0 w-full h-full object-cover opacity-25 pointer-events-none"
-                      onError={(e) => {
-                        e.currentTarget.style.display = "none";
-                      }}
-                    />
-                    <div
-                      className="absolute inset-0 pointer-events-none"
-                      style={{ backgroundColor: palette.bg, opacity: 0.65 }}
-                    />
-                  </>
-                )}
+            <BroadcastStage
+              screenMode={screenMode}
+              sceneVisual={sceneVisual}
+              palette={palette}
+              headline={headline}
+              tagline={tagline}
+              timeFormat={timeFormat}
+              showSeconds={showSeconds}
+              now={now}
+              backgroundImageUrl={backgroundImageUrl}
+              backgroundVideoUrl={backgroundVideoUrl}
+              activeAudioLabel={activeAudioLabel}
+              analyserNode={analyserNode}
+              audioEnergy={targetBroadcast?.telemetry?.audioEnergy ?? (quranPreviewPlaying ? 0.65 : null)}
+              stageToolbar={stageToolbar}
+              sacred={{
+                cityId: sacredCityId,
+                showMadinahClock: sacredShowMadinahClock,
+                showPrayerTimes: sacredShowPrayerTimes,
+                showHijriDate: sacredShowHijriDate,
+                reflectionRotateSeconds: sacredReflectionRotateSecs,
+                currentSurahNumber: activeSurahNum,
+                reciterId: quranReciterId,
+                isQuranAllAudio: audioMode === "quran_all",
+                elapsedSecs: sacredElapsedSecs,
+              }}
+              worldClock={{ cities, formatCityNow }}
+              pomodoro={{
+                focusMinutes: pomoFocusMins,
+                breakMinutes: pomoBreakMins,
+                longBreakMinutes: pomoLongBreakMins,
+                phaseLabel: pomoState.phaseLabel,
+                nextLabel: pomoState.nextLabel,
+                remainingText: pomoState.remainingText,
+                progressPct: pomoState.progressPct,
+                quote: pomoState.quote,
+                showLocalClock: pomoShowLocalClock,
+                localLabel: pomoLocalCityLabel.trim() || "Dhaka",
+                localTimeText: pomoLocalNow.timeText,
+              }}
+              category={{
+                categoryId: selectedCategoryId,
+                categoryName: activeCategoryPreset?.name || "Quiz",
+                isQuiz: screenMode === "quiz",
+                card: categoryPreviewState.card,
+                cardPhase: categoryPreviewState.cardPhase,
+                remainingSecs: categoryPreviewState.remainingSecs,
+                progressPct: categoryPreviewState.progressPct,
+                phaseBadge: categoryPreviewState.phaseBadge,
+                counterText: categoryPreviewState.counterText,
+                correctIndex: categoryPreviewState.correctIndex,
+                revealBannerText: categoryPreviewState.revealBannerText,
+                showLocalClock: categoryShowLocalClock,
+                localLabel: categoryLocalCityLabel.trim() || "Dhaka",
+                localTimeText: categoryLocalNow.timeText,
+                chatQuizEnabled,
+                quizVotes: targetMonitor?.quizLeaderboard?.optionCounts,
+                quizTopPlayers: targetMonitor?.quizLeaderboard?.topPlayers,
+              }}
+              subGoal={{
+                enabled: subGoalEnabled,
+                currentSubs:
+                  targetMonitor?.subscriberCount ??
+                  targetMonitor?.interactive?.lastSubscriberCount ??
+                  null,
+                targetCount: subGoalTarget,
+                label: subGoalLabel,
+              }}
+              ticker={{
+                enabled: tickerEnabled,
+                items: parsedTickerItems,
+                breakingText:
+                  targetMonitor?.interactive?.breakingBanner ?? (breakingBannerText.trim() || null),
+              }}
+              interactive={{
+                reactions: targetMonitor?.interactive?.reactions ?? localReactions,
+                poll: targetMonitor?.interactive?.poll.active
+                  ? targetMonitor.interactive.poll
+                  : localPoll,
+                recentShoutouts: targetMonitor?.interactive?.recentShoutouts ?? [],
+              }}
+              burstQueue={burstQueue}
+              onVoteQuizOption={(letter) =>
+                void executeDirectorAction({
+                  type: "simulate_chat",
+                  viewerName: "Studio",
+                  messageText: letter,
+                })
+              }
+              onVotePoll={(opt) =>
+                void executeDirectorAction({
+                  type: "simulate_chat",
+                  viewerName: "Studio",
+                  messageText: `!poll ${opt}`,
+                })
+              }
+              onTriggerReaction={(cmd) =>
+                void executeDirectorAction({
+                  type: "simulate_chat",
+                  viewerName: "Studio",
+                  messageText: cmd,
+                })
+              }
+            />
 
-                {/* Stage Top Header */}
-                <div
-                  className="relative z-10 flex items-center justify-between gap-3 pb-2.5 border-b"
-                  style={{ borderColor: palette.border }}
-                >
-                  <div
-                    className="font-display font-bold text-[11px] sm:text-xs tracking-wider uppercase truncate"
-                    style={{ color: palette.accent }}
+            {/* On-Air Live Director Deck & Soundboard */}
+            <Card className="p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 pb-3">
+                <div className="flex items-center gap-2">
+                  <Sliders className="w-4 h-4 text-primary" />
+                  <h2 className="font-display font-semibold text-base text-foreground">
+                    Live Director Deck &amp; Soundboard
+                  </h2>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Label htmlFor="director-target" className="text-xs text-muted-foreground whitespace-nowrap">
+                    Control Target:
+                  </Label>
+                  <select
+                    id="director-target"
+                    value={directorTargetId}
+                    onChange={(e) => setDirectorTargetId(e.target.value)}
+                    className="h-8 rounded-md border border-input bg-background px-2.5 text-xs text-foreground max-w-[220px]"
                   >
-                    {headline.trim() ||
-                      (screenMode === "pomodoro" ? DEFAULT_POMO_HEADLINE : DEFAULT_WORLD_HEADLINE)}
-                  </div>
-                  <div
-                    className="text-[10px] sm:text-[11px] truncate text-right"
-                    style={{ color: palette.muted }}
-                  >
-                    {tagline.trim() ||
-                      (screenMode === "pomodoro" ? DEFAULT_POMO_TAGLINE : DEFAULT_WORLD_TAGLINE)}
+                    <option value="preview">Stage Preview Only</option>
+                    {broadcasts
+                      .filter((b) => b.status !== "complete")
+                      .map((b) => (
+                        <option key={b.id} value={String(b.id)}>
+                          #{b.id} · {b.title.slice(0, 34)} ({b.feederStatus})
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Hot-Swap Visual Scene */}
+              <div className="space-y-2">
+                <Label className="text-xs text-muted-foreground">
+                  Hot-Swap Animated Backdrop (Zero Stream Drop)
+                </Label>
+                <div className="flex flex-wrap gap-2">
+                  {[
+                    { id: "makkah_haram" as const, label: "Makkah Haram" },
+                    { id: "madinah_nabawi" as const, label: "Madinah Nabawi" },
+                    { id: "cosmos_earth" as const, label: "Cosmos Earth" },
+                    { id: "coral_aquarium" as const, label: "Coral Aquarium" },
+                    { id: "lofi_study" as const, label: "Lo-Fi Study" },
+                  ].map((s) => (
+                    <Button
+                      key={s.id}
+                      type="button"
+                      size="sm"
+                      variant={sceneVisual === s.id ? "default" : "outline"}
+                      disabled={directorBusy}
+                      onClick={() => void executeDirectorAction({ type: "set_scene", sceneVisual: s.id })}
+                      className="h-8 text-xs whitespace-nowrap shrink-0"
+                    >
+                      {s.label}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Jump to Any Surah #1–#114 + Soundboard Chimes */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+                <div className="space-y-1.5">
+                  <Label htmlFor="director-surah" className="text-xs text-muted-foreground">
+                    Jump Surah Recitation (1–114)
+                  </Label>
+                  <div className="flex gap-2">
+                    <select
+                      id="director-surah"
+                      value={directorJumpSurah}
+                      onChange={(e) => setDirectorJumpSurah(Number(e.target.value))}
+                      className="flex-1 h-9 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                    >
+                      {QURAN_SURAHS.map((s) => (
+                        <option key={s.number} value={s.number}>
+                          {String(s.number).padStart(3, "0")}. {s.name} — {s.meaning}
+                        </option>
+                      ))}
+                    </select>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={directorBusy}
+                      onClick={() =>
+                        void executeDirectorAction({
+                          type: "jump_surah",
+                          surahNumber: directorJumpSurah,
+                          reciterId: quranReciterId,
+                        })
+                      }
+                      className="h-9 whitespace-nowrap shrink-0"
+                    >
+                      <BookOpen className="w-3.5 h-3.5 mr-1.5" />
+                      Play Now
+                    </Button>
                   </div>
                 </div>
 
-                {screenMode === "quiz" ? (
-                  <>
-                    {/* Quiz Question Card */}
-                    <div
-                      className="relative z-10 rounded-lg border px-4 py-2.5 sm:px-5 sm:py-3 my-1.5 space-y-1.5"
-                      style={{
-                        backgroundColor: `${palette.card}EE`,
-                        borderColor: palette.border,
-                        borderTop: `2px solid ${palette.accent}`,
-                      }}
+                <div className="space-y-1.5">
+                  <Label htmlFor="director-breaking" className="text-xs text-muted-foreground">
+                    Live Breaking Banner Alert
+                  </Label>
+                  <div className="flex gap-2">
+                    <Input
+                      id="director-breaking"
+                      value={directorBreakingInput}
+                      onChange={(e) => setDirectorBreakingInput(e.target.value)}
+                      maxLength={110}
+                      placeholder="e.g., Fajr Adhan in 10 mins — Subscribe!"
+                      className="h-9 text-xs"
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={directorBusy}
+                      onClick={() =>
+                        void executeDirectorAction({
+                          type: "push_breaking",
+                          text: directorBreakingInput.trim() || null,
+                        })
+                      }
+                      className="h-9 whitespace-nowrap shrink-0"
                     >
-                      <div
-                        className="flex items-center justify-between gap-2 pb-1.5 border-b text-[9px] sm:text-[10px] font-mono tabular-nums"
-                        style={{ borderColor: palette.border }}
-                      >
-                        <span className="font-bold uppercase" style={{ color: palette.accent }}>
-                          {categoryPreviewState.card.kicker}
-                        </span>
-                        <span style={{ color: palette.muted }}>{categoryPreviewState.counterText}</span>
-                        <span
-                          className="font-bold"
-                          style={{
-                            color:
-                              categoryPreviewState.cardPhase === "reveal"
-                                ? "#34D399"
-                                : categoryPreviewState.remainingSecs <= 5
-                                  ? "#F59E0B"
-                                  : palette.accent,
-                          }}
-                        >
-                          {categoryPreviewState.phaseBadge}
-                        </span>
-                      </div>
-                      <div className="font-display font-bold text-sm sm:text-base leading-snug line-clamp-2">
-                        {categoryPreviewState.card.headline}
-                      </div>
-                      {categoryPreviewState.card.body && (
-                        <div className="text-[10px] sm:text-xs line-clamp-1" style={{ color: palette.muted }}>
-                          {categoryPreviewState.card.body}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* 2x2 Options Grid */}
-                    <div className="relative z-10 grid grid-cols-2 gap-2 my-1">
-                      {(["A", "B", "C", "D"] as const).map((letter, idx) => {
-                        const optLabel =
-                          categoryPreviewState.card.options?.[idx] ?? `Option ${letter}`;
-                        const isReveal = categoryPreviewState.cardPhase === "reveal";
-                        const isRight = idx === categoryPreviewState.correctIndex;
-                        return (
-                          <div
-                            key={letter}
-                            className="rounded-md border px-3 py-2 flex items-center gap-2 font-mono text-[11px] sm:text-xs transition-colors"
-                            style={{
-                              backgroundColor:
-                                isReveal && isRight ? `${palette.accent}24` : `${palette.card}EA`,
-                              borderColor: isReveal && isRight ? palette.accent : palette.border,
-                              color: palette.text,
-                            }}
-                          >
-                            <span
-                              className="font-bold shrink-0"
-                              style={{ color: isReveal && isRight ? palette.accent : palette.muted }}
-                            >
-                              {isReveal && isRight ? `✓ [${letter}]` : `[${letter}]`}
-                            </span>
-                            <span className="truncate">{optLabel}</span>
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    {/* Quiz Progress + Answer Reveal Banner */}
-                    <div
-                      className="relative z-10 rounded-md border px-3.5 py-2 space-y-1"
-                      style={{
-                        backgroundColor: `${palette.card}F0`,
-                        borderColor: palette.accent,
-                      }}
-                    >
-                      <div className="flex items-center justify-between gap-2 text-[9px] sm:text-[10px] font-mono tabular-nums">
-                        <div className="flex items-center gap-2 flex-1">
-                          <div
-                            className="h-1.5 flex-1 rounded-sm overflow-hidden"
-                            style={{ backgroundColor: palette.bg }}
-                          >
-                            <div
-                              className="h-full transition-all duration-300"
-                              style={{
-                                width: `${Math.max(4, categoryPreviewState.progressPct)}%`,
-                                backgroundColor: palette.accent,
-                              }}
-                            />
-                          </div>
-                          <span style={{ color: palette.accent }}>
-                            {categoryPreviewState.remainingSecs}s
-                          </span>
-                        </div>
-                        {categoryShowLocalClock && (
-                          <span style={{ color: palette.muted }}>
-                            {(categoryLocalCityLabel.trim() || "Dhaka").toUpperCase()} ·{" "}
-                            {categoryLocalNow.timeText}
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[11px] sm:text-xs font-semibold truncate">
-                        {categoryPreviewState.revealBannerText}
-                      </div>
-                    </div>
-
-                    {/* Chat Votes & Leaderboard Stage Preview Bar */}
-                    {chatQuizEnabled && (
-                      <div
-                        className="relative z-10 rounded-md border px-3 py-1.5 mt-1 flex items-center justify-between gap-2 text-[9px] sm:text-[10px] font-mono tabular-nums"
-                        style={{
-                          backgroundColor: `${palette.card}EA`,
-                          borderColor: palette.border,
+                      <Megaphone className="w-3.5 h-3.5 mr-1" />
+                      Push
+                    </Button>
+                    {breakingBannerText && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={directorBusy}
+                        onClick={() => {
+                          setDirectorBreakingInput("");
+                          void executeDirectorAction({ type: "push_breaking", text: null });
                         }}
+                        className="h-9 text-xs whitespace-nowrap shrink-0"
                       >
-                        <span className="font-bold truncate" style={{ color: palette.accent }}>
-                          CHAT VOTES · A 0 · B 0 · C 0 · D 0
-                        </span>
-                        <span className="truncate" style={{ color: palette.muted }}>
-                          LEADERS: Top YouTube chat scorers appear here live
-                        </span>
-                      </div>
+                        Clear
+                      </Button>
                     )}
-                  </>
-                ) : screenMode === "category_cards" ? (
-                  <>
-                    {/* Category Broadcast Card */}
-                    <div
-                      className="relative z-10 rounded-lg border px-4 py-3 sm:px-6 sm:py-4 my-1.5 flex-1 flex flex-col justify-between"
-                      style={{
-                        backgroundColor: `${palette.card}EE`,
-                        borderColor: palette.border,
-                        borderTop: `2px solid ${palette.accent}`,
-                      }}
-                    >
-                      <div
-                        className="flex items-center justify-between gap-2 pb-2 border-b text-[9px] sm:text-[10px] font-mono tabular-nums"
-                        style={{ borderColor: palette.border }}
+                  </div>
+                </div>
+              </div>
+
+              {/* Soundboard & Quick Live Poll */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-border/60">
+                <div className="space-y-2">
+                  <Label className="text-xs text-muted-foreground">
+                    Broadcast Soundboard Chimes
+                  </Label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      { id: "makkah_chime" as const, label: "Makkah Chime" },
+                      { id: "pomodoro_focus" as const, label: "Focus Bell" },
+                      { id: "pomodoro_break" as const, label: "Break Bell" },
+                      { id: "quiz_reveal" as const, label: "Quiz Ding" },
+                      { id: "sub_milestone" as const, label: "Sub Goal!" },
+                      { id: "soft_bell" as const, label: "Soft Bell" },
+                    ].map((c) => (
+                      <Button
+                        key={c.id}
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={directorBusy}
+                        onClick={() => void executeDirectorAction({ type: "trigger_chime", chime: c.id })}
+                        className="h-7 text-xs whitespace-nowrap shrink-0"
                       >
-                        <span className="font-bold uppercase" style={{ color: palette.accent }}>
-                          {categoryPreviewState.card.kicker}
-                        </span>
-                        <span style={{ color: palette.muted }}>{categoryPreviewState.counterText}</span>
-                        <span className="font-bold" style={{ color: palette.accent }}>
-                          {categoryPreviewState.phaseBadge}
-                        </span>
-                      </div>
+                        <Bell className="w-3 h-3 mr-1 text-primary" />
+                        {c.label}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
 
-                      <div className="my-auto py-1 space-y-2">
-                        <div className="font-display font-bold text-base sm:text-xl leading-snug line-clamp-2">
-                          {categoryPreviewState.card.headline}
-                        </div>
-                        <p
-                          className="text-xs sm:text-sm leading-relaxed line-clamp-3"
-                          style={{ color: palette.muted }}
-                        >
-                          {categoryPreviewState.card.body}
-                        </p>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-3 pt-2 text-[10px] font-mono tabular-nums">
-                        <div className="flex items-center gap-2 flex-1 max-w-sm">
-                          <div
-                            className="h-2 flex-1 rounded-sm overflow-hidden border"
-                            style={{ backgroundColor: palette.bg, borderColor: palette.border }}
-                          >
-                            <div
-                              className="h-full transition-all duration-300"
-                              style={{
-                                width: `${Math.max(4, categoryPreviewState.progressPct)}%`,
-                                backgroundColor: palette.accent,
-                              }}
-                            />
-                          </div>
-                          <span style={{ color: palette.accent }}>
-                            {categoryPreviewState.remainingSecs}s
-                          </span>
-                        </div>
-                        {categoryShowLocalClock && (
-                          <span style={{ color: palette.muted }}>
-                            {(categoryLocalCityLabel.trim() || "Dhaka").toUpperCase()} ·{" "}
-                            {categoryLocalNow.timeText}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    {/* Key Takeaway Bar */}
-                    <div
-                      className="relative z-10 rounded-md border px-4 py-2 text-[11px] sm:text-xs font-semibold truncate"
-                      style={{
-                        backgroundColor: `${palette.card}EA`,
-                        borderColor: palette.border,
-                        boxShadow: `inset 3px 0 0 ${palette.accent}`,
-                      }}
+                <div className="space-y-2">
+                  <Label className="text-xs text-muted-foreground">
+                    Live Viewer Poll (!poll 1 / !poll 2)
+                  </Label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    <Input
+                      value={pollQuestionInput}
+                      onChange={(e) => setPollQuestionInput(e.target.value)}
+                      maxLength={90}
+                      placeholder="Poll question..."
+                      className="sm:col-span-2 h-8 text-xs"
+                    />
+                    <Input
+                      value={pollOption1Input}
+                      onChange={(e) => setPollOption1Input(e.target.value)}
+                      maxLength={32}
+                      placeholder="Option 1"
+                      className="h-8 text-xs"
+                    />
+                    <Input
+                      value={pollOption2Input}
+                      onChange={(e) => setPollOption2Input(e.target.value)}
+                      maxLength={32}
+                      placeholder="Option 2"
+                      className="h-8 text-xs"
+                    />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={directorBusy || !pollQuestionInput.trim()}
+                      onClick={() =>
+                        void executeDirectorAction({
+                          type: "start_poll",
+                          question: pollQuestionInput.trim(),
+                          option1: pollOption1Input.trim() || "Option 1",
+                          option2: pollOption2Input.trim() || "Option 2",
+                        })
+                      }
+                      className="h-7 text-xs whitespace-nowrap shrink-0"
                     >
-                      {categoryPreviewState.revealBannerText}
-                    </div>
-                  </>
-                ) : screenMode === "pomodoro" ? (
-                  <>
-                    {/* Main Pomodoro Timer Card */}
-                    <div
-                      className="relative z-10 rounded-lg border px-4 py-3 sm:px-6 sm:py-4 my-2 flex flex-col justify-between flex-1"
-                      style={{
-                        backgroundColor: `${palette.card}EE`,
-                        borderColor: palette.border,
-                        boxShadow: `inset 3px 0 0 ${palette.accent}`,
-                      }}
-                    >
-                      <div
-                        className="flex items-center justify-between gap-2 pb-2 border-b text-[10px] sm:text-xs font-mono"
-                        style={{ borderColor: palette.border }}
+                      Start Live Poll
+                    </Button>
+                    {localPoll.active && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={directorBusy}
+                        onClick={() => void executeDirectorAction({ type: "close_poll" })}
+                        className="h-7 text-xs whitespace-nowrap shrink-0"
                       >
-                        <span className="font-bold tracking-wider" style={{ color: palette.accent }}>
-                          {pomoState.phaseLabel}
-                        </span>
-                        <span style={{ color: palette.muted }}>{pomoState.nextLabel}</span>
-                      </div>
-
-                      <div className="flex flex-col items-center justify-center my-auto py-2">
-                        <div className="font-mono font-bold text-4xl sm:text-5xl lg:text-6xl tracking-tight tabular-nums">
-                          {pomoState.remainingText}
-                        </div>
-                        <div className="w-full max-w-md mt-3 space-y-1.5">
-                          <div
-                            className="w-full h-2.5 rounded-sm overflow-hidden border"
-                            style={{ backgroundColor: palette.bg, borderColor: palette.border }}
-                          >
-                            <div
-                              className="h-full transition-all duration-300"
-                              style={{
-                                width: `${Math.max(2, pomoState.progressPct)}%`,
-                                backgroundColor: palette.accent,
-                              }}
-                            />
-                          </div>
-                          <div
-                            className="flex items-center justify-between text-[10px] font-mono tabular-nums"
-                            style={{ color: palette.muted }}
-                          >
-                            <span>
-                              TARGET {pomoFocusMins}M / {pomoBreakMins}M · LONG {pomoLongBreakMins}M
-                            </span>
-                            <span style={{ color: palette.accent }}>{pomoState.progressPct}%</span>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Quote Board Card */}
-                    <div
-                      className="relative z-10 rounded-md border px-4 py-2.5"
-                      style={{
-                        backgroundColor: `${palette.card}EA`,
-                        borderColor: palette.border,
-                        borderTop: `2px solid ${palette.accent}`,
-                      }}
-                    >
-                      <div className="flex items-center justify-between gap-2 text-[9px] sm:text-[10px] font-display font-bold uppercase tracking-wider">
-                        <span style={{ color: palette.accent }}>Study Quote Board</span>
-                        {pomoShowLocalClock && (
-                          <span className="font-mono" style={{ color: palette.muted }}>
-                            {(pomoLocalCityLabel.trim() || "Dhaka").toUpperCase()} · {pomoLocalNow.timeText}
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-xs sm:text-sm mt-1 leading-snug line-clamp-2">
-                        “{pomoState.quote}”
-                      </p>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    {/* Hero City Card */}
-                    <div
-                      className="relative z-10 rounded-lg border px-4 py-3 sm:px-5 sm:py-4 my-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                      style={{
-                        backgroundColor: `${palette.card}EE`,
-                        borderColor: palette.border,
-                        boxShadow: `inset 3px 0 0 ${palette.accent}`,
-                      }}
-                    >
-                      <div className="min-w-0">
-                        <div
-                          className="text-[10px] sm:text-[11px] font-display font-bold uppercase tracking-wider truncate"
-                          style={{ color: palette.accent }}
-                        >
-                          {heroCity.label} · {heroCity.timeZone}
-                        </div>
-                        <div className="font-mono font-bold text-3xl sm:text-4xl lg:text-5xl tracking-tight tabular-nums mt-1">
-                          {heroNow.timeText}
-                        </div>
-                        <div className="text-[11px] sm:text-xs mt-1 truncate" style={{ color: palette.muted }}>
-                          {heroNow.fullDate} · {heroNow.offsetText}
-                        </div>
-                      </div>
-
-                      <div
-                        className="sm:border-l sm:pl-5 shrink-0"
-                        style={{ borderColor: palette.border }}
-                      >
-                        <div
-                          className="text-[9px] sm:text-[10px] font-display font-bold uppercase tracking-wider"
-                          style={{ color: palette.muted }}
-                        >
-                          Coordinated Universal Time
-                        </div>
-                        <div
-                          className="font-mono font-bold text-base sm:text-xl tabular-nums mt-1"
-                          style={{ color: palette.accent }}
-                        >
-                          {utcNow.timeText} UTC
-                        </div>
-                        <div className="text-[10px] sm:text-[11px] mt-0.5" style={{ color: palette.muted }}>
-                          {utcNow.shortDate}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Secondary Cities Grid */}
-                    <div
-                      className={`relative z-10 grid gap-2 sm:gap-2.5 ${
-                        secondaryCities.length <= 1
-                          ? "grid-cols-1"
-                          : secondaryCities.length === 2
-                            ? "grid-cols-2"
-                            : "grid-cols-2 sm:grid-cols-3"
-                      }`}
-                    >
-                      {secondaryCities.map((city) => {
-                        const fmt = formatCityNow(city.timeZone, now, timeFormat, showSeconds);
-                        return (
-                          <div
-                            key={city.id}
-                            className="rounded-md border px-3 py-2"
-                            style={{
-                              backgroundColor: `${palette.card}EA`,
-                              borderColor: palette.border,
-                              borderTop: `2px solid ${palette.accent}`,
-                            }}
-                          >
-                            <div
-                              className="text-[9px] sm:text-[10px] font-display font-bold uppercase tracking-wide truncate"
-                              style={{ color: palette.accent }}
-                            >
-                              {city.label}
-                            </div>
-                            <div className="font-mono font-bold text-sm sm:text-lg tabular-nums mt-0.5">
-                              {fmt.timeText}
-                            </div>
-                            <div className="text-[9px] sm:text-[10px] truncate" style={{ color: palette.muted }}>
-                              {fmt.shortDate} · {fmt.offsetText}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </>
-                )}
-
-                {/* Stage Footer Strip */}
-                <div
-                  className="relative z-10 flex items-center justify-between gap-3 pt-2 mt-2 border-t text-[10px] sm:text-[11px]"
-                  style={{ borderColor: palette.border, color: palette.muted }}
-                >
-                  <span className="truncate">24/7 LIVE AUDIO · {activeAudioLabel}</span>
-                  <span className="font-mono tabular-nums shrink-0">
-                    SYNC {now.toISOString().slice(11, 19)} UTC
-                  </span>
+                        Close Poll
+                      </Button>
+                    )}
+                    {directorFeedback && (
+                      <span className="text-[11px] font-mono text-primary truncate">
+                        {directorFeedback}
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
             </Card>
 
-            {/* Visual Board Customization */}
+            {/* Visual Board & Interactive Engagement Settings */}
             <Card className="p-5 space-y-5">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="font-display font-semibold text-base text-foreground">
-                  {screenMode === "pomodoro"
-                    ? "Pomodoro Timer & Quote Board Settings"
-                    : screenMode === "category_cards" || screenMode === "quiz"
-                      ? `${activeCategoryPreset?.name || "Category"} AI Deck & Screen Settings`
-                      : "World Clock Board Settings"}
+                  {screenMode === "makkah_madinah"
+                    ? "Makkah & Madinah Sanctuary Settings"
+                    : screenMode === "pomodoro"
+                      ? "Pomodoro Timer & Quote Settings"
+                      : screenMode === "category_cards" || screenMode === "quiz"
+                        ? "Quiz & Automated AI Topic Settings"
+                        : "World Clock & Backdrop Settings"}
                 </h2>
                 <div className="flex items-center gap-4">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => setTimeFormat("12h")}
@@ -2145,38 +2560,46 @@ export default function TwentyFourSevenLive() {
                 </div>
               </div>
 
-              {/* Theme Picker */}
-              <div className="space-y-2">
-                <Label className="text-xs text-muted-foreground">Studio Theme</Label>
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
-                  {(Object.keys(THEME_STYLES) as WorldClockTheme[]).map((key) => {
-                    const t = THEME_STYLES[key];
-                    const active = theme === key;
-                    return (
-                      <button
-                        key={key}
-                        type="button"
-                        onClick={() => setTheme(key)}
-                        className={`p-2 rounded-lg border text-left transition-colors ${
-                          active
-                            ? "border-primary bg-primary/10"
-                            : "border-border bg-muted/30 hover:border-border/80 hover:bg-muted/60"
-                        }`}
-                      >
-                        <div className="flex items-center gap-2">
-                          <span
-                            className="w-3 h-3 rounded-sm border border-white/20 shrink-0"
-                            style={{ backgroundColor: t.accent }}
-                          />
-                          <span className="text-xs font-medium text-foreground truncate">{t.name}</span>
-                        </div>
-                      </button>
-                    );
-                  })}
+              {/* Scene Backdrop + Studio Theme */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="space-y-1.5">
+                  <Label htmlFor="wc-scene" className="text-xs text-muted-foreground">
+                    Animated Scene Backdrop
+                  </Label>
+                  <select
+                    id="wc-scene"
+                    value={sceneVisual}
+                    onChange={(e) => setSceneVisual(e.target.value as WorldClockSceneVisual)}
+                    className="w-full h-9 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                  >
+                    {SCENE_VISUAL_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <Label htmlFor="wc-theme" className="text-xs text-muted-foreground">
+                    Studio Color Palette
+                  </Label>
+                  <select
+                    id="wc-theme"
+                    value={theme}
+                    onChange={(e) => setTheme(e.target.value as WorldClockTheme)}
+                    className="w-full h-9 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                  >
+                    {(Object.keys(THEME_STYLES) as WorldClockTheme[]).map((key) => (
+                      <option key={key} value={key}>
+                        {THEME_STYLES[key].name}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
 
-              {/* Headline / Tagline / Background Image URL */}
+              {/* Headline / Tagline / Background Media URLs */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
                   <Label htmlFor="wc-headline" className="text-xs text-muted-foreground">
@@ -2187,7 +2610,7 @@ export default function TwentyFourSevenLive() {
                     value={headline}
                     onChange={(e) => setHeadline(e.target.value)}
                     maxLength={60}
-                    placeholder="WORLD TIME · 24/7 LIVE"
+                    placeholder="MAKKAH & MADINAH · 24/7 LIVE"
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -2199,39 +2622,135 @@ export default function TwentyFourSevenLive() {
                     value={tagline}
                     onChange={(e) => setTagline(e.target.value)}
                     maxLength={90}
-                    placeholder="Synchronized Global Clock & Ambient Audio"
+                    placeholder="All 114 Surahs Sequential & Live Prayer Schedule"
                   />
                 </div>
               </div>
 
-              <div className="space-y-1.5">
-                <Label htmlFor="wc-bg-url" className="text-xs text-muted-foreground">
-                  Optional Background Image URL (Auto-dimmed behind dark studio scrim)
-                </Label>
-                <Input
-                  id="wc-bg-url"
-                  value={backgroundImageUrl}
-                  onChange={(e) => setBackgroundImageUrl(e.target.value)}
-                  placeholder="https://example.com/night-sky-backdrop.jpg"
-                />
-              </div>
+              {sceneVisual === "custom_video" ? (
+                <div className="space-y-1.5">
+                  <Label htmlFor="wc-bg-video" className="text-xs text-muted-foreground">
+                    Custom Looping Video URL (.mp4 / .webm / public URL)
+                  </Label>
+                  <Input
+                    id="wc-bg-video"
+                    value={backgroundVideoUrl}
+                    onChange={(e) => setBackgroundVideoUrl(e.target.value)}
+                    placeholder="https://example.com/looping-sanctuary-video.mp4"
+                  />
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <Label htmlFor="wc-bg-url" className="text-xs text-muted-foreground">
+                    Optional Custom Image URL (Overrides built-in HD scene)
+                  </Label>
+                  <Input
+                    id="wc-bg-url"
+                    value={backgroundImageUrl}
+                    onChange={(e) => setBackgroundImageUrl(e.target.value)}
+                    placeholder="Leave empty to use built-in HD animated scene backdrop"
+                  />
+                </div>
+              )}
 
-              {screenMode === "category_cards" || screenMode === "quiz" ? (
-                <div className="space-y-5 pt-2 border-t border-border/70">
-                  {/* Gemini / NVIDIA AI Automated Deck Generator */}
-                  <div className="space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <div className="flex items-center gap-2 text-sm font-medium text-foreground">
-                          <Wand2 className="w-4 h-4 text-primary" />
-                          <span>Automated AI Deck Generator (Gemini + Scene Cards)</span>
-                        </div>
-                        <p className="text-xs text-muted-foreground mt-0.5">
-                          Generate structured {screenMode === "quiz" ? "MCQ, IQ & Riddle questions" : `${activeCategoryPreset?.name || "category"} scene cards`} directly on the server.
-                        </p>
-                      </div>
-                      <button
+              {/* Mode-Specific Controls */}
+              {screenMode === "makkah_madinah" ? (
+                <div className="space-y-4 pt-3 border-t border-border/70">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="sacred-city" className="text-xs text-muted-foreground">
+                        Primary Sanctuary / Prayer City
+                      </Label>
+                      <select
+                        id="sacred-city"
+                        value={sacredCityId}
+                        onChange={(e) => {
+                          const next = e.target.value as SacredCityId;
+                          setSacredCityId(next);
+                          if (next === "madinah") setSceneVisual("madinah_nabawi");
+                          else if (next === "makkah") setSceneVisual("makkah_haram");
+                        }}
+                        className="w-full h-9 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                      >
+                        {SACRED_CITIES.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.label} ({c.timeZone})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <Label htmlFor="sacred-reflect-secs" className="text-xs text-muted-foreground">
+                        Rotate Quran Reflection Every (sec)
+                      </Label>
+                      <Input
+                        id="sacred-reflect-secs"
+                        type="number"
+                        min={10}
+                        max={300}
+                        value={sacredReflectionRotateSecs}
+                        onChange={(e) =>
+                          setSacredReflectionRotateSecs(
+                            Math.max(10, Math.min(300, Number(e.target.value) || 35))
+                          )
+                        }
+                        className="font-mono text-xs h-9"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <label className="flex items-center justify-between gap-2 text-xs text-muted-foreground cursor-pointer rounded border border-border px-3 py-2 bg-muted/20">
+                      <span>Madinah Clock + Adhan</span>
+                      <Switch
+                        checked={sacredShowMadinahClock}
+                        onCheckedChange={setSacredShowMadinahClock}
+                      />
+                    </label>
+                    <label className="flex items-center justify-between gap-2 text-xs text-muted-foreground cursor-pointer rounded border border-border px-3 py-2 bg-muted/20">
+                      <span>5 Prayer Times Strip</span>
+                      <Switch
+                        checked={sacredShowPrayerTimes}
+                        onCheckedChange={setSacredShowPrayerTimes}
+                      />
+                    </label>
+                    <label className="flex items-center justify-between gap-2 text-xs text-muted-foreground cursor-pointer rounded border border-border px-3 py-2 bg-muted/20">
+                      <span>Umm al-Qura Hijri Date</span>
+                      <Switch
+                        checked={sacredShowHijriDate}
+                        onCheckedChange={setSacredShowHijriDate}
+                      />
+                    </label>
+                  </div>
+                </div>
+              ) : screenMode === "category_cards" || screenMode === "quiz" ? (
+                <div className="space-y-5 pt-3 border-t border-border/70">
+                  {/* Compact Topic Preset Selector (Replaces 15-card clutter) */}
+                  <div className="space-y-2">
+                    <Label htmlFor="quiz-ai-preset" className="text-xs text-muted-foreground">
+                      Topic Preset (Quiz &amp; Automated Channels)
+                    </Label>
+                    <div className="flex gap-2">
+                      <select
+                        id="quiz-ai-preset"
+                        value={selectedCategoryId}
+                        onChange={(e) => {
+                          const found = categoryPresets.find((p) => p.id === e.target.value);
+                          if (found) applyCategoryPreset(found, true);
+                        }}
+                        className="flex-1 h-9 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                      >
+                        {categoryPresets.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.name} — {p.focusLabel}
+                          </option>
+                        ))}
+                      </select>
+                      <Button
                         type="button"
+                        size="sm"
+                        variant="outline"
                         onClick={() => {
                           if (activeCategoryPreset) {
                             setCategoryDecksById((prev) => ({
@@ -2243,10 +2762,18 @@ export default function TwentyFourSevenLive() {
                             setGeneratorError(null);
                           }
                         }}
-                        className="text-xs font-medium text-primary hover:underline whitespace-nowrap"
+                        className="h-9 text-xs whitespace-nowrap shrink-0"
                       >
-                        Restore Starter Deck
-                      </button>
+                        Starter Deck
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* Gemini / NVIDIA AI Automated Deck Generator */}
+                  <div className="space-y-3 pt-2 border-t border-border/60">
+                    <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                      <Wand2 className="w-4 h-4 text-primary" />
+                      <span>Automated AI Deck Generator (Gemini / NVIDIA)</span>
                     </div>
 
                     <div className="space-y-1.5">
@@ -2337,20 +2864,16 @@ export default function TwentyFourSevenLive() {
 
                     {!aiStatus.geminiConfigured && !aiStatus.nvidiaConfigured && (
                       <p className="text-xs text-muted-foreground">
-                        Curated starter decks work offline anytime. To generate fresh AI decks, add your Gemini or NVIDIA key in{" "}
-                        <Link href="/settings#section-credentials" className="text-primary underline hover:opacity-90">
-                          Settings → API Keys &amp; Secrets
+                        Curated starter decks work offline anytime. Add Gemini or NVIDIA key in{" "}
+                        <Link href="/settings#section-credentials" className="text-primary underline">
+                          Settings → API Keys
                         </Link>
                         .
                       </p>
                     )}
 
-                    {generatorError && (
-                      <p className="text-xs text-destructive">{generatorError}</p>
-                    )}
-                    {generatorNotice && (
-                      <p className="text-xs text-primary">{generatorNotice}</p>
-                    )}
+                    {generatorError && <p className="text-xs text-destructive">{generatorError}</p>}
+                    {generatorNotice && <p className="text-xs text-primary">{generatorNotice}</p>}
                   </div>
 
                   {/* Timing & Local Clock Controls */}
@@ -2420,14 +2943,14 @@ export default function TwentyFourSevenLive() {
                   </div>
 
                   <label className="flex items-center justify-between gap-3 text-xs text-muted-foreground cursor-pointer">
-                    <span>Show local city time inside live broadcast card</span>
+                    <span>Show local city time inside broadcast card</span>
                     <Switch
                       checked={categoryShowLocalClock}
                       onCheckedChange={setCategoryShowLocalClock}
                     />
                   </label>
 
-                  {/* Scheduled AI Auto-Refresh & Interactive Chat Quiz */}
+                  {/* Auto-Refresh & Interactive Chat Quiz */}
                   <div className="space-y-3 pt-2 border-t border-border/60">
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <label className="flex items-center gap-2.5 text-xs text-foreground cursor-pointer">
@@ -2464,7 +2987,7 @@ export default function TwentyFourSevenLive() {
                       <div className="space-y-2.5 pt-2 border-t border-border/50">
                         <label className="flex items-center justify-between gap-3 text-xs text-foreground cursor-pointer">
                           <span>
-                            Interactive YouTube Live Chat A / B / C / D voting &amp; on-screen leaderboard
+                            Interactive YouTube Live Chat A/B/C/D voting &amp; leaderboard
                           </span>
                           <Switch
                             checked={chatQuizEnabled}
@@ -2473,7 +2996,7 @@ export default function TwentyFourSevenLive() {
                         </label>
                         {chatQuizEnabled && (
                           <label className="flex items-center justify-between gap-3 text-xs text-muted-foreground cursor-pointer">
-                            <span>Auto-post round results &amp; top scorer shoutout in YouTube chat</span>
+                            <span>Auto-post round results &amp; top scorer shoutout in chat</span>
                             <Switch
                               checked={chatQuizAnnounce}
                               onCheckedChange={setChatQuizAnnounce}
@@ -2484,7 +3007,7 @@ export default function TwentyFourSevenLive() {
                     )}
                   </div>
 
-                  {/* Broadcast Deck Editor */}
+                  {/* Live Broadcast Deck Editor */}
                   <div className="space-y-2.5 pt-2 border-t border-border/60">
                     <div className="flex items-center justify-between">
                       <Label className="text-xs text-muted-foreground">
@@ -2511,7 +3034,7 @@ export default function TwentyFourSevenLive() {
                                 : "Concise 2-sentence explanation shown on the 720p card.",
                             takeaway:
                               screenMode === "quiz"
-                                ? "Short explanation revealed with answer."
+                                ? "Why this answer is correct."
                                 : "Key insight highlighted at the bottom.",
                             ...(screenMode === "quiz"
                               ? {
@@ -2530,7 +3053,7 @@ export default function TwentyFourSevenLive() {
                       </Button>
                     </div>
 
-                    <div className="max-h-72 overflow-y-auto space-y-2 pr-1">
+                    <div className="max-h-64 overflow-y-auto space-y-2 pr-1">
                       {activeCategoryCards.map((card, idx) => {
                         const isEditing = editingCardIdx === idx;
                         return (
@@ -2619,7 +3142,7 @@ export default function TwentyFourSevenLive() {
                                       )
                                     }
                                     maxLength={48}
-                                    placeholder="Kicker label"
+                                    placeholder="Kicker"
                                     className="h-8 text-xs"
                                   />
                                   <Input
@@ -2660,7 +3183,7 @@ export default function TwentyFourSevenLive() {
                                     )
                                   }
                                   maxLength={110}
-                                  placeholder="Key takeaway / Answer explanation"
+                                  placeholder="Key takeaway"
                                   className="h-8 text-xs"
                                 />
                                 {screenMode === "quiz" && card.options && (
@@ -2718,7 +3241,7 @@ export default function TwentyFourSevenLive() {
                   </div>
                 </div>
               ) : screenMode === "pomodoro" ? (
-                <div className="space-y-4">
+                <div className="space-y-4 pt-3 border-t border-border/70">
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                     <div className="space-y-1.5">
                       <Label htmlFor="pomo-focus" className="text-xs text-muted-foreground">
@@ -2730,7 +3253,9 @@ export default function TwentyFourSevenLive() {
                         min={1}
                         max={120}
                         value={pomoFocusMins}
-                        onChange={(e) => setPomoFocusMins(Math.max(1, Math.min(120, Number(e.target.value) || 25)))}
+                        onChange={(e) =>
+                          setPomoFocusMins(Math.max(1, Math.min(120, Number(e.target.value) || 25)))
+                        }
                         className="font-mono text-xs"
                       />
                     </div>
@@ -2744,7 +3269,9 @@ export default function TwentyFourSevenLive() {
                         min={1}
                         max={60}
                         value={pomoBreakMins}
-                        onChange={(e) => setPomoBreakMins(Math.max(1, Math.min(60, Number(e.target.value) || 5)))}
+                        onChange={(e) =>
+                          setPomoBreakMins(Math.max(1, Math.min(60, Number(e.target.value) || 5)))
+                        }
                         className="font-mono text-xs"
                       />
                     </div>
@@ -2758,7 +3285,11 @@ export default function TwentyFourSevenLive() {
                         min={1}
                         max={90}
                         value={pomoLongBreakMins}
-                        onChange={(e) => setPomoLongBreakMins(Math.max(1, Math.min(90, Number(e.target.value) || 15)))}
+                        onChange={(e) =>
+                          setPomoLongBreakMins(
+                            Math.max(1, Math.min(90, Number(e.target.value) || 15))
+                          )
+                        }
                         className="font-mono text-xs"
                       />
                     </div>
@@ -2772,7 +3303,9 @@ export default function TwentyFourSevenLive() {
                         min={1}
                         max={8}
                         value={pomoCycles}
-                        onChange={(e) => setPomoCycles(Math.max(1, Math.min(8, Number(e.target.value) || 4)))}
+                        onChange={(e) =>
+                          setPomoCycles(Math.max(1, Math.min(8, Number(e.target.value) || 4)))
+                        }
                         className="font-mono text-xs"
                       />
                     </div>
@@ -2789,7 +3322,11 @@ export default function TwentyFourSevenLive() {
                         min={10}
                         max={600}
                         value={pomoQuoteRotateSecs}
-                        onChange={(e) => setPomoQuoteRotateSecs(Math.max(10, Math.min(600, Number(e.target.value) || 45)))}
+                        onChange={(e) =>
+                          setPomoQuoteRotateSecs(
+                            Math.max(10, Math.min(600, Number(e.target.value) || 45))
+                          )
+                        }
                         className="font-mono text-xs"
                       />
                     </div>
@@ -2841,7 +3378,7 @@ export default function TwentyFourSevenLive() {
                           ) : (
                             <Sparkles className="w-3 h-3" />
                           )}
-                          Generate Quotes with Gemini
+                          Generate Quotes with AI
                         </button>
                         <button
                           type="button"
@@ -2854,23 +3391,19 @@ export default function TwentyFourSevenLive() {
                     </div>
                     <Textarea
                       id="pomo-quotes"
-                      rows={5}
+                      rows={4}
                       value={pomoQuotesText}
                       onChange={(e) => setPomoQuotesText(e.target.value)}
                       className="text-xs leading-relaxed bg-muted/30"
                       placeholder="Enter motivational study quotes, one per line..."
                     />
-                    {generatorError && (
-                      <p className="text-xs text-destructive">{generatorError}</p>
-                    )}
-                    {generatorNotice && (
-                      <p className="text-xs text-primary">{generatorNotice}</p>
-                    )}
+                    {generatorError && <p className="text-xs text-destructive">{generatorError}</p>}
+                    {generatorNotice && <p className="text-xs text-primary">{generatorNotice}</p>}
                   </div>
                 </div>
               ) : (
                 /* Active Cities List */
-                <div className="space-y-2.5">
+                <div className="space-y-2.5 pt-3 border-t border-border/70">
                   <div className="flex items-center justify-between">
                     <Label className="text-xs text-muted-foreground">
                       Displayed Cities (Top #1 is Featured Hero Clock · Max 7)
@@ -2928,7 +3461,6 @@ export default function TwentyFourSevenLive() {
                     ))}
                   </div>
 
-                  {/* Quick-Add Preset Cities */}
                   <div className="flex flex-wrap gap-1.5 pt-1">
                     {QUICK_CITY_PRESETS.filter(
                       (preset) => !cities.some((c) => c.timeZone === preset.timeZone)
@@ -2944,7 +3476,6 @@ export default function TwentyFourSevenLive() {
                     ))}
                   </div>
 
-                  {/* Custom City Adder */}
                   <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-1">
                     <Input
                       value={customCityLabel}
@@ -2967,56 +3498,243 @@ export default function TwentyFourSevenLive() {
                       <Plus className="w-4 h-4 mr-1" /> Add
                     </Button>
                   </div>
-                  {cityInputError && (
-                    <p className="text-xs text-destructive">{cityInputError}</p>
-                  )}
+                  {cityInputError && <p className="text-xs text-destructive">{cityInputError}</p>}
                 </div>
               )}
+
+              {/* Subscriber Goal, Ticker & Live Chat Commands Settings */}
+              <div className="space-y-4 pt-4 border-t border-border/70">
+                <div className="text-xs font-mono uppercase tracking-wider text-muted-foreground">
+                  Viewer Engagement Overlays (Subscriber Goal · Ticker · Chat Commands)
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                  <div className="sm:col-span-4">
+                    <label className="flex items-center justify-between gap-2 text-xs text-foreground cursor-pointer rounded border border-border px-3 py-2 bg-muted/20 h-9">
+                      <span>Sub Goal Bar</span>
+                      <Switch checked={subGoalEnabled} onCheckedChange={setSubGoalEnabled} />
+                    </label>
+                  </div>
+                  <div className="sm:col-span-3 space-y-1">
+                    <Label htmlFor="sub-target" className="text-[11px] text-muted-foreground">
+                      Target Subs
+                    </Label>
+                    <Input
+                      id="sub-target"
+                      type="number"
+                      min={10}
+                      max={100000000}
+                      value={subGoalTarget}
+                      onChange={(e) =>
+                        setSubGoalTarget(Math.max(10, Number(e.target.value) || 1000))
+                      }
+                      className="h-9 font-mono text-xs"
+                    />
+                  </div>
+                  <div className="sm:col-span-5 space-y-1">
+                    <Label htmlFor="sub-label" className="text-[11px] text-muted-foreground">
+                      Goal Callout Text
+                    </Label>
+                    <Input
+                      id="sub-label"
+                      value={subGoalLabel}
+                      onChange={(e) => setSubGoalLabel(e.target.value)}
+                      maxLength={60}
+                      className="h-9 text-xs"
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <Label htmlFor="ticker-items" className="text-xs text-muted-foreground">
+                      Bottom Ticker Highlights (one per line)
+                    </Label>
+                    <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
+                      <Switch checked={tickerEnabled} onCheckedChange={setTickerEnabled} />
+                      <span>Show Ticker</span>
+                    </label>
+                  </div>
+                  <Textarea
+                    id="ticker-items"
+                    rows={2}
+                    value={tickerItemsText}
+                    onChange={(e) => setTickerItemsText(e.target.value)}
+                    className="text-xs bg-muted/25"
+                    placeholder="Subscribe for 24/7 Live · Type !ameen !sub !makkah !surah 36 in chat"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <label className="flex items-center justify-between gap-2 text-xs text-muted-foreground cursor-pointer rounded border border-border px-3 py-2 bg-muted/20">
+                    <span>Chat Commands</span>
+                    <Switch
+                      checked={chatInteractiveEnabled}
+                      onCheckedChange={setChatInteractiveEnabled}
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 text-xs text-muted-foreground cursor-pointer rounded border border-border px-3 py-2 bg-muted/20">
+                    <span>!makkah / !lofi Switch</span>
+                    <Switch
+                      checked={allowSceneCommands}
+                      onCheckedChange={setAllowSceneCommands}
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2 text-xs text-muted-foreground cursor-pointer rounded border border-border px-3 py-2 bg-muted/20">
+                    <span>!surah Requests</span>
+                    <Switch
+                      checked={allowSurahCommands}
+                      onCheckedChange={setAllowSurahCommands}
+                    />
+                  </label>
+                </div>
+                {chatInteractiveEnabled && allowSceneCommands && (
+                  <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                    <span>Votes needed for chat !makkah / !madinah / !earth auto-switch:</span>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={50}
+                      value={autoSwitchVotes}
+                      onChange={(e) =>
+                        setAutoSwitchVotes(Math.max(1, Math.min(50, Number(e.target.value) || 3)))
+                      }
+                      className="w-20 h-7 font-mono text-xs"
+                    />
+                  </div>
+                )}
+              </div>
             </Card>
           </div>
 
-          {/* Right: Limitless Audio + YouTube Launch Card */}
+          {/* Right: Limitless 24/7 Audio (Ambient / All 114 Surahs / URL) + Launch Broadcast */}
           <div className="xl:col-span-5 space-y-6">
-            {/* Limitless Audio Card */}
             <Card className="p-5 space-y-4">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Music className="w-4 h-4 text-primary" />
                   <h2 className="font-display font-semibold text-base text-foreground">
-                    Limitless 24/7 Audio
+                    24/7 Continuous Audio
                   </h2>
                 </div>
                 <span className="text-xs font-mono text-muted-foreground">AAC 44.1 kHz</span>
               </div>
 
-              <div className="grid grid-cols-2 gap-2 p-1 rounded-lg bg-muted/60 border border-border">
+              <div className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-muted/60 border border-border">
+                <button
+                  type="button"
+                  onClick={() => setAudioMode("quran_all")}
+                  className={`py-2 px-2 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
+                    audioMode === "quran_all"
+                      ? "bg-card text-foreground shadow-xs"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  All 114 Surahs
+                </button>
                 <button
                   type="button"
                   onClick={() => setAudioMode("ambient")}
-                  className={`py-2 px-3 rounded-md text-xs font-medium transition-colors ${
+                  className={`py-2 px-2 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
                     audioMode === "ambient"
                       ? "bg-card text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
-                  Built-in Ambient
+                  Built-in Sound
                 </button>
                 <button
                   type="button"
                   onClick={() => setAudioMode("url")}
-                  className={`py-2 px-3 rounded-md text-xs font-medium transition-colors ${
+                  className={`py-2 px-2 rounded-md text-xs font-medium whitespace-nowrap transition-colors ${
                     audioMode === "url"
                       ? "bg-card text-foreground shadow-xs"
                       : "text-muted-foreground hover:text-foreground"
                   }`}
                 >
-                  Paste Audio / YT URL
+                  Audio / YT URL
                 </button>
               </div>
 
-              {audioMode === "ambient" ? (
+              {audioMode === "quran_all" ? (
                 <div className="space-y-3">
-                  <div className="space-y-2">
+                  <div className="p-3 rounded-lg border border-primary/25 bg-primary/8 space-y-1">
+                    <div className="text-xs font-semibold text-foreground flex items-center gap-1.5">
+                      <BookOpen className="w-3.5 h-3.5 text-primary shrink-0" />
+                      Full Quran Continuous Playlist (Surah 001 → 114)
+                    </div>
+                    <p className="text-[11px] text-muted-foreground leading-relaxed">
+                      Plays every Surah sequentially one by one without stopping, updating the on-screen Surah banner &amp; viewer chat commands automatically.
+                    </p>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quran-reciter" className="text-xs text-muted-foreground">
+                      Imam / Reciter
+                    </Label>
+                    <select
+                      id="quran-reciter"
+                      value={quranReciterId}
+                      onChange={(e) => setQuranReciterId(e.target.value as QuranReciterId)}
+                      className="w-full h-9 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                    >
+                      {QURAN_RECITERS.map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.name} — {r.title}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <Label htmlFor="quran-start-surah" className="text-xs text-muted-foreground">
+                      Start From Surah (#1 to #114)
+                    </Label>
+                    <select
+                      id="quran-start-surah"
+                      value={quranStartSurah}
+                      onChange={(e) => {
+                        const n = Number(e.target.value);
+                        setQuranStartSurah(n);
+                        setPreviewSurahNumber(n);
+                      }}
+                      className="w-full h-9 rounded-md border border-input bg-background px-2.5 text-xs text-foreground"
+                    >
+                      {QURAN_SURAHS.map((s) => (
+                        <option key={s.number} value={s.number}>
+                          {String(s.number).padStart(3, "0")}. {s.name} ({s.meaning} · {s.ayahs} Ayahs)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <label className="flex items-center justify-between gap-3 text-xs text-muted-foreground cursor-pointer">
+                    <span>Auto-continue Surah 001 → 114 &amp; loop 24/7 forever</span>
+                    <Switch checked={quranAutoContinue} onCheckedChange={setQuranAutoContinue} />
+                  </label>
+
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => playSurahInBrowser(previewSurahNumber)}
+                    className="w-full"
+                  >
+                    {quranPreviewPlaying ? (
+                      <>
+                        <VolumeX className="w-4 h-4 mr-2 text-primary" />
+                        Stop Surah #{previewSurahNumber} Preview
+                      </>
+                    ) : (
+                      <>
+                        <Volume2 className="w-4 h-4 mr-2 text-primary" />
+                        Preview Surah #{quranStartSurah} ({getQuranSurah(quranStartSurah).name})
+                      </>
+                    )}
+                  </Button>
+                </div>
+              ) : audioMode === "ambient" ? (
+                <div className="space-y-3">
+                  <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
                     {AMBIENT_PRESETS.map((preset) => {
                       const selected = ambientPreset === preset.id;
                       return (
@@ -3024,19 +3742,21 @@ export default function TwentyFourSevenLive() {
                           key={preset.id}
                           type="button"
                           onClick={() => setAmbientPreset(preset.id)}
-                          className={`w-full text-left p-3 rounded-lg border transition-colors ${
+                          className={`w-full text-left p-2.5 rounded-lg border transition-colors ${
                             selected
                               ? "border-primary bg-primary/10"
                               : "border-border bg-muted/20 hover:bg-muted/50"
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-sm font-medium text-foreground">{preset.label}</span>
+                            <span className="text-xs sm:text-sm font-medium text-foreground">
+                              {preset.label}
+                            </span>
                             {selected && (
                               <span className="text-[11px] font-mono text-primary">Selected</span>
                             )}
                           </div>
-                          <p className="text-xs text-muted-foreground mt-0.5">{preset.detail}</p>
+                          <p className="text-[11px] text-muted-foreground mt-0.5">{preset.detail}</p>
                         </button>
                       );
                     })}
@@ -3051,12 +3771,12 @@ export default function TwentyFourSevenLive() {
                     {previewPlaying ? (
                       <>
                         <VolumeX className="w-4 h-4 mr-2 text-primary" />
-                        Stop Ambient Sound Preview
+                        Stop Soundscape Preview
                       </>
                     ) : (
                       <>
                         <Volume2 className="w-4 h-4 mr-2 text-primary" />
-                        Preview Ambient Sound in Browser
+                        Preview Built-in Soundscape (With Stage Visualizer)
                       </>
                     )}
                   </Button>
@@ -3208,13 +3928,21 @@ export default function TwentyFourSevenLive() {
               <div className="pt-3 border-t border-border/70 flex flex-wrap items-center justify-between gap-2">
                 <label className="flex items-center gap-2.5 text-xs text-muted-foreground cursor-pointer">
                   <Switch checked={enableChimes} onCheckedChange={setEnableChimes} />
-                  <span>Play subtle transition chimes (Pomodoro &amp; Quiz reveal)</span>
+                  <span>Play subtle transition chimes &amp; soundboard alerts</span>
                 </label>
                 <Button
                   type="button"
                   size="sm"
                   variant="outline"
-                  onClick={playTestChimePreview}
+                  onClick={() =>
+                    playChimeInBrowser(
+                      screenMode === "makkah_madinah"
+                        ? "makkah_chime"
+                        : screenMode === "quiz"
+                          ? "quiz_reveal"
+                          : "soft_bell"
+                    )
+                  }
                   className="h-7 text-xs whitespace-nowrap"
                 >
                   <Bell className="w-3 h-3 mr-1.5 text-primary" />
@@ -3306,17 +4034,7 @@ export default function TwentyFourSevenLive() {
 
                 <div className="space-y-2.5 pt-1">
                   <label className="flex items-center justify-between gap-3 text-xs text-muted-foreground cursor-pointer">
-                    <span>
-                      Auto-generate &amp; upload{" "}
-                      {screenMode === "pomodoro"
-                        ? "Pomodoro"
-                        : screenMode === "quiz"
-                          ? "Quiz Arena"
-                          : screenMode === "category_cards"
-                            ? activeCategoryPreset?.name || "Category"
-                            : "World Clock"}{" "}
-                      HD Thumbnail
-                    </span>
+                    <span>Auto-generate &amp; upload HD Broadcast Thumbnail</span>
                     <Switch checked={autoThumbnail} onCheckedChange={setAutoThumbnail} />
                   </label>
                   <label className="flex items-center justify-between gap-3 text-xs text-muted-foreground cursor-pointer">
@@ -3356,13 +4074,15 @@ export default function TwentyFourSevenLive() {
                     <>
                       <Sparkles className="w-4 h-4 mr-2" />
                       Launch 24/7{" "}
-                      {screenMode === "pomodoro"
-                        ? "Pomodoro Study"
-                        : screenMode === "quiz"
-                          ? "Quiz Arena"
-                          : screenMode === "category_cards"
-                            ? `${activeCategoryPreset?.name || "Category"}`
-                            : "World Clock"}{" "}
+                      {screenMode === "makkah_madinah"
+                        ? "Makkah & Madinah"
+                        : screenMode === "pomodoro"
+                          ? "Relax & Focus"
+                          : screenMode === "quiz"
+                            ? "Quiz Arena"
+                            : screenMode === "category_cards"
+                              ? `${activeCategoryPreset?.name || "AI Studio"}`
+                              : "World Time & Earth"}{" "}
                       Broadcast
                     </>
                   )}
@@ -3380,7 +4100,7 @@ export default function TwentyFourSevenLive() {
                 24/7 Live Streams
               </h2>
               <p className="text-xs text-muted-foreground">
-                Start the feeder, verify active RTMP ingestion, switch to Testing / Go Live, or monitor viewers & chat.
+                Start the feeder, switch to Testing / Go Live, or open Monitor to track viewers, subscribers &amp; chat commands.
               </p>
             </div>
             <Button variant="outline" size="sm" onClick={() => void loadWorkspace()}>
@@ -3396,7 +4116,7 @@ export default function TwentyFourSevenLive() {
             </Card>
           ) : broadcasts.length === 0 ? (
             <Card className="p-8 text-center text-sm text-muted-foreground">
-              No 24/7 World Clock broadcasts launched yet. Customize the cities & audio above and click Launch.
+              No 24/7 broadcasts launched yet. Configure your scene &amp; audio above and click Launch.
             </Card>
           ) : (
             <div className="space-y-4">
@@ -3456,6 +4176,9 @@ export default function TwentyFourSevenLive() {
                                 <span className="text-primary tabular-nums">
                                   {b.telemetry.fps ?? "—"} FPS · {b.telemetry.bitrateKbps ?? "—"} kbps ·{" "}
                                   {b.telemetry.timeText ?? "00:00:00"}
+                                  {b.telemetry.currentSurahNumber
+                                    ? ` · Surah #${b.telemetry.currentSurahNumber}`
+                                    : ""}
                                 </span>
                               </>
                             )}
@@ -3467,22 +4190,26 @@ export default function TwentyFourSevenLive() {
 
                           {wc && (
                             <p className="text-xs text-muted-foreground truncate">
-                              {wc.screenMode === "pomodoro"
-                                ? `Pomodoro ${wc.pomodoro?.focusMinutes ?? 25}m/${wc.pomodoro?.breakMinutes ?? 5}m`
-                                : wc.screenMode === "quiz" && wc.category
-                                  ? `Quiz · ${wc.category.cards.length} MCQs · ${wc.category.cardDurationSecs}s/${wc.category.revealDurationSecs}s`
-                                  : wc.screenMode === "category_cards" && wc.category
-                                    ? `${categoryPresets.find((p) => p.id === wc.category?.categoryId)?.name || wc.category.categoryId} · ${wc.category.cards.length} Cards · ${wc.category.cardDurationSecs}s`
-                                    : wc.cities.map((c) => c.label).join(", ")}{" "}
+                              {wc.screenMode === "makkah_madinah"
+                                ? `Makkah & Madinah (${wc.sacred?.cityId ?? "makkah"})`
+                                : wc.screenMode === "pomodoro"
+                                  ? `Pomodoro ${wc.pomodoro?.focusMinutes ?? 25}m/${wc.pomodoro?.breakMinutes ?? 5}m`
+                                  : wc.screenMode === "quiz" && wc.category
+                                    ? `Quiz · ${wc.category.cards.length} MCQs · ${wc.category.cardDurationSecs}s/${wc.category.revealDurationSecs}s`
+                                    : wc.screenMode === "category_cards" && wc.category
+                                      ? `${categoryPresets.find((p) => p.id === wc.category?.categoryId)?.name || wc.category.categoryId} · ${wc.category.cards.length} Cards`
+                                      : wc.cities.map((c) => c.label).join(", ")}{" "}
                               ·{" "}
-                              {wc.audioMode === "ambient"
-                                ? AMBIENT_PRESETS.find((p) => p.id === wc.ambientPreset)?.label ??
-                                  wc.ambientPreset
-                                : (wc.audioPlaylist?.length ?? 0) > 1
-                                  ? `${wc.audioPlaylist!.length}-track Playlist (${wc.audioTitle || wc.audioPlaylist![0]?.title || "Queue"})`
-                                  : wc.audioTitle || wc.audioUrl}
+                              {wc.audioMode === "quran_all"
+                                ? `All 114 Surahs (${getQuranReciter(wc.quranConfig?.reciterId).name})`
+                                : wc.audioMode === "ambient"
+                                  ? AMBIENT_PRESETS.find((p) => p.id === wc.ambientPreset)?.label ??
+                                    wc.ambientPreset
+                                  : (wc.audioPlaylist?.length ?? 0) > 1
+                                    ? `${wc.audioPlaylist!.length}-track Playlist`
+                                    : wc.audioTitle || wc.audioUrl}
                               {wc.autoRefresh?.enabled
-                                ? ` · AI Auto-Refresh ${wc.autoRefresh.intervalHours}h${wc.autoRefresh.refreshCount > 0 ? ` (${wc.autoRefresh.refreshCount}x)` : ""}`
+                                ? ` · AI Auto-Refresh ${wc.autoRefresh.intervalHours}h`
                                 : ""}
                             </p>
                           )}
@@ -3609,7 +4336,6 @@ export default function TwentyFourSevenLive() {
                                   { body: { autoResume: !b.autoResume } }
                                 )
                               }
-                              title="Toggle automatic feeder resume on server restart"
                             >
                               <RefreshCw className="w-3.5 h-3.5 mr-1.5" />
                               {b.autoResume ? "Auto-Resume: On" : "Auto-Resume: Off"}
@@ -3628,7 +4354,6 @@ export default function TwentyFourSevenLive() {
                               `/api/live/broadcasts/${b.id}/capture-thumbnail`
                             )
                           }
-                          title="Generate fresh World Clock HD thumbnail and upload to YouTube"
                         >
                           {busy === "thumb" ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />
@@ -3650,7 +4375,6 @@ export default function TwentyFourSevenLive() {
                                 `/api/live/broadcasts/${b.id}/refresh-deck`
                               )
                             }
-                            title="Generate a fresh non-repeating AI deck and hot-swap live cards without stopping FFmpeg"
                           >
                             {busy === "refreshDeck" ? (
                               <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />
@@ -3709,11 +4433,11 @@ export default function TwentyFourSevenLive() {
                       </div>
                     </div>
 
-                    {/* Live Monitor & Chat Panel */}
+                    {/* Live Monitor & Interactive Chat Panel */}
                     {monitorOpen && (
                       <div className="pt-4 border-t border-border/80 space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                          <div className="flex items-center gap-4 font-mono tabular-nums">
+                          <div className="flex flex-wrap items-center gap-4 font-mono tabular-nums">
                             <span className="inline-flex items-center gap-1.5 text-foreground">
                               <Users className="w-3.5 h-3.5 text-primary" />
                               {mon?.concurrentViewers ?? 0} Watching
@@ -3722,6 +4446,11 @@ export default function TwentyFourSevenLive() {
                               <ThumbsUp className="w-3.5 h-3.5 text-primary" />
                               {mon?.likeCount ?? 0} Likes
                             </span>
+                            {typeof mon?.subscriberCount === "number" && (
+                              <span className="text-primary font-semibold">
+                                {mon.subscriberCount.toLocaleString("en-US")} Channel Subscribers
+                              </span>
+                            )}
                           </div>
                           <Button
                             size="sm"
@@ -3739,11 +4468,34 @@ export default function TwentyFourSevenLive() {
                         {monitorError[b.id] && (
                           <p className="text-xs text-destructive">{monitorError[b.id]}</p>
                         )}
-                        {mon?.note && (
-                          <p className="text-xs text-muted-foreground">{mon.note}</p>
+                        {mon?.note && <p className="text-xs text-muted-foreground">{mon.note}</p>}
+
+                        {/* Interactive Commands & Shoutouts Telemetry */}
+                        {mon?.interactive && (
+                          <div className="rounded-md border border-border bg-muted/20 p-3 space-y-2 text-xs font-mono">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-foreground font-semibold">
+                                Chat Reactions · Ameen {mon.interactive.reactions.ameen} · Sub{" "}
+                                {mon.interactive.reactions.sub} · Heart{" "}
+                                {mon.interactive.reactions.heart} · MashaAllah{" "}
+                                {mon.interactive.reactions.fire}
+                              </span>
+                              {mon.interactive.currentSurahLabel && (
+                                <span className="text-primary">
+                                  Reciting: {mon.interactive.currentSurahLabel}
+                                </span>
+                              )}
+                            </div>
+                            {mon.interactive.recentShoutouts.length > 0 && (
+                              <div className="text-muted-foreground truncate">
+                                Latest: @{mon.interactive.recentShoutouts[0].viewer} →{" "}
+                                {mon.interactive.recentShoutouts[0].text}
+                              </div>
+                            )}
+                          </div>
                         )}
 
-                        {/* Interactive Chat Quiz Round Votes & Leaderboard */}
+                        {/* Interactive Chat Quiz Leaderboard */}
                         {mon?.quizLeaderboard && (
                           <div className="rounded-md border border-border bg-muted/20 p-3.5 space-y-3">
                             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3784,7 +4536,10 @@ export default function TwentyFourSevenLive() {
                             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                               {(["A", "B", "C", "D"] as const).map((ltr, oIdx) => {
                                 const count = mon.quizLeaderboard?.optionCounts[oIdx] ?? 0;
-                                const total = Math.max(1, mon.quizLeaderboard?.totalVotesThisRound ?? 0);
+                                const total = Math.max(
+                                  1,
+                                  mon.quizLeaderboard?.totalVotesThisRound ?? 0
+                                );
                                 const pct =
                                   (mon.quizLeaderboard?.totalVotesThisRound ?? 0) > 0
                                     ? Math.round((count / total) * 100)

@@ -3,7 +3,14 @@ import * as http from "http";
 import type { AddressInfo } from "net";
 import { logger } from "./logger";
 
-export type LiveChimeKind = "pomodoro_focus" | "pomodoro_break" | "quiz_reveal";
+export type LiveChimeKind =
+  | "pomodoro_focus"
+  | "pomodoro_break"
+  | "quiz_reveal"
+  | "makkah_chime"
+  | "sub_milestone"
+  | "applause_swell"
+  | "soft_bell";
 
 const SAMPLE_RATE = 44_100;
 const CHANNELS = 2;
@@ -33,15 +40,48 @@ export function generateChimePcmBuffer(
             { freq: 659.25, startSec: 0, durationSec: 0.55, decay: 5.0 }, // E5
             { freq: 440.0, startSec: 0.2, durationSec: 0.85, decay: 3.8 }, // A4 warm bell
           ]
-        : [
-            { freq: 783.99, startSec: 0, durationSec: 0.38, decay: 7.5 }, // G5
-            { freq: 1046.5, startSec: 0.09, durationSec: 0.48, decay: 6.0 }, // C6 crisp trivia chime
-          ];
+        : kind === "makkah_chime"
+          ? [
+              { freq: 293.66, startSec: 0, durationSec: 0.9, decay: 3.2 }, // D4
+              { freq: 369.99, startSec: 0.18, durationSec: 0.95, decay: 3.1 }, // F#4 Hijaz flavor
+              { freq: 440.0, startSec: 0.36, durationSec: 1.1, decay: 2.8 }, // A4
+              { freq: 587.33, startSec: 0.56, durationSec: 1.35, decay: 2.4 }, // D5
+            ]
+          : kind === "sub_milestone"
+            ? [
+                { freq: 523.25, startSec: 0, durationSec: 0.45, decay: 5.5 }, // C5
+                { freq: 659.25, startSec: 0.1, durationSec: 0.5, decay: 5.0 }, // E5
+                { freq: 783.99, startSec: 0.2, durationSec: 0.6, decay: 4.5 }, // G5
+                { freq: 1046.5, startSec: 0.32, durationSec: 0.9, decay: 3.4 }, // C6
+              ]
+            : kind === "applause_swell"
+              ? [
+                  { freq: 392.0, startSec: 0, durationSec: 1.1, decay: 2.6 }, // G4
+                  { freq: 523.25, startSec: 0.08, durationSec: 1.2, decay: 2.5 }, // C5
+                  { freq: 659.25, startSec: 0.16, durationSec: 1.25, decay: 2.3 }, // E5
+                ]
+              : kind === "soft_bell"
+                ? [
+                    { freq: 528.0, startSec: 0, durationSec: 1.35, decay: 2.6 }, // 528Hz gentle bell
+                    { freq: 792.0, startSec: 0.04, durationSec: 1.1, decay: 3.1 },
+                  ]
+                : [
+                    { freq: 783.99, startSec: 0, durationSec: 0.38, decay: 7.5 }, // G5
+                    { freq: 1046.5, startSec: 0.09, durationSec: 0.48, decay: 6.0 }, // C6 crisp trivia chime
+                  ];
 
   const totalDuration = Math.max(...notes.map((n) => n.startSec + n.durationSec));
   const totalFrames = Math.ceil(totalDuration * SAMPLE_RATE);
   const alignedFrames = Math.ceil(totalFrames / (CHUNK_BYTES / 4)) * (CHUNK_BYTES / 4);
-  const buf = Buffer.alloc(alignedFrames * 4);
+  const buf: Buffer = Buffer.alloc(alignedFrames * 4);
+
+  // Deterministic pseudo-random shimmer for applause_swell airy texture
+  let seed = 1337;
+  const nextRand = () => {
+    seed = (seed * 16807) % 2147483647;
+    return (seed / 2147483647) * 2 - 1;
+  };
+  let lpPrev = 0;
 
   for (let frame = 0; frame < alignedFrames; frame++) {
     const t = frame / SAMPLE_RATE;
@@ -52,16 +92,22 @@ export function generateChimePcmBuffer(
       const n = notes[i];
       const dt = t - n.startSec;
       if (dt < 0 || dt > n.durationSec) continue;
-      const attack = Math.min(1, dt / 0.012);
+      const attack = Math.min(1, dt / 0.015);
       const env = attack * Math.exp(-n.decay * dt);
       const fundamental = Math.sin(2 * Math.PI * n.freq * dt);
       const overtone = 0.22 * Math.sin(2 * Math.PI * n.freq * 2 * dt) * Math.exp(-n.decay * 1.4 * dt);
       const val = (fundamental + overtone) * env * safeAmp;
-      // Subtle stereo shimmer
       const panL = i % 2 === 0 ? 1.0 : 0.88;
       const panR = i % 2 === 0 ? 0.88 : 1.0;
       left += val * panL;
       right += val * panR;
+    }
+
+    if (kind === "applause_swell" && t <= 1.25) {
+      const swellEnv = Math.sin(Math.PI * Math.min(1, t / 1.25)) * 0.25 * safeAmp;
+      lpPrev = lpPrev * 0.84 + nextRand() * 0.16;
+      left += lpPrev * swellEnv;
+      right += lpPrev * swellEnv * 0.92;
     }
 
     const sL = Math.max(-32767, Math.min(32767, Math.round(left * 32767)));
@@ -78,6 +124,10 @@ const PREBUILT_CHIMES: Record<LiveChimeKind, Buffer> = {
   pomodoro_focus: generateChimePcmBuffer("pomodoro_focus"),
   pomodoro_break: generateChimePcmBuffer("pomodoro_break"),
   quiz_reveal: generateChimePcmBuffer("quiz_reveal"),
+  makkah_chime: generateChimePcmBuffer("makkah_chime"),
+  sub_milestone: generateChimePcmBuffer("sub_milestone"),
+  applause_swell: generateChimePcmBuffer("applause_swell"),
+  soft_bell: generateChimePcmBuffer("soft_bell"),
 };
 
 /**
@@ -116,13 +166,15 @@ export interface AudioRelayTrack {
 export interface LiveAudioRelayHandle {
   streamUrl: string;
   triggerChime: (kind: LiveChimeKind) => void;
+  jumpToTrack: (indexZeroBased: number) => void;
+  getAudioEnergyLevel: () => number;
   stop: () => Promise<void>;
 }
 
 /**
  * Starts a local loopback HTTP PCM (`s16le`, 44.1 kHz stereo) audio mixer/relay.
  * Decodes tracks sequentially without ever dropping the main FFmpeg RTMP output,
- * dynamically updates Now Playing text when tracks switch, and mixes Pomodoro/Quiz chimes cleanly.
+ * dynamically updates Now Playing text when tracks switch, and mixes soundboard chimes cleanly.
  */
 export async function startLiveAudioPcmRelay(opts: {
   tracks: AudioRelayTrack[];
@@ -138,6 +190,8 @@ export async function startLiveAudioPcmRelay(opts: {
   let currentDecoder: ChildProcess | null = null;
   let stopped = false;
   let clientRes: http.ServerResponse | null = null;
+  let pendingJumpIndex: number | null = null;
+  let latestEnergyLevel = 0;
 
   const pushPcmBytes = (data: Buffer) => {
     let offset = 0;
@@ -182,6 +236,16 @@ export async function startLiveAudioPcmRelay(opts: {
         activeChime = null;
       }
     }
+
+    // Compute fast RMS energy level (0..1) sampled across the outgoing PCM frame
+    let sumSq = 0;
+    let samples = 0;
+    for (let i = 0; i + 1 < frame.length; i += 64) {
+      const s = frame.readInt16LE(i) / 32768;
+      sumSq += s * s;
+      samples += 1;
+    }
+    latestEnergyLevel = samples > 0 ? Math.min(1, Math.sqrt(sumSq / samples) * 3.2) : 0;
 
     return frame;
   };
@@ -342,6 +406,11 @@ export async function startLiveAudioPcmRelay(opts: {
         continue;
       }
 
+      if (pendingJumpIndex !== null) {
+        idx = ((pendingJumpIndex % trackList.length) + trackList.length) % trackList.length;
+        pendingJumpIndex = null;
+      }
+
       const trackIdx = idx % trackList.length;
       const track = trackList[trackIdx];
       idx += 1;
@@ -351,6 +420,9 @@ export async function startLiveAudioPcmRelay(opts: {
         opts.onTrackPlaying?.(track.label, trackIdx + 1, trackList.length);
         const resolved = await track.resolveInput(opts.signal);
         cleanupFn = resolved.cleanup;
+        if (pendingJumpIndex !== null) {
+          continue;
+        }
         // Loop indefinitely only when there's a single track (otherwise advance sequentially)
         const singleTrackLoop = trackList.length === 1 && resolved.kind !== "lavfi";
         await runDecoderForSpec({
@@ -427,6 +499,24 @@ export async function startLiveAudioPcmRelay(opts: {
     triggerChime: (kind: LiveChimeKind) => {
       activeChime = { buf: PREBUILT_CHIMES[kind], offset: 0 };
     },
+    jumpToTrack: (indexZeroBased: number) => {
+      if (stopped || trackList.length === 0) return;
+      const safeIdx = ((Math.round(indexZeroBased) % trackList.length) + trackList.length) % trackList.length;
+      pendingJumpIndex = safeIdx;
+      // Drain buffered audio down to a ~100ms cushion so switch happens smoothly and fast
+      while (queueChunks.length > 2) {
+        const dropped = queueChunks.pop()!;
+        queuedBytes -= dropped.length;
+      }
+      if (currentDecoder) {
+        try {
+          currentDecoder.kill("SIGTERM");
+        } catch {
+          /* noop */
+        }
+      }
+    },
+    getAudioEnergyLevel: () => latestEnergyLevel,
     stop,
   };
 }

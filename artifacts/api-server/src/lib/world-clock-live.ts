@@ -16,12 +16,39 @@ import {
   normalizeChatQuizConfig,
   type ChatQuizConfig,
 } from "./live-quiz-chat";
+import {
+  computeSacredTimesSnapshot,
+  buildSurahAudioUrls,
+  getQuranReciter,
+  getQuranSurah,
+  getSurahQueueOrdered,
+  SACRED_REFLECTIONS,
+  type QuranReciterId,
+  type SacredCityId,
+} from "./sacred-live";
+import {
+  formatSubGoalBarText,
+  formatTickerOverlayText,
+  type WorldClockSceneVisual,
+} from "./live-chat-commands";
 import type { AudioRelayTrack } from "./live-audio-relay";
 
-export type WorldClockScreenMode = "world_clock" | "pomodoro" | "category_cards" | "quiz";
+export type WorldClockScreenMode =
+  | "makkah_madinah"
+  | "world_clock"
+  | "pomodoro"
+  | "category_cards"
+  | "quiz";
 export type WorldClockTheme = LiveBroadcastThemeId;
-export type WorldClockAudioMode = "ambient" | "url";
-export type WorldClockAmbientPreset = "warm_drone" | "soft_rain" | "harmonic_chord";
+export type WorldClockAudioMode = "ambient" | "url" | "quran_all";
+export type WorldClockAmbientPreset =
+  | "warm_drone"
+  | "soft_rain"
+  | "harmonic_chord"
+  | "makkah_peace"
+  | "ocean_waves"
+  | "midnight_lofi"
+  | "rain_thunder";
 
 export interface WorldClockCity {
   id: string;
@@ -57,9 +84,43 @@ export interface PomodoroConfig {
   localCityLabel: string;
 }
 
+export interface SacredLiveConfig {
+  cityId: SacredCityId;
+  showMadinahClock: boolean;
+  showPrayerTimes: boolean;
+  showHijriDate: boolean;
+  reflectionRotateSeconds: number;
+}
+
+export interface QuranPlaylistConfig {
+  reciterId: QuranReciterId;
+  startSurah: number;
+  autoContinue: boolean;
+}
+
+export interface LiveSubGoalConfig {
+  enabled: boolean;
+  targetCount: number;
+  label: string;
+}
+
+export interface LiveTickerConfig {
+  enabled: boolean;
+  items: string[];
+  breakingText: string | null;
+}
+
+export interface LiveChatInteractiveConfig {
+  enabled: boolean;
+  allowSceneCommands: boolean;
+  allowSurahCommands: boolean;
+  autoSwitchVotes: number;
+}
+
 export interface WorldClockConfig {
   screenMode: WorldClockScreenMode;
   theme: WorldClockTheme;
+  sceneVisual: WorldClockSceneVisual;
   headline: string;
   tagline: string;
   timeFormat: "12h" | "24h";
@@ -72,10 +133,16 @@ export interface WorldClockConfig {
   ambientPreset: WorldClockAmbientPreset;
   enableChimes: boolean;
   backgroundImageUrl: string | null;
+  backgroundVideoUrl: string | null;
   pomodoro: PomodoroConfig;
   category?: LiveCategoryConfig;
   chatQuiz: ChatQuizConfig;
   autoRefresh: AiAutoRefreshConfig;
+  sacred: SacredLiveConfig;
+  quranConfig: QuranPlaylistConfig;
+  subGoal: LiveSubGoalConfig;
+  ticker: LiveTickerConfig;
+  chatInteractive: LiveChatInteractiveConfig;
 }
 
 export interface WorldClockThemePalette {
@@ -170,6 +237,26 @@ export const WORLD_CLOCK_AMBIENT_PRESETS: Array<{
   label: string;
   description: string;
 }> = [
+  {
+    id: "makkah_peace",
+    label: "Haramain Dusk Pad",
+    description: "Warm Hijaz-inspired serene harmonic pad for Makkah & reflection streams",
+  },
+  {
+    id: "ocean_waves",
+    label: "Ocean Shore Waves",
+    description: "Rhythmic slow rolling sea surf gently sweeping across warm stereo air",
+  },
+  {
+    id: "midnight_lofi",
+    label: "Midnight Study Chords",
+    description: "Mellow Cmaj9 electric-piano sustain crafted for deep focus & chill rooms",
+  },
+  {
+    id: "rain_thunder",
+    label: "Evening Storm & Rain",
+    description: "Rich night rainfall layered with gentle rolling distant thunder warmth",
+  },
   {
     id: "warm_drone",
     label: "Warm Analog Drone",
@@ -311,6 +398,7 @@ export function normalizePomodoroConfig(input: unknown): PomodoroConfig {
 export function normalizeWorldClockConfig(input: unknown): WorldClockConfig {
   const raw = (input && typeof input === "object" ? input : {}) as Partial<WorldClockConfig>;
   const screenMode: WorldClockScreenMode =
+    raw.screenMode === "makkah_madinah" ||
     raw.screenMode === "pomodoro" ||
     raw.screenMode === "category_cards" ||
     raw.screenMode === "quiz"
@@ -328,21 +416,36 @@ export function normalizeWorldClockConfig(input: unknown): WorldClockConfig {
     raw.theme === "amber_archive" ||
     raw.theme === "violet_cosmos"
       ? raw.theme
-      : preset?.recommendedTheme ?? "obsidian";
+      : screenMode === "makkah_madinah"
+        ? "amber_archive"
+        : preset?.recommendedTheme ?? "obsidian";
+  const sceneVisual: WorldClockSceneVisual =
+    raw.sceneVisual === "makkah_haram" ||
+    raw.sceneVisual === "madinah_nabawi" ||
+    raw.sceneVisual === "cosmos_earth" ||
+    raw.sceneVisual === "coral_aquarium" ||
+    raw.sceneVisual === "lofi_study" ||
+    raw.sceneVisual === "custom_video"
+      ? raw.sceneVisual
+      : "auto";
   const timeFormat: "12h" | "24h" = raw.timeFormat === "24h" ? "24h" : "12h";
   const showSeconds = raw.showSeconds !== false;
   const defaultHeadline =
-    screenMode === "pomodoro"
-      ? "24/7 FOCUS STUDY · POMODORO LIVE"
-      : preset
-        ? preset.headline
-        : "WORLD TIME · 24/7 LIVE";
+    screenMode === "makkah_madinah"
+      ? "MAKKAH & MADINAH LIVE · 24/7"
+      : screenMode === "pomodoro"
+        ? "24/7 FOCUS STUDY · POMODORO LIVE"
+        : preset
+          ? preset.headline
+          : "WORLD TIME · 24/7 LIVE";
   const defaultTagline =
-    screenMode === "pomodoro"
-      ? "Deep Work Cycles, Break Timer & Ambient Soundscape"
-      : preset
-        ? preset.tagline
-        : "Synchronized Global Clock & Continuous Ambient Audio";
+    screenMode === "makkah_madinah"
+      ? "All 114 Surahs Sequential · Haramain Clocks, Hijri & Adhan Countdown"
+      : screenMode === "pomodoro"
+        ? "Deep Work Cycles, Break Timer & Ambient Soundscape"
+        : preset
+          ? preset.tagline
+          : "Synchronized Global Clock & Continuous Ambient Audio";
   const headline =
     typeof raw.headline === "string" && raw.headline.trim()
       ? raw.headline.trim().slice(0, 60)
@@ -352,9 +455,15 @@ export function normalizeWorldClockConfig(input: unknown): WorldClockConfig {
       ? raw.tagline.trim().slice(0, 90)
       : defaultTagline;
 
-  const audioMode: WorldClockAudioMode = raw.audioMode === "url" ? "url" : "ambient";
+  const audioMode: WorldClockAudioMode =
+    raw.audioMode === "url" ? "url" : raw.audioMode === "quran_all" ? "quran_all" : "ambient";
   const ambientPreset: WorldClockAmbientPreset =
-    raw.ambientPreset === "soft_rain" || raw.ambientPreset === "harmonic_chord"
+    raw.ambientPreset === "soft_rain" ||
+    raw.ambientPreset === "harmonic_chord" ||
+    raw.ambientPreset === "makkah_peace" ||
+    raw.ambientPreset === "ocean_waves" ||
+    raw.ambientPreset === "midnight_lofi" ||
+    raw.ambientPreset === "rain_thunder"
       ? raw.ambientPreset
       : "warm_drone";
 
@@ -368,6 +477,12 @@ export function normalizeWorldClockConfig(input: unknown): WorldClockConfig {
   if (typeof raw.backgroundImageUrl === "string" && raw.backgroundImageUrl.trim()) {
     const check = validatePublicHttpUrl(raw.backgroundImageUrl);
     if (check.ok) backgroundImageUrl = check.url;
+  }
+
+  let backgroundVideoUrl: string | null = null;
+  if (typeof raw.backgroundVideoUrl === "string" && raw.backgroundVideoUrl.trim()) {
+    const check = validatePublicHttpUrl(raw.backgroundVideoUrl);
+    if (check.ok) backgroundVideoUrl = check.url;
   }
 
   const audioTitle =
@@ -412,7 +527,7 @@ export function normalizeWorldClockConfig(input: unknown): WorldClockConfig {
   const enableChimes =
     typeof raw.enableChimes === "boolean"
       ? raw.enableChimes
-      : screenMode === "pomodoro" || screenMode === "quiz";
+      : screenMode === "pomodoro" || screenMode === "quiz" || screenMode === "makkah_madinah";
 
   const chatQuiz = normalizeChatQuizConfig(raw.chatQuiz, screenMode === "quiz");
 
@@ -436,6 +551,71 @@ export function normalizeWorldClockConfig(input: unknown): WorldClockConfig {
       typeof rawRefresh.lastError === "string" && rawRefresh.lastError.trim()
         ? rawRefresh.lastError.trim().slice(0, 220)
         : null,
+  };
+
+  const rawSacred = (raw.sacred && typeof raw.sacred === "object" ? raw.sacred : {}) as Partial<SacredLiveConfig>;
+  const validCities: SacredCityId[] = ["makkah", "madinah", "dhaka", "istanbul", "london", "new_york", "jakarta"];
+  const sacred: SacredLiveConfig = {
+    cityId: validCities.includes(rawSacred.cityId as SacredCityId) ? (rawSacred.cityId as SacredCityId) : "makkah",
+    showMadinahClock: rawSacred.showMadinahClock !== false,
+    showPrayerTimes: rawSacred.showPrayerTimes !== false,
+    showHijriDate: rawSacred.showHijriDate !== false,
+    reflectionRotateSeconds: clampInt(rawSacred.reflectionRotateSeconds, 10, 300, 35),
+  };
+
+  const rawQuran = (raw.quranConfig && typeof raw.quranConfig === "object" ? raw.quranConfig : {}) as Partial<QuranPlaylistConfig>;
+  const quranConfig: QuranPlaylistConfig = {
+    reciterId:
+      rawQuran.reciterId === "maher" || rawQuran.reciterId === "alafasy"
+        ? rawQuran.reciterId
+        : "sudais",
+    startSurah: clampInt(rawQuran.startSurah, 1, 114, 1),
+    autoContinue: rawQuran.autoContinue !== false,
+  };
+
+  const rawSub = (raw.subGoal && typeof raw.subGoal === "object" ? raw.subGoal : {}) as Partial<LiveSubGoalConfig>;
+  const subGoal: LiveSubGoalConfig = {
+    enabled: rawSub.enabled !== false,
+    targetCount: clampInt(rawSub.targetCount, 10, 100_000_000, 1000),
+    label:
+      typeof rawSub.label === "string" && rawSub.label.trim()
+        ? rawSub.label.trim().slice(0, 60)
+        : "Subscribe to join 24/7 Live",
+  };
+
+  const rawTicker = (raw.ticker && typeof raw.ticker === "object" ? raw.ticker : {}) as Partial<LiveTickerConfig>;
+  const tickerItems: string[] = [];
+  if (Array.isArray(rawTicker.items)) {
+    for (const item of rawTicker.items) {
+      if (typeof item === "string" && item.trim()) {
+        tickerItems.push(item.trim().slice(0, 100));
+        if (tickerItems.length >= 10) break;
+      }
+    }
+  }
+  if (tickerItems.length === 0) {
+    tickerItems.push(
+      "Subscribe & turn on notifications for 24/7 Peace & Live Sessions",
+      "Chat Commands: !ameen  !sub  !heart  !makkah  !madinah  !surah 36"
+    );
+  }
+  const ticker: LiveTickerConfig = {
+    enabled: rawTicker.enabled !== false,
+    items: tickerItems,
+    breakingText:
+      typeof rawTicker.breakingText === "string" && rawTicker.breakingText.trim()
+        ? rawTicker.breakingText.trim().slice(0, 110)
+        : null,
+  };
+
+  const rawInteractive = (
+    raw.chatInteractive && typeof raw.chatInteractive === "object" ? raw.chatInteractive : {}
+  ) as Partial<LiveChatInteractiveConfig>;
+  const chatInteractive: LiveChatInteractiveConfig = {
+    enabled: rawInteractive.enabled !== false,
+    allowSceneCommands: rawInteractive.allowSceneCommands !== false,
+    allowSurahCommands: rawInteractive.allowSurahCommands !== false,
+    autoSwitchVotes: clampInt(rawInteractive.autoSwitchVotes, 1, 50, 3),
   };
 
   const cities: WorldClockCity[] = [];
@@ -473,6 +653,7 @@ export function normalizeWorldClockConfig(input: unknown): WorldClockConfig {
   return {
     screenMode,
     theme,
+    sceneVisual,
     headline,
     tagline,
     timeFormat,
@@ -485,10 +666,16 @@ export function normalizeWorldClockConfig(input: unknown): WorldClockConfig {
     ambientPreset,
     enableChimes,
     backgroundImageUrl,
+    backgroundVideoUrl,
     pomodoro: normalizePomodoroConfig(raw.pomodoro),
     ...(category ? { category } : {}),
     chatQuiz,
     autoRefresh,
+    sacred,
+    quranConfig,
+    subGoal,
+    ticker,
+    chatInteractive,
   };
 }
 
@@ -783,6 +970,14 @@ export function computePomodoroState(
 
 export function buildAmbientAudioFilter(preset: WorldClockAmbientPreset): string {
   switch (preset) {
+    case "makkah_peace":
+      return "aevalsrc=0.07*sin(2*PI*146.83*t)+0.05*sin(2*PI*220*t)+0.035*sin(2*PI*293.66*t)*(0.8+0.2*sin(2*PI*0.09*t))+0.025*sin(2*PI*369.99*t)|0.07*sin(2*PI*147.0*t)+0.05*sin(2*PI*219.8*t)+0.035*sin(2*PI*294.1*t)*(0.8+0.2*cos(2*PI*0.09*t))+0.025*sin(2*PI*370.4*t):s=44100:c=stereo";
+    case "ocean_waves":
+      return "anoisesrc=color=pink:amplitude=0.06:sample_rate=44100,lowpass=f=680,tremolo=f=0.14:d=0.65,pan=stereo|c0=c0|c1=0.92*c0";
+    case "midnight_lofi":
+      return "aevalsrc=0.065*sin(2*PI*130.81*t)+0.045*sin(2*PI*164.81*t)+0.04*sin(2*PI*246.94*t)+0.03*sin(2*PI*293.66*t)*(0.7+0.3*sin(2*PI*0.11*t))|0.065*sin(2*PI*131.0*t)+0.045*sin(2*PI*165.1*t)+0.04*sin(2*PI*247.3*t)+0.03*sin(2*PI*294.1*t)*(0.7+0.3*cos(2*PI*0.11*t)):s=44100:c=stereo";
+    case "rain_thunder":
+      return "anoisesrc=color=brown:amplitude=0.08:sample_rate=44100,lowpass=f=900,highpass=f=60,tremolo=f=0.11:d=0.45,pan=stereo|c0=c0|c1=0.9*c0";
     case "soft_rain":
       return "anoisesrc=color=pink:amplitude=0.06:sample_rate=44100,lowpass=f=1150,highpass=f=120,pan=stereo|c0=c0|c1=c0";
     case "harmonic_chord":
@@ -791,6 +986,60 @@ export function buildAmbientAudioFilter(preset: WorldClockAmbientPreset): string
     default:
       return "aevalsrc=0.09*sin(2*PI*110*t)+0.06*sin(2*PI*165*t)+0.04*sin(2*PI*220*t)+0.03*sin(2*PI*277.18*t)|0.09*sin(2*PI*110.3*t)+0.06*sin(2*PI*164.8*t)+0.04*sin(2*PI*220.4*t)+0.03*sin(2*PI*277.5*t):s=44100:c=stereo";
   }
+}
+
+export function resolveSceneBackdropFileName(
+  sceneVisual: WorldClockSceneVisual,
+  screenMode: WorldClockScreenMode,
+  categoryId?: string,
+  sacredCityId?: SacredCityId
+): string {
+  switch (sceneVisual) {
+    case "makkah_haram":
+      return "makkah-haram.jpg";
+    case "madinah_nabawi":
+      return "madinah-nabawi.jpg";
+    case "coral_aquarium":
+      return "coral-aquarium.jpg";
+    case "lofi_study":
+      return "lofi-study.jpg";
+    case "cosmos_earth":
+      return "cosmos-earth.jpg";
+    case "auto":
+    case "custom_video":
+    default: {
+      if (screenMode === "makkah_madinah") {
+        return sacredCityId === "madinah" ? "madinah-nabawi.jpg" : "makkah-haram.jpg";
+      }
+      if (screenMode === "pomodoro") return "lofi-study.jpg";
+      if (categoryId === "nature" || categoryId === "relaxation" || categoryId === "music") {
+        return "coral-aquarium.jpg";
+      }
+      if (categoryId === "productivity" || categoryId === "creativity") {
+        return "lofi-study.jpg";
+      }
+      return "cosmos-earth.jpg";
+    }
+  }
+}
+
+export function resolveLocalSceneAssetPath(
+  sceneVisual: WorldClockSceneVisual,
+  screenMode: WorldClockScreenMode,
+  categoryId?: string,
+  sacredCityId?: SacredCityId
+): string | null {
+  const fileName = resolveSceneBackdropFileName(sceneVisual, screenMode, categoryId, sacredCityId);
+  const candidates = [
+    path.resolve(process.cwd(), "artifacts/n3xus/public/scenes", fileName),
+    path.resolve(process.cwd(), "../n3xus/public/scenes", fileName),
+    path.resolve(process.cwd(), "dist/public/scenes", fileName),
+    path.resolve(process.cwd(), "public/scenes", fileName),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
 }
 
 export function isDirectAudioStreamUrl(rawUrl: string): boolean {
@@ -855,6 +1104,7 @@ export type PreparedWorldClockAudio =
 export function buildWorldClockFfmpegArgs(opts: {
   backdropPngPath: string;
   liveFilterScriptPath: string;
+  complexFilterScriptPath?: string | null;
   rtmpDestination: string;
   audio: PreparedWorldClockAudio;
 }): string[] {
@@ -894,13 +1144,27 @@ export function buildWorldClockFfmpegArgs(opts: {
     args.push("-i", opts.audio.url);
   }
 
+  if (opts.complexFilterScriptPath) {
+    args.push(
+      "-filter_complex_script",
+      opts.complexFilterScriptPath,
+      "-map",
+      "[vout]",
+      "-map",
+      "[aout]"
+    );
+  } else {
+    args.push(
+      "-filter_script:v",
+      opts.liveFilterScriptPath,
+      "-map",
+      "0:v:0",
+      "-map",
+      "1:a:0"
+    );
+  }
+
   args.push(
-    "-filter_script:v",
-    opts.liveFilterScriptPath,
-    "-map",
-    "0:v:0",
-    "-map",
-    "1:a:0",
     "-c:v",
     "libx264",
     "-preset",
@@ -910,11 +1174,11 @@ export function buildWorldClockFfmpegArgs(opts: {
     "-threads",
     "1",
     "-b:v",
-    "300k",
+    "350k",
     "-maxrate",
-    "450k",
+    "500k",
     "-bufsize",
-    "900k",
+    "1000k",
     "-g",
     "20",
     "-pix_fmt",
@@ -1094,17 +1358,33 @@ export interface WorldClockTickMeta {
   quizCardIndex?: number;
   quizPhase?: "think" | "reveal" | "present";
   quizCorrectIndex?: number;
+  sacredNextPrayerLabel?: string;
 }
 
 export interface WorldClockWorkspace {
   workDir: string;
   backdropPngPath: string;
   liveFilterScriptPath: string;
+  complexFilterScriptPath: string;
   updateTick: (now?: Date) => WorldClockTickMeta;
   updateConfig: (nextConfig: WorldClockConfig) => void;
   setAudioDisplayLabel: (label: string) => void;
   setQuizLeaderboardOverlay: (leadersLine: string, votesLine: string) => void;
+  setSubGoalOverlay: (text: string) => void;
+  setTickerOverlay: (text: string) => void;
+  setInteractiveOverlay: (text: string) => void;
+  setSurahOverlay: (title: string, counter?: string) => void;
   cleanup: () => void;
+}
+
+function buildComplexFilterContent(liveFilters: string[], accentHex: string): string {
+  const accent0x = accentHex.startsWith("#") ? `0x${accentHex.slice(1)}` : "0xF59E0B";
+  return [
+    `[0:v]${liveFilters.join(",\n")},format=yuv420p[txt];`,
+    `[1:a]asplit=2[aviz][aout];`,
+    `[aviz]showfreqs=s=280x24:mode=bar:ascale=sqrt:fscale=log:colors=${accent0x}|0xF8FAFC,fps=10[spec];`,
+    `[txt][spec]overlay=x=630:y=668[vout]`,
+  ].join("\n");
 }
 
 export async function createWorldClockWorkspace(
@@ -1124,12 +1404,52 @@ export async function createWorldClockWorkspace(
   const headlineFile = path.join(workDir, "label-headline.txt");
   const taglineFile = path.join(workDir, "label-tagline.txt");
   const footerLeftFile = path.join(workDir, "label-footer.txt");
+  const subGoalFile = path.join(workDir, "overlay-subgoal.txt");
+  const tickerFile = path.join(workDir, "overlay-ticker.txt");
+  const interactiveFile = path.join(workDir, "overlay-interactive.txt");
+  const surahTitleFile = path.join(workDir, "overlay-surah-title.txt");
+  const surahCounterFile = path.join(workDir, "overlay-surah-counter.txt");
+
   writeFileSync(headlineFile, config.headline.toUpperCase(), "utf8");
   writeFileSync(taglineFile, config.tagline, "utf8");
-  writeFileSync(footerLeftFile, `24/7 LIVE AUDIO  ·  ${audioDisplayLabel.slice(0, 74)}`, "utf8");
+  writeFileSync(footerLeftFile, `NOW PLAYING  ·  ${audioDisplayLabel.slice(0, 46)}`, "utf8");
+  writeFileSync(
+    subGoalFile,
+    config.subGoal.enabled
+      ? formatSubGoalBarText(null, config.subGoal.targetCount, config.subGoal.label)
+      : "",
+    "utf8"
+  );
+  writeFileSync(
+    tickerFile,
+    config.ticker.enabled
+      ? formatTickerOverlayText(config.ticker.items, config.ticker.breakingText)
+      : "",
+    "utf8"
+  );
+  writeFileSync(
+    interactiveFile,
+    config.chatInteractive.enabled
+      ? "CHAT COMMANDS: !ameen  !sub  !heart  !makkah  !madinah  !lofi  !surah 36"
+      : "",
+    "utf8"
+  );
+
+  const initialReciter = getQuranReciter(config.quranConfig?.reciterId);
+  const initialSurah = getQuranSurah(config.quranConfig?.startSurah ?? 1);
+  writeFileSync(
+    surahTitleFile,
+    `${initialSurah.number}. ${initialSurah.name} — ${initialSurah.meaning} (${initialSurah.ayahs} Ayahs · ${initialSurah.revelation})`,
+    "utf8"
+  );
+  writeFileSync(
+    surahCounterFile,
+    `SURAH ${String(initialSurah.number).padStart(3, "0")} OF 114  ·  ${initialReciter.name.toUpperCase().slice(0, 32)}`,
+    "utf8"
+  );
 
   const setAudioDisplayLabel = (label: string) => {
-    atomicWriteTextFile(footerLeftFile, `24/7 LIVE AUDIO  ·  ${label.slice(0, 74)}`);
+    atomicWriteTextFile(footerLeftFile, `NOW PLAYING  ·  ${label.slice(0, 46)}`);
   };
 
   let quizLeadersText = "LIVE LEADERS: Type A, B, C or D in Live Chat during Think Time to score (+10 pts, +5 streak)!";
@@ -1144,28 +1464,238 @@ export async function createWorldClockWorkspace(
     if (quizVotesFileRef) atomicWriteTextFile(quizVotesFileRef, quizVotesText);
   };
 
+  const setSubGoalOverlay = (text: string) => {
+    atomicWriteTextFile(subGoalFile, config.subGoal.enabled ? text.slice(0, 74) : "");
+  };
+
+  const setTickerOverlay = (text: string) => {
+    atomicWriteTextFile(tickerFile, config.ticker.enabled ? text.slice(0, 118) : "");
+  };
+
+  const setInteractiveOverlay = (text: string) => {
+    atomicWriteTextFile(interactiveFile, text.slice(0, 116));
+  };
+
+  const setSurahOverlay = (title: string, counter?: string) => {
+    atomicWriteTextFile(surahTitleFile, title.slice(0, 88));
+    if (counter !== undefined) {
+      atomicWriteTextFile(surahCounterFile, counter.slice(0, 66));
+    }
+  };
+
   const customBgPath = path.join(workDir, "custom-bg");
-  const hasCustomBg = await downloadBackgroundImageIfProvided(config.backgroundImageUrl, customBgPath, signal);
+  const hasCustomUrlBg = await downloadBackgroundImageIfProvided(config.backgroundImageUrl, customBgPath, signal);
+  const localScenePath = hasCustomUrlBg
+    ? null
+    : resolveLocalSceneAssetPath(
+        config.sceneVisual,
+        config.screenMode,
+        config.category?.categoryId,
+        config.sacred?.cityId
+      );
+  const effectiveBgPath = hasCustomUrlBg ? customBgPath : localScenePath;
 
   const backdropFilters: string[] = [];
-  if (hasCustomBg) {
+  if (effectiveBgPath) {
     backdropFilters.push(
       `scale=1280:720:force_original_aspect_ratio=increase`,
       `crop=1280:720`,
-      `drawbox=x=0:y=0:w=1280:h=720:color=${palette.bg}@0.78:t=fill`
+      `drawbox=x=0:y=0:w=1280:h=720:color=${palette.bg}@0.44:t=fill`
     );
   }
 
   backdropFilters.push(
-    `drawtext=fontfile=${fonts.sansBold}:textfile=${headlineFile}:fontsize=20:fontcolor=${palette.accent}:x=56:y=46`,
-    `drawtext=fontfile=${fonts.sansRegular}:textfile=${taglineFile}:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=49`,
-    `drawbox=x=56:y=88:w=1168:h=1:color=${palette.border}:t=fill`
+    `drawtext=fontfile=${fonts.sansBold}:textfile=${headlineFile}:fontsize=20:fontcolor=${palette.accent}:x=56:y=34`,
+    `drawtext=fontfile=${fonts.sansRegular}:textfile=${taglineFile}:fontsize=14:fontcolor=${palette.muted}:x=1224-tw:y=36`,
+    `drawbox=x=56:y=88:w=1168:h=1:color=${palette.border}@0.85:t=fill`
   );
 
   const footerStatusFile = path.join(workDir, "footer-status.txt");
-  const bgInputArgs = hasCustomBg
-    ? ["-i", customBgPath]
+  const bgInputArgs = effectiveBgPath
+    ? ["-i", effectiveBgPath]
     : ["-f", "lavfi", "-i", `color=c=${palette.bg}:s=1280x720:r=1`];
+
+  const writeBothScripts = (liveFilters: string[]) => {
+    const liveFilterScriptPath = path.join(workDir, "live.vf");
+    const complexFilterScriptPath = path.join(workDir, "live.complex.vf");
+    writeFileSync(liveFilterScriptPath, liveFilters.join(",\n"), "utf8");
+    writeFileSync(complexFilterScriptPath, buildComplexFilterContent(liveFilters, palette.accent), "utf8");
+    return { liveFilterScriptPath, complexFilterScriptPath };
+  };
+
+  if (config.screenMode === "makkah_madinah") {
+    const anchorMs = startedAtMs ?? Date.now();
+    const sacredCfg = config.sacred;
+    const primaryLabelFile = path.join(workDir, "sacred-city-hdr.txt");
+    const prayerHdrFile = path.join(workDir, "sacred-prayer-hdr.txt");
+    const surahHdrFile = path.join(workDir, "sacred-surah-hdr.txt");
+    writeFileSync(
+      primaryLabelFile,
+      `${(sacredCfg.cityId === "madinah" ? "MADINAH AL-MUNAWWARAH" : "MAKKAH AL-MUKARRAMAH").toUpperCase()}  ·  HARAMAIN LIVE`,
+      "utf8"
+    );
+    writeFileSync(prayerHdrFile, "DAILY PRAYER SCHEDULE", "utf8");
+    writeFileSync(surahHdrFile, "ALL 114 SURAHS · CONTINUOUS RECITATION", "utf8");
+
+    const heroClockFile = path.join(workDir, "sacred-hero-clock.txt");
+    const hijriFile = path.join(workDir, "sacred-hijri.txt");
+    const companionLabelFile = path.join(workDir, "sacred-companion-lbl.txt");
+    const companionClockFile = path.join(workDir, "sacred-companion-clock.txt");
+    const nextAdhanFile = path.join(workDir, "sacred-next-adhan.txt");
+    const prayerRowFiles = [0, 1, 2, 3, 4, 5].map((i) => path.join(workDir, `sacred-prayer-${i}.txt`));
+    const reflectionKickerFile = path.join(workDir, "sacred-refl-kicker.txt");
+    const reflectionLineFile = path.join(workDir, "sacred-refl-line.txt");
+
+    backdropFilters.push(
+      // Left Hero Clock Card (Haramain Clocks + Next Adhan)
+      `drawbox=x=56:y=104:w=740:h=222:color=${palette.card}@0.80:t=fill`,
+      `drawbox=x=56:y=104:w=740:h=222:color=${palette.border}@0.9:t=2`,
+      `drawbox=x=56:y=104:w=4:h=222:color=${palette.accent}:t=fill`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${primaryLabelFile}:fontsize=16:fontcolor=${palette.accent}:x=86:y=124`,
+      `drawbox=x=512:y=130:w=1:h=136:color=${palette.border}@0.8:t=fill`,
+      // Right 5-Prayer Schedule Card
+      `drawbox=x=816:y=104:w=408:h=222:color=${palette.card}@0.80:t=fill`,
+      `drawbox=x=816:y=104:w=408:h=222:color=${palette.border}@0.9:t=2`,
+      `drawbox=x=816:y=104:w=408:h=3:color=${palette.accent}@0.8:t=fill`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${prayerHdrFile}:fontsize=15:fontcolor=${palette.accent}:x=844:y=124`,
+      // Middle 114-Surah & Reflection Card
+      `drawbox=x=56:y=342:w=1168:h=144:color=${palette.card}@0.82:t=fill`,
+      `drawbox=x=56:y=342:w=1168:h=144:color=${palette.border}@0.9:t=2`,
+      `drawbox=x=56:y=342:w=1168:h=3:color=${palette.accent}@0.75:t=fill`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${surahHdrFile}:fontsize=15:fontcolor=${palette.accent}:x=86:y=362`,
+      // Interactive Chat Commands & Ticker Strip
+      `drawbox=x=56:y=500:w=1168:h=72:color=${palette.card}@0.82:t=fill`,
+      `drawbox=x=56:y=500:w=1168:h=72:color=${palette.border}@0.85:t=2`,
+      `drawbox=x=56:y=584:w=1168:h=52:color=${palette.card}@0.84:t=fill`,
+      `drawbox=x=56:y=584:w=1168:h=52:color=${palette.border}@0.85:t=2`,
+      `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}@0.85:t=fill`
+    );
+
+    const backdropVfPath = path.join(workDir, "backdrop.vf");
+    const backdropPngPath = path.join(workDir, "backdrop.png");
+    writeFileSync(backdropVfPath, backdropFilters.join(",\n"), "utf8");
+
+    await runFfmpegOneShot(
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        ...bgInputArgs,
+        "-filter_script:v",
+        backdropVfPath,
+        "-frames:v",
+        "1",
+        "-y",
+        backdropPngPath,
+      ],
+      false,
+      signal
+    );
+
+    const updateTick = (now: Date = new Date()): WorldClockTickMeta => {
+      const s = computeSacredTimesSnapshot({
+        cityId: sacredCfg.cityId,
+        date: now,
+        timeFormat: config.timeFormat,
+      });
+      const heroTime = formatWorldClockCityDisplay(
+        { id: sacredCfg.cityId, label: s.cityLabel, timeZone: s.timeZone },
+        { date: now, timeFormat: config.timeFormat, showSeconds: config.showSeconds }
+      );
+      const companionTz = sacredCfg.cityId === "makkah" || sacredCfg.cityId === "madinah" ? "Asia/Riyadh" : "Asia/Riyadh";
+      const companionLbl = sacredCfg.cityId === "madinah" ? "MAKKAH AL-MUKARRAMAH" : "MADINAH AL-MUNAWWARAH";
+      const compTime = formatWorldClockCityDisplay(
+        { id: "haram", label: companionLbl, timeZone: companionTz },
+        { date: now, timeFormat: config.timeFormat, showSeconds: config.showSeconds }
+      );
+
+      atomicWriteTextFile(heroClockFile, heroTime.timeText);
+      const dateStr = sacredCfg.showHijriDate
+        ? `${s.hijriDateText}  ·  ${s.gregorianDateText}`
+        : s.gregorianDateText;
+      atomicWriteTextFile(hijriFile, dateStr);
+      atomicWriteTextFile(companionLabelFile, sacredCfg.showMadinahClock ? companionLbl : "UTC REFERENCE");
+      atomicWriteTextFile(
+        companionClockFile,
+        sacredCfg.showMadinahClock
+          ? compTime.timeText
+          : formatWorldClockCityDisplay({ id: "utc", label: "UTC", timeZone: "UTC" }, { date: now, timeFormat: "24h", showSeconds: config.showSeconds }).timeText
+      );
+      atomicWriteTextFile(nextAdhanFile, s.nextPrayerBanner);
+
+      for (let i = 0; i < 6; i++) {
+        const p = s.prayers[i];
+        if (!p) {
+          atomicWriteTextFile(prayerRowFiles[i], "");
+          continue;
+        }
+        const marker = p.isNext ? ">" : " ";
+        const paddedName = p.label.toUpperCase().padEnd(10, " ");
+        atomicWriteTextFile(prayerRowFiles[i], `${marker} ${paddedName} ${p.timeText.padStart(9, " ")}`);
+      }
+
+      const elapsedSecs = Math.max(0, Math.floor((now.getTime() - anchorMs) / 1000));
+      const reflIdx = Math.floor(elapsedSecs / Math.max(10, sacredCfg.reflectionRotateSeconds)) % SACRED_REFLECTIONS.length;
+      const refl = SACRED_REFLECTIONS[reflIdx];
+      atomicWriteTextFile(reflectionKickerFile, `${refl.kicker} (${refl.reference})`);
+      atomicWriteTextFile(reflectionLineFile, `"${refl.headline}"`);
+      atomicWriteTextFile(
+        footerStatusFile,
+        `SYNC ${now.toISOString().slice(0, 19).replace("T", " ")} UTC`
+      );
+
+      return {
+        screenMode: "makkah_madinah",
+        sacredNextPrayerLabel: s.nextPrayerLabel,
+      };
+    };
+
+    updateTick(new Date());
+
+    const liveFilters: string[] = [
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${subGoalFile}:reload=1:fontsize=14:fontcolor=${palette.text}:x=56:y=62`,
+      `drawtext=fontfile=${fonts.monoBold}:textfile=${heroClockFile}:reload=1:fontsize=68:fontcolor=${palette.text}:x=86:y=172`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${hijriFile}:reload=1:fontsize=16:fontcolor=${palette.muted}:x=86:y=146`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${companionLabelFile}:reload=1:fontsize=13:fontcolor=${palette.muted}:x=538:y=146`,
+      `drawtext=fontfile=${fonts.monoBold}:textfile=${companionClockFile}:reload=1:fontsize=34:fontcolor=${palette.accent}:x=538:y=178`,
+      `drawtext=fontfile=${fonts.monoBold}:textfile=${nextAdhanFile}:reload=1:fontsize=16:fontcolor=${palette.accent}:x=86:y=282`,
+      ...[0, 1, 2, 3, 4, 5].map(
+        (i) =>
+          `drawtext=fontfile=${fonts.monoBold}:textfile=${prayerRowFiles[i]}:reload=1:fontsize=17:fontcolor=${palette.text}:x=844:y=${156 + i * 26}`
+      ),
+      `drawtext=fontfile=${fonts.monoBold}:textfile=${surahCounterFile}:reload=1:fontsize=15:fontcolor=${palette.text}:x=1192-tw:y=362`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${surahTitleFile}:reload=1:fontsize=27:fontcolor=${palette.text}:x=86:y=394`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${reflectionLineFile}:reload=1:fontsize=19:fontcolor=${palette.muted}:x=86:y=440`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${reflectionKickerFile}:reload=1:fontsize=13:fontcolor=${palette.accent}:x=1192-tw:y=444`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${interactiveFile}:reload=1:fontsize=16:fontcolor=${palette.accent}:x=86:y=524`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${tickerFile}:reload=1:fontsize=17:fontcolor=${palette.text}:x=86:y=600`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${footerLeftFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=56:y=672`,
+      `drawtext=fontfile=${fonts.monoRegular}:textfile=${footerStatusFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=672`,
+    ];
+
+    const { liveFilterScriptPath, complexFilterScriptPath } = writeBothScripts(liveFilters);
+
+    return {
+      workDir,
+      backdropPngPath,
+      liveFilterScriptPath,
+      complexFilterScriptPath,
+      updateTick,
+      updateConfig: (nextConfig) => {
+        config = nextConfig;
+        updateTick(new Date());
+      },
+      setAudioDisplayLabel,
+      setQuizLeaderboardOverlay,
+      setSubGoalOverlay,
+      setTickerOverlay,
+      setInteractiveOverlay,
+      setSurahOverlay,
+      cleanup: () => {
+        rmSync(workDir, { recursive: true, force: true });
+      },
+    };
+  }
 
   if (config.screenMode === "pomodoro") {
     const anchorMs = startedAtMs ?? Date.now();
@@ -1185,14 +1715,16 @@ export async function createWorldClockWorkspace(
     ];
 
     backdropFilters.push(
-      `drawbox=x=56:y=114:w=1168:h=344:color=${palette.card}@0.94:t=fill`,
-      `drawbox=x=56:y=114:w=1168:h=344:color=${palette.border}:t=2`,
-      `drawbox=x=56:y=114:w=4:h=344:color=${palette.accent}:t=fill`,
-      `drawbox=x=96:y=184:w=1088:h=1:color=${palette.border}:t=fill`,
-      `drawbox=x=56:y=476:w=1168:h=158:color=${palette.card}@0.92:t=fill`,
-      `drawbox=x=56:y=476:w=1168:h=158:color=${palette.border}:t=2`,
-      `drawbox=x=56:y=476:w=1168:h=3:color=${palette.accent}@0.7:t=fill`,
-      `drawtext=fontfile=${fonts.sansBold}:textfile=${quoteBoardLabelFile}:fontsize=14:fontcolor=${palette.accent}:x=96:y=496`,
+      `drawbox=x=56:y=104:w=1168:h=318:color=${palette.card}@0.80:t=fill`,
+      `drawbox=x=56:y=104:w=1168:h=318:color=${palette.border}:t=2`,
+      `drawbox=x=56:y=104:w=4:h=318:color=${palette.accent}:t=fill`,
+      `drawbox=x=96:y=170:w=1088:h=1:color=${palette.border}:t=fill`,
+      `drawbox=x=56:y=436:w=1168:h=142:color=${palette.card}@0.80:t=fill`,
+      `drawbox=x=56:y=436:w=1168:h=142:color=${palette.border}:t=2`,
+      `drawbox=x=56:y=436:w=1168:h=3:color=${palette.accent}@0.7:t=fill`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${quoteBoardLabelFile}:fontsize=14:fontcolor=${palette.accent}:x=96:y=454`,
+      `drawbox=x=56:y=590:w=1168:h=48:color=${palette.card}@0.84:t=fill`,
+      `drawbox=x=56:y=590:w=1168:h=48:color=${palette.border}:t=2`,
       `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`
     );
 
@@ -1241,26 +1773,28 @@ export async function createWorldClockWorkspace(
     updateTick(new Date());
 
     const liveFilters: string[] = [
-      `drawtext=fontfile=${fonts.sansBold}:textfile=${phaseLabelFile}:reload=1:fontsize=20:fontcolor=${palette.accent}:x=96:y=144`,
-      `drawtext=fontfile=${fonts.monoRegular}:textfile=${phaseSubFile}:reload=1:fontsize=16:fontcolor=${palette.muted}:x=1184-tw:y=147`,
-      `drawtext=fontfile=${fonts.monoBold}:textfile=${countdownFile}:reload=1:fontsize=124:fontcolor=${palette.text}:x=(w-tw)/2:y=204`,
-      `drawtext=fontfile=${fonts.monoRegular}:textfile=${progressBarFile}:reload=1:fontsize=24:fontcolor=${palette.accent}:x=(w-tw)/2:y=358`,
-      `drawtext=fontfile=${fonts.monoRegular}:textfile=${cycleMetaFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=(w-tw)/2:y=404`,
-      `drawtext=fontfile=${fonts.monoRegular}:textfile=${localClockFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1184-tw:y=496`,
-      `drawtext=fontfile=${fonts.sansRegular}:textfile=${quoteLineFiles[0]}:reload=1:fontsize=23:fontcolor=${palette.text}:x=96:y=534`,
-      `drawtext=fontfile=${fonts.sansRegular}:textfile=${quoteLineFiles[1]}:reload=1:fontsize=23:fontcolor=${palette.text}:x=96:y=568`,
-      `drawtext=fontfile=${fonts.sansRegular}:textfile=${quoteLineFiles[2]}:reload=1:fontsize=21:fontcolor=${palette.muted}:x=96:y=602`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${subGoalFile}:reload=1:fontsize=14:fontcolor=${palette.text}:x=56:y=62`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${phaseLabelFile}:reload=1:fontsize=20:fontcolor=${palette.accent}:x=96:y=130`,
+      `drawtext=fontfile=${fonts.monoRegular}:textfile=${phaseSubFile}:reload=1:fontsize=16:fontcolor=${palette.muted}:x=1184-tw:y=133`,
+      `drawtext=fontfile=${fonts.monoBold}:textfile=${countdownFile}:reload=1:fontsize=116:fontcolor=${palette.text}:x=(w-tw)/2:y=186`,
+      `drawtext=fontfile=${fonts.monoRegular}:textfile=${progressBarFile}:reload=1:fontsize=22:fontcolor=${palette.accent}:x=(w-tw)/2:y=328`,
+      `drawtext=fontfile=${fonts.monoRegular}:textfile=${cycleMetaFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=(w-tw)/2:y=372`,
+      `drawtext=fontfile=${fonts.monoRegular}:textfile=${localClockFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1184-tw:y=454`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${quoteLineFiles[0]}:reload=1:fontsize=22:fontcolor=${palette.text}:x=96:y=488`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${quoteLineFiles[1]}:reload=1:fontsize=22:fontcolor=${palette.text}:x=96:y=518`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${quoteLineFiles[2]}:reload=1:fontsize=19:fontcolor=${palette.muted}:x=96:y=548`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${tickerFile}:reload=1:fontsize=16:fontcolor=${palette.text}:x=86:y=605`,
       `drawtext=fontfile=${fonts.sansRegular}:textfile=${footerLeftFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=56:y=672`,
       `drawtext=fontfile=${fonts.monoRegular}:textfile=${footerStatusFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=672`,
     ];
 
-    const liveFilterScriptPath = path.join(workDir, "live.vf");
-    writeFileSync(liveFilterScriptPath, liveFilters.join(",\n"), "utf8");
+    const { liveFilterScriptPath, complexFilterScriptPath } = writeBothScripts(liveFilters);
 
     return {
       workDir,
       backdropPngPath,
       liveFilterScriptPath,
+      complexFilterScriptPath,
       updateTick,
       updateConfig: (nextConfig) => {
         config = nextConfig;
@@ -1268,6 +1802,10 @@ export async function createWorldClockWorkspace(
       },
       setAudioDisplayLabel,
       setQuizLeaderboardOverlay,
+      setSubGoalOverlay,
+      setTickerOverlay,
+      setInteractiveOverlay,
+      setSurahOverlay,
       cleanup: () => {
         rmSync(workDir, { recursive: true, force: true });
       },
@@ -1299,28 +1837,24 @@ export async function createWorldClockWorkspace(
       quizLeadersFileRef = quizLeadersFile;
 
       backdropFilters.push(
-        // Main Question Card
-        `drawbox=x=56:y=108:w=1168:h=186:color=${palette.card}@0.94:t=fill`,
-        `drawbox=x=56:y=108:w=1168:h=186:color=${palette.border}:t=2`,
-        `drawbox=x=56:y=108:w=1168:h=3:color=${palette.accent}@0.8:t=fill`,
-        `drawbox=x=92:y=160:w=1096:h=1:color=${palette.border}:t=fill`,
-        // 2x2 Option Grid Boxes
-        `drawbox=x=56:y=306:w=574:h=84:color=${palette.card}@0.93:t=fill`,
-        `drawbox=x=56:y=306:w=574:h=84:color=${palette.border}:t=2`,
-        `drawbox=x=650:y=306:w=574:h=84:color=${palette.card}@0.93:t=fill`,
-        `drawbox=x=650:y=306:w=574:h=84:color=${palette.border}:t=2`,
-        `drawbox=x=56:y=402:w=574:h=84:color=${palette.card}@0.93:t=fill`,
-        `drawbox=x=56:y=402:w=574:h=84:color=${palette.border}:t=2`,
-        `drawbox=x=650:y=402:w=574:h=84:color=${palette.card}@0.93:t=fill`,
-        `drawbox=x=650:y=402:w=574:h=84:color=${palette.border}:t=2`,
-        // Answer Reveal & Timer Progress Bar
-        `drawbox=x=56:y=498:w=1168:h=80:color=${palette.card}@0.95:t=fill`,
-        `drawbox=x=56:y=498:w=1168:h=80:color=${palette.accent}@0.75:t=2`,
-        // Live Chat Votes & Top Leaders Strip
-        `drawbox=x=56:y=588:w=1168:h=54:color=${palette.card}@0.94:t=fill`,
-        `drawbox=x=56:y=588:w=1168:h=54:color=${palette.border}:t=2`,
-        `drawbox=x=56:y=588:w=4:h=54:color=${palette.accent}:t=fill`,
-        // Footer hairline
+        `drawbox=x=56:y=104:w=1168:h=180:color=${palette.card}@0.82:t=fill`,
+        `drawbox=x=56:y=104:w=1168:h=180:color=${palette.border}:t=2`,
+        `drawbox=x=56:y=104:w=1168:h=3:color=${palette.accent}@0.8:t=fill`,
+        `drawbox=x=92:y=154:w=1096:h=1:color=${palette.border}:t=fill`,
+        `drawbox=x=56:y=294:w=574:h=80:color=${palette.card}@0.82:t=fill`,
+        `drawbox=x=56:y=294:w=574:h=80:color=${palette.border}:t=2`,
+        `drawbox=x=650:y=294:w=574:h=80:color=${palette.card}@0.82:t=fill`,
+        `drawbox=x=650:y=294:w=574:h=80:color=${palette.border}:t=2`,
+        `drawbox=x=56:y=384:w=574:h=80:color=${palette.card}@0.82:t=fill`,
+        `drawbox=x=56:y=384:w=574:h=80:color=${palette.border}:t=2`,
+        `drawbox=x=650:y=384:w=574:h=80:color=${palette.card}@0.82:t=fill`,
+        `drawbox=x=650:y=384:w=574:h=80:color=${palette.border}:t=2`,
+        `drawbox=x=56:y=474:w=1168:h=76:color=${palette.card}@0.84:t=fill`,
+        `drawbox=x=56:y=474:w=1168:h=76:color=${palette.accent}@0.75:t=2`,
+        `drawbox=x=56:y=560:w=1168:h=52:color=${palette.card}@0.84:t=fill`,
+        `drawbox=x=56:y=560:w=1168:h=52:color=${palette.border}:t=2`,
+        `drawbox=x=56:y=560:w=4:h=52:color=${palette.accent}:t=fill`,
+        `drawbox=x=56:y=618:w=1168:h=28:color=${palette.card}@0.86:t=fill`,
         `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`
       );
 
@@ -1380,39 +1914,41 @@ export async function createWorldClockWorkspace(
       updateTick(new Date());
 
       const optCoords = [
-        { x: 86, y: 336 },
-        { x: 680, y: 336 },
-        { x: 86, y: 432 },
-        { x: 680, y: 432 },
+        { x: 86, y: 322 },
+        { x: 680, y: 322 },
+        { x: 86, y: 412 },
+        { x: 680, y: 412 },
       ];
 
       const liveFilters: string[] = [
-        `drawtext=fontfile=${fonts.sansBold}:textfile=${kickerFile}:reload=1:fontsize=17:fontcolor=${palette.accent}:x=92:y=126`,
-        `drawtext=fontfile=${fonts.monoRegular}:textfile=${counterFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=(w-tw)/2:y=127`,
-        `drawtext=fontfile=${fonts.monoBold}:textfile=${phaseFile}:reload=1:fontsize=16:fontcolor=${palette.accent}:x=1192-tw:y=127`,
-        `drawtext=fontfile=${fonts.sansBold}:textfile=${qLine1File}:reload=1:fontsize=29:fontcolor=${palette.text}:x=92:y=178`,
-        `drawtext=fontfile=${fonts.sansBold}:textfile=${qLine2File}:reload=1:fontsize=29:fontcolor=${palette.text}:x=92:y=216`,
-        `drawtext=fontfile=${fonts.sansRegular}:textfile=${hintFile}:reload=1:fontsize=16:fontcolor=${palette.muted}:x=92:y=258`,
+        `drawtext=fontfile=${fonts.sansRegular}:textfile=${subGoalFile}:reload=1:fontsize=14:fontcolor=${palette.text}:x=56:y=62`,
+        `drawtext=fontfile=${fonts.sansBold}:textfile=${kickerFile}:reload=1:fontsize=17:fontcolor=${palette.accent}:x=92:y=120`,
+        `drawtext=fontfile=${fonts.monoRegular}:textfile=${counterFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=(w-tw)/2:y=121`,
+        `drawtext=fontfile=${fonts.monoBold}:textfile=${phaseFile}:reload=1:fontsize=16:fontcolor=${palette.accent}:x=1192-tw:y=121`,
+        `drawtext=fontfile=${fonts.sansBold}:textfile=${qLine1File}:reload=1:fontsize=28:fontcolor=${palette.text}:x=92:y=170`,
+        `drawtext=fontfile=${fonts.sansBold}:textfile=${qLine2File}:reload=1:fontsize=28:fontcolor=${palette.text}:x=92:y=206`,
+        `drawtext=fontfile=${fonts.sansRegular}:textfile=${hintFile}:reload=1:fontsize=16:fontcolor=${palette.muted}:x=92:y=248`,
         ...optCoords.map(
           (pos, idx) =>
             `drawtext=fontfile=${fonts.monoBold}:textfile=${optFiles[idx]}:reload=1:fontsize=21:fontcolor=${palette.text}:x=${pos.x}:y=${pos.y}`
         ),
-        `drawtext=fontfile=${fonts.monoRegular}:textfile=${barFile}:reload=1:fontsize=15:fontcolor=${palette.accent}:x=88:y=512`,
-        `drawtext=fontfile=${fonts.monoRegular}:textfile=${localClockFile}:reload=1:fontsize=14:fontcolor=${palette.muted}:x=1192-tw:y=512`,
-        `drawtext=fontfile=${fonts.sansBold}:textfile=${revealFile}:reload=1:fontsize=19:fontcolor=${palette.text}:x=88:y=544`,
-        `drawtext=fontfile=${fonts.monoBold}:textfile=${quizVotesFile}:reload=1:fontsize=14:fontcolor=${palette.accent}:x=82:y=596`,
-        `drawtext=fontfile=${fonts.sansBold}:textfile=${quizLeadersFile}:reload=1:fontsize=14:fontcolor=${palette.text}:x=82:y=618`,
+        `drawtext=fontfile=${fonts.monoRegular}:textfile=${barFile}:reload=1:fontsize=15:fontcolor=${palette.accent}:x=88:y=486`,
+        `drawtext=fontfile=${fonts.monoRegular}:textfile=${localClockFile}:reload=1:fontsize=14:fontcolor=${palette.muted}:x=1192-tw:y=486`,
+        `drawtext=fontfile=${fonts.sansBold}:textfile=${revealFile}:reload=1:fontsize=19:fontcolor=${palette.text}:x=88:y=518`,
+        `drawtext=fontfile=${fonts.monoBold}:textfile=${quizVotesFile}:reload=1:fontsize=14:fontcolor=${palette.accent}:x=82:y=568`,
+        `drawtext=fontfile=${fonts.sansBold}:textfile=${quizLeadersFile}:reload=1:fontsize=14:fontcolor=${palette.text}:x=82:y=589`,
+        `drawtext=fontfile=${fonts.sansRegular}:textfile=${tickerFile}:reload=1:fontsize=13:fontcolor=${palette.muted}:x=82:y=624`,
         `drawtext=fontfile=${fonts.sansRegular}:textfile=${footerLeftFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=56:y=672`,
         `drawtext=fontfile=${fonts.monoRegular}:textfile=${footerStatusFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=672`,
       ];
 
-      const liveFilterScriptPath = path.join(workDir, "live.vf");
-      writeFileSync(liveFilterScriptPath, liveFilters.join(",\n"), "utf8");
+      const { liveFilterScriptPath, complexFilterScriptPath } = writeBothScripts(liveFilters);
 
       return {
         workDir,
         backdropPngPath,
         liveFilterScriptPath,
+        complexFilterScriptPath,
         updateTick,
         updateConfig: (nextConfig) => {
           config = nextConfig;
@@ -1421,6 +1957,10 @@ export async function createWorldClockWorkspace(
         },
         setAudioDisplayLabel,
         setQuizLeaderboardOverlay,
+        setSubGoalOverlay,
+        setTickerOverlay,
+        setInteractiveOverlay,
+        setSurahOverlay,
         cleanup: () => {
           rmSync(workDir, { recursive: true, force: true });
         },
@@ -1441,13 +1981,15 @@ export async function createWorldClockWorkspace(
     const takeawayFile = path.join(workDir, "cat-takeaway.txt");
 
     backdropFilters.push(
-      `drawbox=x=56:y=114:w=1168:h=428:color=${palette.card}@0.94:t=fill`,
-      `drawbox=x=56:y=114:w=1168:h=428:color=${palette.border}:t=2`,
-      `drawbox=x=56:y=114:w=1168:h=3:color=${palette.accent}@0.8:t=fill`,
-      `drawbox=x=96:y=176:w=1088:h=1:color=${palette.border}:t=fill`,
-      `drawbox=x=56:y=558:w=1168:h=76:color=${palette.card}@0.93:t=fill`,
-      `drawbox=x=56:y=558:w=1168:h=76:color=${palette.border}:t=2`,
-      `drawbox=x=56:y=558:w=4:h=76:color=${palette.accent}:t=fill`,
+      `drawbox=x=56:y=104:w=1168:h=396:color=${palette.card}@0.80:t=fill`,
+      `drawbox=x=56:y=104:w=1168:h=396:color=${palette.border}:t=2`,
+      `drawbox=x=56:y=104:w=1168:h=3:color=${palette.accent}@0.8:t=fill`,
+      `drawbox=x=96:y=162:w=1088:h=1:color=${palette.border}:t=fill`,
+      `drawbox=x=56:y=512:w=1168:h=68:color=${palette.card}@0.82:t=fill`,
+      `drawbox=x=56:y=512:w=1168:h=68:color=${palette.border}:t=2`,
+      `drawbox=x=56:y=512:w=4:h=68:color=${palette.accent}:t=fill`,
+      `drawbox=x=56:y=590:w=1168:h=48:color=${palette.card}@0.84:t=fill`,
+      `drawbox=x=56:y=590:w=1168:h=48:color=${palette.border}:t=2`,
       `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`
     );
 
@@ -1501,28 +2043,30 @@ export async function createWorldClockWorkspace(
     updateTick(new Date());
 
     const liveFilters: string[] = [
-      `drawtext=fontfile=${fonts.sansBold}:textfile=${kickerFile}:reload=1:fontsize=18:fontcolor=${palette.accent}:x=96:y=136`,
-      `drawtext=fontfile=${fonts.monoRegular}:textfile=${counterFile}:reload=1:fontsize=16:fontcolor=${palette.muted}:x=(w-tw)/2:y=137`,
-      `drawtext=fontfile=${fonts.monoBold}:textfile=${phaseFile}:reload=1:fontsize=16:fontcolor=${palette.accent}:x=1184-tw:y=137`,
-      `drawtext=fontfile=${fonts.sansBold}:textfile=${head1File}:reload=1:fontsize=36:fontcolor=${palette.text}:x=96:y=204`,
-      `drawtext=fontfile=${fonts.sansBold}:textfile=${head2File}:reload=1:fontsize=36:fontcolor=${palette.text}:x=96:y=252`,
-      `drawtext=fontfile=${fonts.sansRegular}:textfile=${body1File}:reload=1:fontsize=23:fontcolor=${palette.muted}:x=96:y=320`,
-      `drawtext=fontfile=${fonts.sansRegular}:textfile=${body2File}:reload=1:fontsize=23:fontcolor=${palette.muted}:x=96:y=356`,
-      `drawtext=fontfile=${fonts.sansRegular}:textfile=${body3File}:reload=1:fontsize=23:fontcolor=${palette.muted}:x=96:y=392`,
-      `drawtext=fontfile=${fonts.monoRegular}:textfile=${barFile}:reload=1:fontsize=19:fontcolor=${palette.accent}:x=96:y=492`,
-      `drawtext=fontfile=${fonts.monoRegular}:textfile=${localClockFile}:reload=1:fontsize=16:fontcolor=${palette.muted}:x=1184-tw:y=495`,
-      `drawtext=fontfile=${fonts.sansBold}:textfile=${takeawayFile}:reload=1:fontsize=19:fontcolor=${palette.text}:x=88:y=586`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${subGoalFile}:reload=1:fontsize=14:fontcolor=${palette.text}:x=56:y=62`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${kickerFile}:reload=1:fontsize=18:fontcolor=${palette.accent}:x=96:y=124`,
+      `drawtext=fontfile=${fonts.monoRegular}:textfile=${counterFile}:reload=1:fontsize=16:fontcolor=${palette.muted}:x=(w-tw)/2:y=125`,
+      `drawtext=fontfile=${fonts.monoBold}:textfile=${phaseFile}:reload=1:fontsize=16:fontcolor=${palette.accent}:x=1184-tw:y=125`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${head1File}:reload=1:fontsize=34:fontcolor=${palette.text}:x=96:y=186`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${head2File}:reload=1:fontsize=34:fontcolor=${palette.text}:x=96:y=230`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${body1File}:reload=1:fontsize=22:fontcolor=${palette.muted}:x=96:y=294`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${body2File}:reload=1:fontsize=22:fontcolor=${palette.muted}:x=96:y=328`,
+      `drawtext=fontfile=${fonts.sansRegular}:textfile=${body3File}:reload=1:fontsize=22:fontcolor=${palette.muted}:x=96:y=362`,
+      `drawtext=fontfile=${fonts.monoRegular}:textfile=${barFile}:reload=1:fontsize=18:fontcolor=${palette.accent}:x=96:y=456`,
+      `drawtext=fontfile=${fonts.monoRegular}:textfile=${localClockFile}:reload=1:fontsize=16:fontcolor=${palette.muted}:x=1184-tw:y=458`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${takeawayFile}:reload=1:fontsize=18:fontcolor=${palette.text}:x=88:y=536`,
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${tickerFile}:reload=1:fontsize=16:fontcolor=${palette.text}:x=86:y=605`,
       `drawtext=fontfile=${fonts.sansRegular}:textfile=${footerLeftFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=56:y=672`,
       `drawtext=fontfile=${fonts.monoRegular}:textfile=${footerStatusFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=672`,
     ];
 
-    const liveFilterScriptPath = path.join(workDir, "live.vf");
-    writeFileSync(liveFilterScriptPath, liveFilters.join(",\n"), "utf8");
+    const { liveFilterScriptPath, complexFilterScriptPath } = writeBothScripts(liveFilters);
 
     return {
       workDir,
       backdropPngPath,
       liveFilterScriptPath,
+      complexFilterScriptPath,
       updateTick,
       updateConfig: (nextConfig) => {
         config = nextConfig;
@@ -1531,6 +2075,10 @@ export async function createWorldClockWorkspace(
       },
       setAudioDisplayLabel,
       setQuizLeaderboardOverlay,
+      setSubGoalOverlay,
+      setTickerOverlay,
+      setInteractiveOverlay,
+      setSurahOverlay,
       cleanup: () => {
         rmSync(workDir, { recursive: true, force: true });
       },
@@ -1540,7 +2088,11 @@ export async function createWorldClockWorkspace(
   // World Clock mode
   const heroCity = config.cities[0] ?? WORLD_CLOCK_DEFAULT_CITIES[0];
   const secondaryCities = config.cities.slice(1, 7);
-  const slots = computeSecondaryCardSlots(secondaryCities.length);
+  const slots = computeSecondaryCardSlots(secondaryCities.length).map((s) => ({
+    ...s,
+    y: s.compact ? (s.y === 364 ? 344 : 464) : 348,
+    h: s.compact ? 110 : 228,
+  }));
 
   const heroTimeFile = path.join(workDir, "hero-time.txt");
   const heroDateFile = path.join(workDir, "hero-date.txt");
@@ -1561,25 +2113,27 @@ export async function createWorldClockWorkspace(
   });
 
   backdropFilters.push(
-    `drawbox=x=56:y=114:w=1168:h=226:color=${palette.card}@0.94:t=fill`,
-    `drawbox=x=56:y=114:w=1168:h=226:color=${palette.border}:t=2`,
-    `drawbox=x=56:y=114:w=4:h=226:color=${palette.accent}:t=fill`,
-    `drawtext=fontfile=${fonts.sansBold}:textfile=${heroLabelFile}:fontsize=17:fontcolor=${palette.accent}:x=94:y=142`,
-    `drawbox=x=832:y=146:w=1:h=162:color=${palette.border}:t=fill`,
-    `drawtext=fontfile=${fonts.sansBold}:textfile=${utcLabelFile}:fontsize=13:fontcolor=${palette.muted}:x=864:y=148`
+    `drawbox=x=56:y=104:w=1168:h=222:color=${palette.card}@0.80:t=fill`,
+    `drawbox=x=56:y=104:w=1168:h=222:color=${palette.border}:t=2`,
+    `drawbox=x=56:y=104:w=4:h=222:color=${palette.accent}:t=fill`,
+    `drawtext=fontfile=${fonts.sansBold}:textfile=${heroLabelFile}:fontsize=17:fontcolor=${palette.accent}:x=94:y=130`,
+    `drawbox=x=832:y=136:w=1:h=158:color=${palette.border}:t=fill`,
+    `drawtext=fontfile=${fonts.sansBold}:textfile=${utcLabelFile}:fontsize=13:fontcolor=${palette.muted}:x=864:y=138`
   );
 
   for (let i = 0; i < slots.length; i++) {
     const s = slots[i];
     backdropFilters.push(
-      `drawbox=x=${s.x}:y=${s.y}:w=${s.w}:h=${s.h}:color=${palette.card}@0.92:t=fill`,
+      `drawbox=x=${s.x}:y=${s.y}:w=${s.w}:h=${s.h}:color=${palette.card}@0.80:t=fill`,
       `drawbox=x=${s.x}:y=${s.y}:w=${s.w}:h=${s.h}:color=${palette.border}:t=2`,
       `drawbox=x=${s.x}:y=${s.y}:w=${s.w}:h=3:color=${palette.accent}@0.65:t=fill`,
-      `drawtext=fontfile=${fonts.sansBold}:textfile=${secondaryLabelFiles[i]}:fontsize=14:fontcolor=${palette.accent}:x=${s.x + 22}:y=${s.y + 20}`
+      `drawtext=fontfile=${fonts.sansBold}:textfile=${secondaryLabelFiles[i]}:fontsize=14:fontcolor=${palette.accent}:x=${s.x + 22}:y=${s.y + 18}`
     );
   }
 
   backdropFilters.push(
+    `drawbox=x=56:y=590:w=1168:h=48:color=${palette.card}@0.84:t=fill`,
+    `drawbox=x=56:y=590:w=1168:h=48:color=${palette.border}:t=2`,
     `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`
   );
 
@@ -1623,33 +2177,35 @@ export async function createWorldClockWorkspace(
   updateTick(new Date());
 
   const liveFilters: string[] = [
-    `drawtext=fontfile=${fonts.monoBold}:textfile=${heroTimeFile}:reload=1:fontsize=82:fontcolor=${palette.text}:x=94:y=184`,
-    `drawtext=fontfile=${fonts.sansRegular}:textfile=${heroDateFile}:reload=1:fontsize=22:fontcolor=${palette.muted}:x=94:y=288`,
-    `drawtext=fontfile=${fonts.monoBold}:textfile=${utcTimeFile}:reload=1:fontsize=34:fontcolor=${palette.accent}:x=864:y=194`,
-    `drawtext=fontfile=${fonts.sansRegular}:textfile=${utcDateFile}:reload=1:fontsize=18:fontcolor=${palette.muted}:x=864:y=248`,
+    `drawtext=fontfile=${fonts.sansRegular}:textfile=${subGoalFile}:reload=1:fontsize=14:fontcolor=${palette.text}:x=56:y=62`,
+    `drawtext=fontfile=${fonts.monoBold}:textfile=${heroTimeFile}:reload=1:fontsize=80:fontcolor=${palette.text}:x=94:y=172`,
+    `drawtext=fontfile=${fonts.sansRegular}:textfile=${heroDateFile}:reload=1:fontsize=21:fontcolor=${palette.muted}:x=94:y=276`,
+    `drawtext=fontfile=${fonts.monoBold}:textfile=${utcTimeFile}:reload=1:fontsize=34:fontcolor=${palette.accent}:x=864:y=184`,
+    `drawtext=fontfile=${fonts.sansRegular}:textfile=${utcDateFile}:reload=1:fontsize=18:fontcolor=${palette.muted}:x=864:y=238`,
+    `drawtext=fontfile=${fonts.sansBold}:textfile=${tickerFile}:reload=1:fontsize=16:fontcolor=${palette.text}:x=86:y=605`,
     `drawtext=fontfile=${fonts.sansRegular}:textfile=${footerLeftFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=56:y=672`,
     `drawtext=fontfile=${fonts.monoRegular}:textfile=${footerStatusFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=672`,
   ];
 
   for (let i = 0; i < slots.length; i++) {
     const s = slots[i];
-    const timeSize = s.compact ? 32 : 42;
-    const timeY = s.compact ? s.y + 48 : s.y + 72;
+    const timeSize = s.compact ? 30 : 42;
+    const timeY = s.compact ? s.y + 42 : s.y + 68;
     const dateSize = s.compact ? 14 : 17;
-    const dateY = s.compact ? s.y + 92 : s.y + 144;
+    const dateY = s.compact ? s.y + 82 : s.y + 138;
     liveFilters.push(
       `drawtext=fontfile=${fonts.monoBold}:textfile=${secondaryTimeFiles[i]}:reload=1:fontsize=${timeSize}:fontcolor=${palette.text}:x=${s.x + 22}:y=${timeY}`,
       `drawtext=fontfile=${fonts.sansRegular}:textfile=${secondaryDateFiles[i]}:reload=1:fontsize=${dateSize}:fontcolor=${palette.muted}:x=${s.x + 22}:y=${dateY}`
     );
   }
 
-  const liveFilterScriptPath = path.join(workDir, "live.vf");
-  writeFileSync(liveFilterScriptPath, liveFilters.join(",\n"), "utf8");
+  const { liveFilterScriptPath, complexFilterScriptPath } = writeBothScripts(liveFilters);
 
   return {
     workDir,
     backdropPngPath,
     liveFilterScriptPath,
+    complexFilterScriptPath,
     updateTick,
     updateConfig: (nextConfig) => {
       config = nextConfig;
@@ -1657,6 +2213,10 @@ export async function createWorldClockWorkspace(
     },
     setAudioDisplayLabel,
     setQuizLeaderboardOverlay,
+    setSubGoalOverlay,
+    setTickerOverlay,
+    setInteractiveOverlay,
+    setSurahOverlay,
     cleanup: () => {
       rmSync(workDir, { recursive: true, force: true });
     },
@@ -1859,6 +2419,7 @@ export async function prepareWorldClockAudioSource(
 
 export function shouldUseAudioPcmRelay(config: WorldClockConfig): boolean {
   if (config.enableChimes) return true;
+  if (config.audioMode === "quran_all") return true;
   if (config.audioMode === "url" && config.audioPlaylist.length > 1) return true;
   return false;
 }
@@ -1871,6 +2432,39 @@ export function buildAudioRelayTracksForConfig(
     WORLD_CLOCK_AMBIENT_PRESETS.find((p) => p.id === config.ambientPreset)?.label ??
     "Built-in Ambient Soundscape";
   const ambientFilter = buildAmbientAudioFilter(config.ambientPreset);
+
+  if (config.audioMode === "quran_all") {
+    const reciter = getQuranReciter(config.quranConfig?.reciterId);
+    const ordered = getSurahQueueOrdered(config.quranConfig?.startSurah ?? 1);
+    return ordered.map((surah) => {
+      const urls = buildSurahAudioUrls(reciter.id, surah.number);
+      return {
+        id: `surah-${surah.number}`,
+        label: `Surah ${String(surah.number).padStart(3, "0")} · ${surah.name} (${reciter.name})`,
+        resolveInput: async (sig) => {
+          let chosenUrl = urls.primaryUrl;
+          if (urls.fallbackUrl) {
+            try {
+              const head = await fetch(urls.primaryUrl, {
+                method: "HEAD",
+                signal: sig ? AbortSignal.any([sig, AbortSignal.timeout(5_000)]) : AbortSignal.timeout(5_000),
+              });
+              if (!head.ok) {
+                chosenUrl = urls.fallbackUrl;
+              }
+            } catch {
+              chosenUrl = urls.fallbackUrl;
+            }
+          }
+          return {
+            kind: "url" as const,
+            input: chosenUrl,
+            loopInput: false,
+          };
+        },
+      };
+    });
+  }
 
   if (config.audioMode === "ambient" || config.audioPlaylist.length === 0) {
     return [
