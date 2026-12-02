@@ -155,6 +155,7 @@ interface SacredLiveConfig {
   showPrayerTimes: boolean;
   showHijriDate: boolean;
   reflectionRotateSeconds: number;
+  useLiveVideo?: boolean;
 }
 
 interface QuranPlaylistConfig {
@@ -476,7 +477,7 @@ const DEFAULT_STUDY_QUOTES: string[] = [
 ];
 
 const DEFAULT_MAKKAH_HEADLINE = "MAKKAH & MADINAH · 24/7 LIVE";
-const DEFAULT_MAKKAH_TAGLINE = "All 114 Surahs Sequential · Live Prayer Schedule & Hijri Date";
+const DEFAULT_MAKKAH_TAGLINE = "Live Makkah & Madinah Video · All 114 Surahs & Prayer Schedule";
 const DEFAULT_MAKKAH_TITLE =
   "Makkah & Madinah 24/7 Live · Full Quran 114 Surahs, Prayer Times & Hijri Date";
 
@@ -697,6 +698,7 @@ export default function TwentyFourSevenLive() {
   const [sacredShowPrayerTimes, setSacredShowPrayerTimes] = useState(true);
   const [sacredShowHijriDate, setSacredShowHijriDate] = useState(true);
   const [sacredReflectionRotateSecs, setSacredReflectionRotateSecs] = useState(35);
+  const [sacredUseLiveVideo, setSacredUseLiveVideo] = useState(true);
   const [sacredElapsedSecs, setSacredElapsedSecs] = useState(0);
 
   // All 114 Surahs Sequential Recitation state
@@ -1678,6 +1680,7 @@ export default function TwentyFourSevenLive() {
               showPrayerTimes: sacredShowPrayerTimes,
               showHijriDate: sacredShowHijriDate,
               reflectionRotateSeconds: sacredReflectionRotateSecs,
+              useLiveVideo: sacredUseLiveVideo,
             },
             quranConfig: {
               reciterId: quranReciterId,
@@ -2137,8 +2140,8 @@ export default function TwentyFourSevenLive() {
           </div>
 
           <div className="text-left lg:text-right font-mono text-xs text-muted-foreground tabular-nums space-y-1 shrink-0">
-            <div className="text-foreground font-medium">HD Backdrop + Live Spectrum</div>
-            <div>720p · 10 FPS RTMP · Interactive Chat</div>
+            <div className="text-foreground font-medium">Live Video + Dynamic Spectrum</div>
+            <div>720p · RTMP Compositor · Interactive Chat</div>
           </div>
         </div>
 
@@ -2188,6 +2191,7 @@ export default function TwentyFourSevenLive() {
                 showPrayerTimes: sacredShowPrayerTimes,
                 showHijriDate: sacredShowHijriDate,
                 reflectionRotateSeconds: sacredReflectionRotateSecs,
+                useLiveVideo: sacredUseLiveVideo,
                 currentSurahNumber: activeSurahNum,
                 reciterId: quranReciterId,
                 isQuranAllAudio: audioMode === "quran_all",
@@ -2306,7 +2310,7 @@ export default function TwentyFourSevenLive() {
               {/* Hot-Swap Visual Scene */}
               <div className="space-y-2">
                 <Label className="text-xs text-muted-foreground">
-                  Hot-Swap Animated Backdrop (Zero Stream Drop)
+                  Hot-Swap Backdrop (Live Makkah/Madinah Feed &amp; Scenes)
                 </Label>
                 <div className="flex flex-wrap gap-2">
                   {[
@@ -2642,13 +2646,13 @@ export default function TwentyFourSevenLive() {
               ) : (
                 <div className="space-y-1.5">
                   <Label htmlFor="wc-bg-url" className="text-xs text-muted-foreground">
-                    Optional Custom Image URL (Overrides built-in HD scene)
+                    Optional Custom Image URL (Overrides live feed / scene)
                   </Label>
                   <Input
                     id="wc-bg-url"
                     value={backgroundImageUrl}
                     onChange={(e) => setBackgroundImageUrl(e.target.value)}
-                    placeholder="Leave empty to use built-in HD animated scene backdrop"
+                    placeholder="Leave empty to use live Haramain video or built-in scene"
                   />
                 </div>
               )}
@@ -2700,7 +2704,16 @@ export default function TwentyFourSevenLive() {
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <label className="flex items-center justify-between gap-2 text-xs text-muted-foreground cursor-pointer rounded border border-border px-3 py-2 bg-muted/20">
+                      <span className="text-foreground font-medium">
+                        Live Haramain Video Feed ({sceneVisual === "madinah_nabawi" ? "Madinah" : "Makkah"})
+                      </span>
+                      <Switch
+                        checked={sacredUseLiveVideo}
+                        onCheckedChange={setSacredUseLiveVideo}
+                      />
+                    </label>
                     <label className="flex items-center justify-between gap-2 text-xs text-muted-foreground cursor-pointer rounded border border-border px-3 py-2 bg-muted/20">
                       <span>Madinah Clock + Adhan</span>
                       <Switch

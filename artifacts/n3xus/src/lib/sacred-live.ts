@@ -599,3 +599,53 @@ export const SACRED_REFLECTIONS: Array<{ kicker: string; headline: string; refer
     reference: "Surah Al-Hadid · 57:4",
   },
 ];
+
+export type SacredFeedSceneId = "makkah_haram" | "madinah_nabawi";
+
+export interface SacredLiveFeedMeta {
+  id: SacredFeedSceneId;
+  city: "makkah" | "madinah";
+  label: string;
+  channelName: string;
+  hlsUrl: string;
+  proxyPath: string;
+}
+
+export const SACRED_LIVE_VIDEO_FEEDS: Record<SacredFeedSceneId, SacredLiveFeedMeta> = {
+  makkah_haram: {
+    id: "makkah_haram",
+    city: "makkah",
+    label: "Masjid al-Haram · Makkah Live",
+    channelName: "Saudi Quran TV",
+    hlsUrl: "https://cdn-globecast.akamaized.net/live/eds/saudi_quran/hls_roku/index.m3u8",
+    proxyPath: "/api/live/sacred-hls/makkah/index.m3u8",
+  },
+  madinah_nabawi: {
+    id: "madinah_nabawi",
+    city: "madinah",
+    label: "Al-Masjid an-Nabawi · Madinah Live",
+    channelName: "Saudi Sunnah TV",
+    hlsUrl: "https://cdn-globecast.akamaized.net/live/eds/saudi_sunnah/hls_roku/index.m3u8",
+    proxyPath: "/api/live/sacred-hls/madinah/index.m3u8",
+  },
+};
+
+export function resolveSacredLiveFeed(
+  sceneVisual: string | undefined,
+  sacredCityId?: SacredCityId,
+  screenMode?: string
+): SacredLiveFeedMeta | null {
+  if (sceneVisual === "makkah_haram") {
+    return SACRED_LIVE_VIDEO_FEEDS.makkah_haram;
+  }
+  if (sceneVisual === "madinah_nabawi") {
+    return SACRED_LIVE_VIDEO_FEEDS.madinah_nabawi;
+  }
+  if (sceneVisual === "auto" && screenMode === "makkah_madinah") {
+    return sacredCityId === "madinah"
+      ? SACRED_LIVE_VIDEO_FEEDS.madinah_nabawi
+      : SACRED_LIVE_VIDEO_FEEDS.makkah_haram;
+  }
+  return null;
+}
+

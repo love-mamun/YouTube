@@ -123,6 +123,7 @@ const SacredLiveConfigSchema = zod.object({
   showPrayerTimes: zod.boolean().default(true),
   showHijriDate: zod.boolean().default(true),
   reflectionRotateSeconds: zod.number().int().min(10).max(300).default(35),
+  useLiveVideo: zod.boolean().default(true),
 });
 
 const QuranPlaylistConfigSchema = zod.object({
@@ -248,6 +249,88 @@ function sendLiveError(res: Parameters<IRouter["get"]>[1] extends (...args: infe
     liveNotEnabled: apiInfo.liveNotEnabled,
   });
 }
+
+const HARAMAIN_HLS_BASES = {
+  makkah: "https://cdn-globecast.akamaized.net/live/eds/saudi_quran/hls_roku/",
+  madinah: "https://cdn-globecast.akamaized.net/live/eds/saudi_sunnah/hls_roku/",
+} as const;
+
+router.get("/live/sacred-hls/:city/{*assetPath}", async (req, res): Promise<void> => {
+  const city = req.params.city;
+  if (city !== "makkah" && city !== "madinah") {
+    res.status(404).json({ error: "Unknown sanctuary feed." });
+    return;
+  }
+
+  const rawParam = (req.params as Record<string, string | string[] | undefined>).assetPath;
+  const relPath = (Array.isArray(rawParam) ? rawParam.join("/") : String(rawParam || ""))
+    .replace(/^\/+/, "")
+    .trim();
+
+  if (
+    !relPath ||
+    relPath.includes("..") ||
+    relPath.includes("\\") ||
+    !/^[a-zA-Z0-9_./-]+\.(?:m3u8|ts|aac|mp4|m4s|vtt)$/i.test(relPath)
+  ) {
+    res.status(400).json({ error: "Invalid HLS asset path." });
+    return;
+  }
+
+  const baseUrl = HARAMAIN_HLS_BASES[city];
+  const baseParsed = new URL(baseUrl);
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(relPath, baseUrl);
+  } catch {
+    res.status(400).json({ error: "Invalid HLS target path." });
+    return;
+  }
+
+  if (
+    targetUrl.protocol !== "https:" ||
+    targetUrl.hostname !== baseParsed.hostname ||
+    !targetUrl.pathname.startsWith(baseParsed.pathname)
+  ) {
+    res.status(403).json({ error: "Forbidden HLS target." });
+    return;
+  }
+
+  try {
+    const upstream = await fetch(targetUrl.toString(), {
+      redirect: "error",
+      headers: { "User-Agent": "Mozilla/5.0" },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!upstream.ok) {
+      res.status(upstream.status).json({ error: "Upstream Haramain HLS unavailable." });
+      return;
+    }
+
+    const lower = relPath.toLowerCase();
+    if (lower.endsWith(".m3u8")) {
+      const manifest = await upstream.text();
+      res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+      res.setHeader("Cache-Control", "no-store");
+      res.status(200).send(manifest);
+      return;
+    }
+
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    const contentType = lower.endsWith(".ts")
+      ? "video/mp2t"
+      : lower.endsWith(".aac")
+        ? "audio/aac"
+        : lower.endsWith(".mp4") || lower.endsWith(".m4s")
+          ? "video/mp4"
+          : "application/octet-stream";
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("Cache-Control", "public, max-age=10");
+    res.status(200).send(buf);
+  } catch {
+    res.status(502).json({ error: "Failed to relay Haramain live video segment." });
+  }
+});
 
 router.get("/live/broadcasts", async (_req, res): Promise<void> => {
   try {

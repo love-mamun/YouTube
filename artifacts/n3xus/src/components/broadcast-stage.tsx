@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import Hls from "hls.js";
 import { Maximize2, Minimize2, Sparkles, Volume2 } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import type { LiveCategoryCard } from "@/lib/live-categories";
@@ -7,6 +8,7 @@ import {
   computeSacredTimesSnapshot,
   getQuranReciter,
   getQuranSurah,
+  resolveSacredLiveFeed,
   type QuranReciterId,
   type SacredCityId,
 } from "@/lib/sacred-live";
@@ -59,6 +61,7 @@ export interface BroadcastStageProps {
     showPrayerTimes: boolean;
     showHijriDate: boolean;
     reflectionRotateSeconds: number;
+    useLiveVideo?: boolean;
     currentSurahNumber: number;
     reciterId: QuranReciterId;
     isQuranAllAudio: boolean;
@@ -235,7 +238,9 @@ export function BroadcastStage(props: BroadcastStageProps) {
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const liveVideoRef = useRef<HTMLVideoElement | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [liveVideoReady, setLiveVideoReady] = useState(false);
   const [bars, setBars] = useState<number[]>(() => new Array(24).fill(0.18));
 
   const resolvedSceneKey = resolveStageSceneKey(
@@ -248,7 +253,98 @@ export function BroadcastStage(props: BroadcastStageProps) {
   const customImg = backgroundImageUrl?.trim() || "";
   const customVideo =
     sceneVisual === "custom_video" && backgroundVideoUrl?.trim() ? backgroundVideoUrl.trim() : "";
+  const activeLiveFeed =
+    !customImg && !customVideo && sacred.useLiveVideo !== false
+      ? resolveSacredLiveFeed(sceneVisual, sacred.cityId, screenMode)
+      : null;
+  const liveOrCustomVideoUrl = customVideo || activeLiveFeed?.hlsUrl || "";
+  const isLiveVideoPlaying = Boolean(liveOrCustomVideoUrl && liveVideoReady);
   const activeBackdropSrc = customImg || getSceneAssetUrl(resolvedSceneKey);
+
+  // Attach HLS (Makkah / Madinah Live Feeds) or direct custom video to backdrop <video>
+  useEffect(() => {
+    const video = liveVideoRef.current;
+    setLiveVideoReady(false);
+    if (!video || !liveOrCustomVideoUrl) {
+      if (video) {
+        video.removeAttribute("src");
+        video.load();
+      }
+      return;
+    }
+
+    let cancelled = false;
+    let hls: Hls | null = null;
+    let usedProxyFallback = false;
+
+    const markReady = () => {
+      if (!cancelled) setLiveVideoReady(true);
+    };
+    const markFailed = () => {
+      if (!cancelled) setLiveVideoReady(false);
+    };
+
+    video.addEventListener("playing", markReady);
+    video.addEventListener("canplay", markReady);
+    video.addEventListener("error", markFailed);
+
+    const isHls =
+      Boolean(activeLiveFeed) || /\.m3u8(\?|$)/i.test(liveOrCustomVideoUrl);
+
+    if (isHls && Hls.isSupported()) {
+      hls = new Hls({
+        lowLatencyMode: true,
+        enableWorker: true,
+        maxLiveSyncPlaybackRate: 1.5,
+        xhrSetup: (xhr, url) => {
+          if (url.startsWith("/") || url.includes("/api/live/sacred-hls/")) {
+            xhr.withCredentials = true;
+          }
+        },
+      });
+      hls.attachMedia(video);
+      hls.on(Hls.Events.MEDIA_ATTACHED, () => {
+        if (!cancelled) hls?.loadSource(liveOrCustomVideoUrl);
+      });
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        if (!cancelled) {
+          void video.play().catch(() => {});
+        }
+      });
+      hls.on(Hls.Events.ERROR, (_evt, data) => {
+        if (cancelled || !data.fatal) return;
+        if (activeLiveFeed && !usedProxyFallback) {
+          usedProxyFallback = true;
+          hls?.loadSource(`${BASE}${activeLiveFeed.proxyPath}`);
+          return;
+        }
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          hls?.recoverMediaError();
+          return;
+        }
+        setLiveVideoReady(false);
+      });
+    } else if (isHls && video.canPlayType("application/vnd.apple.mpegurl")) {
+      video.src = liveOrCustomVideoUrl;
+      void video.play().catch(() => {});
+    } else {
+      video.src = liveOrCustomVideoUrl;
+      void video.play().catch(() => {});
+    }
+
+    return () => {
+      cancelled = true;
+      video.removeEventListener("playing", markReady);
+      video.removeEventListener("canplay", markReady);
+      video.removeEventListener("error", markFailed);
+      if (hls) {
+        hls.destroy();
+      }
+      video.pause();
+      video.removeAttribute("src");
+      video.load();
+    };
+  }, [liveOrCustomVideoUrl, activeLiveFeed]);
 
   // Fullscreen listener
   useEffect(() => {
@@ -511,40 +607,46 @@ export function BroadcastStage(props: BroadcastStageProps) {
           color: palette.text,
         }}
       >
-        {/* Background Media Layer */}
-        {customVideo ? (
+        {/* Background Media Layer (Live HLS Haramain Feed or Custom Video with Static Fallback) */}
+        {liveOrCustomVideoUrl && (
           <video
-            src={customVideo}
+            ref={liveVideoRef}
             autoPlay
-            loop
+            loop={Boolean(customVideo)}
             muted
             playsInline
-            className="absolute inset-0 w-full h-full object-cover opacity-55 pointer-events-none"
-          />
-        ) : (
-          <img
-            src={activeBackdropSrc}
-            alt=""
-            referrerPolicy="no-referrer"
-            className="absolute inset-0 w-full h-full object-cover opacity-50 pointer-events-none transition-opacity duration-700"
-            onError={(e) => {
-              e.currentTarget.style.display = "none";
-            }}
+            className={`absolute inset-0 w-full h-full object-cover pointer-events-none transition-opacity duration-700 ${
+              liveVideoReady ? "opacity-90" : "opacity-0"
+            }`}
           />
         )}
+        <img
+          src={activeBackdropSrc}
+          alt=""
+          referrerPolicy="no-referrer"
+          className={`absolute inset-0 w-full h-full object-cover pointer-events-none transition-opacity duration-700 ${
+            isLiveVideoPlaying ? "opacity-0" : "opacity-50"
+          }`}
+          onError={(e) => {
+            e.currentTarget.style.display = "none";
+          }}
+        />
 
-        {/* Animated Particle Canvas */}
+        {/* Animated Particle Canvas (lighter over moving live video) */}
         <canvas
           ref={canvasRef}
-          className="absolute inset-0 w-full h-full pointer-events-none opacity-80"
+          className={`absolute inset-0 w-full h-full pointer-events-none transition-opacity duration-700 ${
+            isLiveVideoPlaying ? "opacity-35" : "opacity-80"
+          }`}
         />
 
         {/* Measured Gradient Scrim for Crisp Typography */}
         <div
           className="absolute inset-0 pointer-events-none"
           style={{
-            background:
-              "linear-gradient(180deg, rgba(6,10,18,0.68) 0%, rgba(6,10,18,0.34) 48%, rgba(6,10,18,0.84) 100%)",
+            background: isLiveVideoPlaying
+              ? "linear-gradient(180deg, rgba(6,10,18,0.58) 0%, rgba(6,10,18,0.14) 48%, rgba(6,10,18,0.72) 100%)"
+              : "linear-gradient(180deg, rgba(6,10,18,0.68) 0%, rgba(6,10,18,0.34) 48%, rgba(6,10,18,0.84) 100%)",
           }}
         />
 
@@ -575,9 +677,11 @@ export function BroadcastStage(props: BroadcastStageProps) {
           >
             <div className="flex items-center gap-2 min-w-0">
               <span
-                className="inline-block w-2 h-2 rounded-xs shrink-0"
-                style={{ backgroundColor: "#EF4444" }}
-              />
+                className="font-mono font-bold text-[10px] tracking-widest uppercase shrink-0"
+                style={{ color: "#F87171" }}
+              >
+                {activeLiveFeed && liveVideoReady ? "LIVE FEED" : "ON AIR"}
+              </span>
               <span
                 className="font-display font-bold text-[11px] sm:text-xs tracking-wider uppercase truncate"
                 style={{ color: palette.accent }}
@@ -607,10 +711,12 @@ export function BroadcastStage(props: BroadcastStageProps) {
                 </div>
               )}
               <div
-                className="text-[10px] sm:text-[11px] truncate text-right max-w-[230px]"
+                className="text-[10px] sm:text-[11px] truncate text-right max-w-[260px]"
                 style={{ color: palette.muted }}
               >
-                {tagline.trim()}
+                {activeLiveFeed
+                  ? `${activeLiveFeed.channelName} · ${tagline.trim()}`
+                  : tagline.trim()}
               </div>
             </div>
           </div>
@@ -633,12 +739,12 @@ export function BroadcastStage(props: BroadcastStageProps) {
         <div className="relative z-10 flex-1 flex flex-col justify-center gap-2 my-1.5 min-h-0">
           {screenMode === "makkah_madinah" ? (
             <>
-              {/* Hero Haramain Clocks + Dates */}
+              {/* Hero Haramain Clocks + Dates (Translucent so Live Mosque Video shines through) */}
               <div
-                className="rounded-lg border px-4 py-3 sm:px-5 sm:py-3.5 backdrop-blur-md flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                className="rounded-lg border px-4 py-2.5 sm:px-5 sm:py-3 backdrop-blur-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3"
                 style={{
-                  backgroundColor: `${palette.card}CC`,
-                  borderColor: `${palette.border}DD`,
+                  backgroundColor: isLiveVideoPlaying ? `${palette.card}8C` : `${palette.card}CC`,
+                  borderColor: `${palette.border}D0`,
                   borderTop: `2px solid ${palette.accent}`,
                 }}
               >
@@ -647,7 +753,10 @@ export function BroadcastStage(props: BroadcastStageProps) {
                     className="text-[10px] sm:text-[11px] font-display font-bold uppercase tracking-wider truncate"
                     style={{ color: palette.accent }}
                   >
-                    {sacredSnapshot.cityLabel} · Masjid al-Haram Sanctuary Time
+                    {sacredSnapshot.cityLabel} ·{" "}
+                    {activeLiveFeed
+                      ? `${activeLiveFeed.channelName} Live Video`
+                      : "Masjid al-Haram Sanctuary Time"}
                   </div>
                   <div className="font-mono font-bold text-3xl sm:text-4xl lg:text-5xl tracking-tight tabular-nums mt-0.5">
                     {sacredSnapshot.makkahTimeText}
@@ -688,10 +797,14 @@ export function BroadcastStage(props: BroadcastStageProps) {
                   {sacredSnapshot.prayers.map((p) => (
                     <div
                       key={p.key}
-                      className="rounded-md border px-2.5 py-1.5 backdrop-blur-md transition-colors"
+                      className="rounded-md border px-2.5 py-1.5 backdrop-blur-sm transition-colors"
                       style={{
-                        backgroundColor: p.isNext ? `${palette.accent}24` : `${palette.card}C8`,
-                        borderColor: p.isNext ? palette.accent : `${palette.border}CC`,
+                        backgroundColor: p.isNext
+                          ? `${palette.accent}2A`
+                          : isLiveVideoPlaying
+                            ? `${palette.card}88`
+                            : `${palette.card}C8`,
+                        borderColor: p.isNext ? palette.accent : `${palette.border}C0`,
                       }}
                     >
                       <div
@@ -711,10 +824,10 @@ export function BroadcastStage(props: BroadcastStageProps) {
               {/* Bottom Dual Grid: Now Reciting Surah 1–114 + Sacred Reflection */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <div
-                  className="rounded-md border px-3 py-2 backdrop-blur-md"
+                  className="rounded-md border px-3 py-2 backdrop-blur-sm"
                   style={{
-                    backgroundColor: `${palette.card}CC`,
-                    borderColor: `${palette.border}CC`,
+                    backgroundColor: isLiveVideoPlaying ? `${palette.card}8C` : `${palette.card}CC`,
+                    borderColor: `${palette.border}C0`,
                   }}
                 >
                   <div className="flex items-center justify-between gap-2 text-[9px] sm:text-[10px] font-mono tabular-nums">
@@ -735,10 +848,10 @@ export function BroadcastStage(props: BroadcastStageProps) {
                 </div>
 
                 <div
-                  className="rounded-md border px-3 py-2 backdrop-blur-md"
+                  className="rounded-md border px-3 py-2 backdrop-blur-sm"
                   style={{
-                    backgroundColor: `${palette.card}CC`,
-                    borderColor: `${palette.border}CC`,
+                    backgroundColor: isLiveVideoPlaying ? `${palette.card}8C` : `${palette.card}CC`,
+                    borderColor: `${palette.border}C0`,
                   }}
                 >
                   <div className="flex items-center justify-between gap-2 text-[9px] sm:text-[10px] font-mono">

@@ -22,6 +22,7 @@ import {
   getQuranReciter,
   getQuranSurah,
   getSurahQueueOrdered,
+  resolveSacredLiveFeed,
   SACRED_REFLECTIONS,
   type QuranReciterId,
   type SacredCityId,
@@ -90,6 +91,7 @@ export interface SacredLiveConfig {
   showPrayerTimes: boolean;
   showHijriDate: boolean;
   reflectionRotateSeconds: number;
+  useLiveVideo: boolean;
 }
 
 export interface QuranPlaylistConfig {
@@ -561,6 +563,7 @@ export function normalizeWorldClockConfig(input: unknown): WorldClockConfig {
     showPrayerTimes: rawSacred.showPrayerTimes !== false,
     showHijriDate: rawSacred.showHijriDate !== false,
     reflectionRotateSeconds: clampInt(rawSacred.reflectionRotateSeconds, 10, 300, 35),
+    useLiveVideo: rawSacred.useLiveVideo !== false,
   };
 
   const rawQuran = (raw.quranConfig && typeof raw.quranConfig === "object" ? raw.quranConfig : {}) as Partial<QuranPlaylistConfig>;
@@ -1101,34 +1104,84 @@ export type PreparedWorldClockAudio =
       audioHeaders: null;
     };
 
+export function resolveLiveBackdropVideoUrl(config: WorldClockConfig): string | null {
+  if (config.sceneVisual === "custom_video" && config.backgroundVideoUrl) {
+    const check = validatePublicHttpUrl(config.backgroundVideoUrl);
+    if (check.ok) return check.url;
+  }
+  if (config.backgroundImageUrl) {
+    return null;
+  }
+  if (config.sacred?.useLiveVideo !== false) {
+    const feed = resolveSacredLiveFeed(
+      config.sceneVisual,
+      config.sacred?.cityId,
+      config.screenMode
+    );
+    if (feed) return feed.hlsUrl;
+  }
+  return null;
+}
+
 export function buildWorldClockFfmpegArgs(opts: {
   backdropPngPath: string;
   liveFilterScriptPath: string;
   complexFilterScriptPath?: string | null;
+  liveVideoUrl?: string | null;
+  hudOverlayPngPath?: string | null;
+  liveVideoComplexFilterScriptPath?: string | null;
   rtmpDestination: string;
   audio: PreparedWorldClockAudio;
 }): string[] {
+  const isLiveVideoMode = Boolean(
+    opts.liveVideoUrl &&
+      opts.hudOverlayPngPath &&
+      (opts.liveVideoComplexFilterScriptPath || opts.complexFilterScriptPath)
+  );
+
   const args: string[] = [
     "-hide_banner",
     "-loglevel",
     "info",
     "-nostdin",
-    "-re",
-    "-loop",
-    "1",
-    "-framerate",
-    "10",
-    "-i",
-    opts.backdropPngPath,
   ];
+
+  if (isLiveVideoMode && opts.liveVideoUrl) {
+    const isHlsVideo = /\.m3u8(\?|$)/i.test(opts.liveVideoUrl);
+    args.push("-thread_queue_size", "512", "-re");
+    if (!isHlsVideo) {
+      args.push(
+        "-stream_loop",
+        "-1",
+        "-reconnect",
+        "1",
+        "-reconnect_streamed",
+        "1",
+        "-reconnect_delay_max",
+        "5"
+      );
+    }
+    args.push("-i", opts.liveVideoUrl);
+  } else {
+    args.push(
+      "-re",
+      "-loop",
+      "1",
+      "-framerate",
+      "10",
+      "-i",
+      opts.backdropPngPath
+    );
+  }
 
   if (opts.audio.kind === "lavfi") {
     args.push("-f", "lavfi", "-i", opts.audio.lavfiInput);
   } else if (opts.audio.kind === "file") {
-    args.push("-stream_loop", "-1", "-i", opts.audio.filePath);
+    args.push("-thread_queue_size", "512", "-stream_loop", "-1", "-i", opts.audio.filePath);
   } else if (opts.audio.kind === "pcm_relay") {
-    args.push("-f", "s16le", "-ar", "44100", "-ac", "2", "-i", opts.audio.url);
+    args.push("-thread_queue_size", "512", "-f", "s16le", "-ar", "44100", "-ac", "2", "-i", opts.audio.url);
   } else {
+    args.push("-thread_queue_size", "512");
     if (opts.audio.loopAudio && !/\.m3u8(\?|$)/i.test(opts.audio.url)) {
       args.push("-stream_loop", "-1");
     }
@@ -1144,7 +1197,18 @@ export function buildWorldClockFfmpegArgs(opts: {
     args.push("-i", opts.audio.url);
   }
 
-  if (opts.complexFilterScriptPath) {
+  if (isLiveVideoMode && opts.hudOverlayPngPath) {
+    args.push("-i", opts.hudOverlayPngPath);
+    const scriptPath = opts.liveVideoComplexFilterScriptPath || opts.complexFilterScriptPath!;
+    args.push(
+      "-filter_complex_script",
+      scriptPath,
+      "-map",
+      "[vout]",
+      "-map",
+      "[aout]"
+    );
+  } else if (opts.complexFilterScriptPath) {
     args.push(
       "-filter_complex_script",
       opts.complexFilterScriptPath,
@@ -1164,25 +1228,51 @@ export function buildWorldClockFfmpegArgs(opts: {
     );
   }
 
+  if (isLiveVideoMode) {
+    args.push(
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      "-tune",
+      "zerolatency",
+      "-threads",
+      "1",
+      "-b:v",
+      "900k",
+      "-maxrate",
+      "1300k",
+      "-bufsize",
+      "2600k",
+      "-g",
+      "30",
+      "-pix_fmt",
+      "yuv420p"
+    );
+  } else {
+    args.push(
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      "-tune",
+      "stillimage",
+      "-threads",
+      "1",
+      "-b:v",
+      "350k",
+      "-maxrate",
+      "500k",
+      "-bufsize",
+      "1000k",
+      "-g",
+      "20",
+      "-pix_fmt",
+      "yuv420p"
+    );
+  }
+
   args.push(
-    "-c:v",
-    "libx264",
-    "-preset",
-    "ultrafast",
-    "-tune",
-    "stillimage",
-    "-threads",
-    "1",
-    "-b:v",
-    "350k",
-    "-maxrate",
-    "500k",
-    "-bufsize",
-    "1000k",
-    "-g",
-    "20",
-    "-pix_fmt",
-    "yuv420p",
     "-c:a",
     "aac",
     "-b:a",
@@ -1364,8 +1454,11 @@ export interface WorldClockTickMeta {
 export interface WorldClockWorkspace {
   workDir: string;
   backdropPngPath: string;
+  hudOverlayPngPath: string | null;
+  liveVideoUrl: string | null;
   liveFilterScriptPath: string;
   complexFilterScriptPath: string;
+  liveVideoComplexFilterScriptPath: string | null;
   updateTick: (now?: Date) => WorldClockTickMeta;
   updateConfig: (nextConfig: WorldClockConfig) => void;
   setAudioDisplayLabel: (label: string) => void;
@@ -1377,8 +1470,21 @@ export interface WorldClockWorkspace {
   cleanup: () => void;
 }
 
-function buildComplexFilterContent(liveFilters: string[], accentHex: string): string {
+function buildComplexFilterContent(
+  liveFilters: string[],
+  accentHex: string,
+  liveVideoComposite = false
+): string {
   const accent0x = accentHex.startsWith("#") ? `0x${accentHex.slice(1)}` : "0xF59E0B";
+  if (liveVideoComposite) {
+    return [
+      `[0:v]scale=1280:720:force_original_aspect_ratio=increase,crop=1280:720,fps=15,eq=brightness=-0.04:saturation=1.06[bgvid];`,
+      `[bgvid][2:v]overlay=0:0,${liveFilters.join(",\n")},format=yuv420p[txt];`,
+      `[1:a]asplit=2[aviz][aout];`,
+      `[aviz]showfreqs=s=280x24:mode=bar:ascale=sqrt:fscale=log:colors=${accent0x}|0xF8FAFC,fps=15[spec];`,
+      `[txt][spec]overlay=x=630:y=668[vout]`,
+    ].join("\n");
+  }
   return [
     `[0:v]${liveFilters.join(",\n")},format=yuv420p[txt];`,
     `[1:a]asplit=2[aviz][aout];`,
@@ -1495,6 +1601,7 @@ export async function createWorldClockWorkspace(
       );
   const effectiveBgPath = hasCustomUrlBg ? customBgPath : localScenePath;
 
+  const liveVideoUrl = resolveLiveBackdropVideoUrl(config);
   const backdropFilters: string[] = [];
   if (effectiveBgPath) {
     backdropFilters.push(
@@ -1504,23 +1611,103 @@ export async function createWorldClockWorkspace(
     );
   }
 
-  backdropFilters.push(
+  const headerStaticFilters: string[] = [
     `drawtext=fontfile=${fonts.sansBold}:textfile=${headlineFile}:fontsize=20:fontcolor=${palette.accent}:x=56:y=34`,
     `drawtext=fontfile=${fonts.sansRegular}:textfile=${taglineFile}:fontsize=14:fontcolor=${palette.muted}:x=1224-tw:y=36`,
-    `drawbox=x=56:y=88:w=1168:h=1:color=${palette.border}@0.85:t=fill`
-  );
+    `drawbox=x=56:y=88:w=1168:h=1:color=${palette.border}@0.85:t=fill`,
+  ];
 
   const footerStatusFile = path.join(workDir, "footer-status.txt");
   const bgInputArgs = effectiveBgPath
     ? ["-i", effectiveBgPath]
     : ["-f", "lavfi", "-i", `color=c=${palette.bg}:s=1280x720:r=1`];
 
+  const renderBackdropAndOptionalHud = async (
+    cardFilters: string[]
+  ): Promise<{ backdropPngPath: string; hudOverlayPngPath: string | null }> => {
+    const backdropVfPath = path.join(workDir, "backdrop.vf");
+    const backdropPngPath = path.join(workDir, "backdrop.png");
+    writeFileSync(backdropVfPath, [...backdropFilters, ...headerStaticFilters, ...cardFilters].join(",\n"), "utf8");
+
+    await runFfmpegOneShot(
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        ...bgInputArgs,
+        "-filter_script:v",
+        backdropVfPath,
+        "-frames:v",
+        "1",
+        "-y",
+        backdropPngPath,
+      ],
+      false,
+      signal
+    );
+
+    let hudOverlayPngPath: string | null = null;
+    if (liveVideoUrl) {
+      const hudCardFilters = cardFilters.map((f) =>
+        f.replace(new RegExp(`color=${palette.card}@0\\.8[0-9]`, "g"), `color=${palette.card}@0.58`)
+      );
+      const hudFilters = [
+        `drawbox=x=0:y=0:w=1280:h=92:color=${palette.bg}@0.68:t=fill`,
+        `drawbox=x=0:y=650:w=1280:h=70:color=${palette.bg}@0.74:t=fill`,
+        ...headerStaticFilters,
+        ...hudCardFilters,
+      ];
+      const hudVfPath = path.join(workDir, "hud-overlay.vf");
+      hudOverlayPngPath = path.join(workDir, "hud-overlay.png");
+      writeFileSync(hudVfPath, hudFilters.join(",\n"), "utf8");
+
+      await runFfmpegOneShot(
+        [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=black@0.0:s=1280x720:r=1,format=rgba",
+          "-filter_script:v",
+          hudVfPath,
+          "-frames:v",
+          "1",
+          "-y",
+          hudOverlayPngPath,
+        ],
+        false,
+        signal
+      );
+    }
+
+    return { backdropPngPath, hudOverlayPngPath };
+  };
+
   const writeBothScripts = (liveFilters: string[]) => {
     const liveFilterScriptPath = path.join(workDir, "live.vf");
     const complexFilterScriptPath = path.join(workDir, "live.complex.vf");
     writeFileSync(liveFilterScriptPath, liveFilters.join(",\n"), "utf8");
-    writeFileSync(complexFilterScriptPath, buildComplexFilterContent(liveFilters, palette.accent), "utf8");
-    return { liveFilterScriptPath, complexFilterScriptPath };
+    writeFileSync(
+      complexFilterScriptPath,
+      buildComplexFilterContent(liveFilters, palette.accent, false),
+      "utf8"
+    );
+    let liveVideoComplexFilterScriptPath: string | null = null;
+    if (liveVideoUrl) {
+      liveVideoComplexFilterScriptPath = path.join(workDir, "live.video.complex.vf");
+      writeFileSync(
+        liveVideoComplexFilterScriptPath,
+        buildComplexFilterContent(liveFilters, palette.accent, true),
+        "utf8"
+      );
+    }
+    return {
+      liveFilterScriptPath,
+      complexFilterScriptPath,
+      liveVideoComplexFilterScriptPath,
+    };
   };
 
   if (config.screenMode === "makkah_madinah") {
@@ -1546,7 +1733,7 @@ export async function createWorldClockWorkspace(
     const reflectionKickerFile = path.join(workDir, "sacred-refl-kicker.txt");
     const reflectionLineFile = path.join(workDir, "sacred-refl-line.txt");
 
-    backdropFilters.push(
+    const sacredCardFilters: string[] = [
       // Left Hero Clock Card (Haramain Clocks + Next Adhan)
       `drawbox=x=56:y=104:w=740:h=222:color=${palette.card}@0.80:t=fill`,
       `drawbox=x=56:y=104:w=740:h=222:color=${palette.border}@0.9:t=2`,
@@ -1568,29 +1755,10 @@ export async function createWorldClockWorkspace(
       `drawbox=x=56:y=500:w=1168:h=72:color=${palette.border}@0.85:t=2`,
       `drawbox=x=56:y=584:w=1168:h=52:color=${palette.card}@0.84:t=fill`,
       `drawbox=x=56:y=584:w=1168:h=52:color=${palette.border}@0.85:t=2`,
-      `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}@0.85:t=fill`
-    );
+      `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}@0.85:t=fill`,
+    ];
 
-    const backdropVfPath = path.join(workDir, "backdrop.vf");
-    const backdropPngPath = path.join(workDir, "backdrop.png");
-    writeFileSync(backdropVfPath, backdropFilters.join(",\n"), "utf8");
-
-    await runFfmpegOneShot(
-      [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        ...bgInputArgs,
-        "-filter_script:v",
-        backdropVfPath,
-        "-frames:v",
-        "1",
-        "-y",
-        backdropPngPath,
-      ],
-      false,
-      signal
-    );
+    const { backdropPngPath, hudOverlayPngPath } = await renderBackdropAndOptionalHud(sacredCardFilters);
 
     const updateTick = (now: Date = new Date()): WorldClockTickMeta => {
       const s = computeSacredTimesSnapshot({
@@ -1673,13 +1841,17 @@ export async function createWorldClockWorkspace(
       `drawtext=fontfile=${fonts.monoRegular}:textfile=${footerStatusFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=672`,
     ];
 
-    const { liveFilterScriptPath, complexFilterScriptPath } = writeBothScripts(liveFilters);
+    const { liveFilterScriptPath, complexFilterScriptPath, liveVideoComplexFilterScriptPath } =
+      writeBothScripts(liveFilters);
 
     return {
       workDir,
       backdropPngPath,
+      hudOverlayPngPath,
+      liveVideoUrl,
       liveFilterScriptPath,
       complexFilterScriptPath,
+      liveVideoComplexFilterScriptPath,
       updateTick,
       updateConfig: (nextConfig) => {
         config = nextConfig;
@@ -1714,7 +1886,7 @@ export async function createWorldClockWorkspace(
       path.join(workDir, "pomo-quote-3.txt"),
     ];
 
-    backdropFilters.push(
+    const pomoCardFilters: string[] = [
       `drawbox=x=56:y=104:w=1168:h=318:color=${palette.card}@0.80:t=fill`,
       `drawbox=x=56:y=104:w=1168:h=318:color=${palette.border}:t=2`,
       `drawbox=x=56:y=104:w=4:h=318:color=${palette.accent}:t=fill`,
@@ -1725,29 +1897,10 @@ export async function createWorldClockWorkspace(
       `drawtext=fontfile=${fonts.sansBold}:textfile=${quoteBoardLabelFile}:fontsize=14:fontcolor=${palette.accent}:x=96:y=454`,
       `drawbox=x=56:y=590:w=1168:h=48:color=${palette.card}@0.84:t=fill`,
       `drawbox=x=56:y=590:w=1168:h=48:color=${palette.border}:t=2`,
-      `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`
-    );
+      `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`,
+    ];
 
-    const backdropVfPath = path.join(workDir, "backdrop.vf");
-    const backdropPngPath = path.join(workDir, "backdrop.png");
-    writeFileSync(backdropVfPath, backdropFilters.join(",\n"), "utf8");
-
-    await runFfmpegOneShot(
-      [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        ...bgInputArgs,
-        "-filter_script:v",
-        backdropVfPath,
-        "-frames:v",
-        "1",
-        "-y",
-        backdropPngPath,
-      ],
-      false,
-      signal
-    );
+    const { backdropPngPath, hudOverlayPngPath } = await renderBackdropAndOptionalHud(pomoCardFilters);
 
     const updateTick = (now: Date = new Date()): WorldClockTickMeta => {
       const state = computePomodoroState(config, {
@@ -1788,13 +1941,17 @@ export async function createWorldClockWorkspace(
       `drawtext=fontfile=${fonts.monoRegular}:textfile=${footerStatusFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=672`,
     ];
 
-    const { liveFilterScriptPath, complexFilterScriptPath } = writeBothScripts(liveFilters);
+    const { liveFilterScriptPath, complexFilterScriptPath, liveVideoComplexFilterScriptPath } =
+      writeBothScripts(liveFilters);
 
     return {
       workDir,
       backdropPngPath,
+      hudOverlayPngPath,
+      liveVideoUrl,
       liveFilterScriptPath,
       complexFilterScriptPath,
+      liveVideoComplexFilterScriptPath,
       updateTick,
       updateConfig: (nextConfig) => {
         config = nextConfig;
@@ -1836,7 +1993,7 @@ export async function createWorldClockWorkspace(
       quizVotesFileRef = quizVotesFile;
       quizLeadersFileRef = quizLeadersFile;
 
-      backdropFilters.push(
+      const quizCardFilters: string[] = [
         `drawbox=x=56:y=104:w=1168:h=180:color=${palette.card}@0.82:t=fill`,
         `drawbox=x=56:y=104:w=1168:h=180:color=${palette.border}:t=2`,
         `drawbox=x=56:y=104:w=1168:h=3:color=${palette.accent}@0.8:t=fill`,
@@ -1855,29 +2012,10 @@ export async function createWorldClockWorkspace(
         `drawbox=x=56:y=560:w=1168:h=52:color=${palette.border}:t=2`,
         `drawbox=x=56:y=560:w=4:h=52:color=${palette.accent}:t=fill`,
         `drawbox=x=56:y=618:w=1168:h=28:color=${palette.card}@0.86:t=fill`,
-        `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`
-      );
+        `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`,
+      ];
 
-      const backdropVfPath = path.join(workDir, "backdrop.vf");
-      const backdropPngPath = path.join(workDir, "backdrop.png");
-      writeFileSync(backdropVfPath, backdropFilters.join(",\n"), "utf8");
-
-      await runFfmpegOneShot(
-        [
-          "-hide_banner",
-          "-loglevel",
-          "error",
-          ...bgInputArgs,
-          "-filter_script:v",
-          backdropVfPath,
-          "-frames:v",
-          "1",
-          "-y",
-          backdropPngPath,
-        ],
-        false,
-        signal
-      );
+      const { backdropPngPath, hudOverlayPngPath } = await renderBackdropAndOptionalHud(quizCardFilters);
 
       const updateTick = (now: Date = new Date()): WorldClockTickMeta => {
         const st = computeCategoryBroadcastState(catConfig, {
@@ -1942,13 +2080,17 @@ export async function createWorldClockWorkspace(
         `drawtext=fontfile=${fonts.monoRegular}:textfile=${footerStatusFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=672`,
       ];
 
-      const { liveFilterScriptPath, complexFilterScriptPath } = writeBothScripts(liveFilters);
+      const { liveFilterScriptPath, complexFilterScriptPath, liveVideoComplexFilterScriptPath } =
+        writeBothScripts(liveFilters);
 
       return {
         workDir,
         backdropPngPath,
+        hudOverlayPngPath,
+        liveVideoUrl,
         liveFilterScriptPath,
         complexFilterScriptPath,
+        liveVideoComplexFilterScriptPath,
         updateTick,
         updateConfig: (nextConfig) => {
           config = nextConfig;
@@ -1980,7 +2122,7 @@ export async function createWorldClockWorkspace(
     const localClockFile = path.join(workDir, "cat-local-clock.txt");
     const takeawayFile = path.join(workDir, "cat-takeaway.txt");
 
-    backdropFilters.push(
+    const catCardFilters: string[] = [
       `drawbox=x=56:y=104:w=1168:h=396:color=${palette.card}@0.80:t=fill`,
       `drawbox=x=56:y=104:w=1168:h=396:color=${palette.border}:t=2`,
       `drawbox=x=56:y=104:w=1168:h=3:color=${palette.accent}@0.8:t=fill`,
@@ -1990,29 +2132,10 @@ export async function createWorldClockWorkspace(
       `drawbox=x=56:y=512:w=4:h=68:color=${palette.accent}:t=fill`,
       `drawbox=x=56:y=590:w=1168:h=48:color=${palette.card}@0.84:t=fill`,
       `drawbox=x=56:y=590:w=1168:h=48:color=${palette.border}:t=2`,
-      `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`
-    );
+      `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`,
+    ];
 
-    const backdropVfPath = path.join(workDir, "backdrop.vf");
-    const backdropPngPath = path.join(workDir, "backdrop.png");
-    writeFileSync(backdropVfPath, backdropFilters.join(",\n"), "utf8");
-
-    await runFfmpegOneShot(
-      [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        ...bgInputArgs,
-        "-filter_script:v",
-        backdropVfPath,
-        "-frames:v",
-        "1",
-        "-y",
-        backdropPngPath,
-      ],
-      false,
-      signal
-    );
+    const { backdropPngPath, hudOverlayPngPath } = await renderBackdropAndOptionalHud(catCardFilters);
 
     const updateTick = (now: Date = new Date()): WorldClockTickMeta => {
       const st = computeCategoryBroadcastState(catConfig, {
@@ -2060,13 +2183,17 @@ export async function createWorldClockWorkspace(
       `drawtext=fontfile=${fonts.monoRegular}:textfile=${footerStatusFile}:reload=1:fontsize=15:fontcolor=${palette.muted}:x=1224-tw:y=672`,
     ];
 
-    const { liveFilterScriptPath, complexFilterScriptPath } = writeBothScripts(liveFilters);
+    const { liveFilterScriptPath, complexFilterScriptPath, liveVideoComplexFilterScriptPath } =
+      writeBothScripts(liveFilters);
 
     return {
       workDir,
       backdropPngPath,
+      hudOverlayPngPath,
+      liveVideoUrl,
       liveFilterScriptPath,
       complexFilterScriptPath,
+      liveVideoComplexFilterScriptPath,
       updateTick,
       updateConfig: (nextConfig) => {
         config = nextConfig;
@@ -2112,18 +2239,18 @@ export async function createWorldClockWorkspace(
     return f;
   });
 
-  backdropFilters.push(
+  const worldClockCardFilters: string[] = [
     `drawbox=x=56:y=104:w=1168:h=222:color=${palette.card}@0.80:t=fill`,
     `drawbox=x=56:y=104:w=1168:h=222:color=${palette.border}:t=2`,
     `drawbox=x=56:y=104:w=4:h=222:color=${palette.accent}:t=fill`,
     `drawtext=fontfile=${fonts.sansBold}:textfile=${heroLabelFile}:fontsize=17:fontcolor=${palette.accent}:x=94:y=130`,
     `drawbox=x=832:y=136:w=1:h=158:color=${palette.border}:t=fill`,
-    `drawtext=fontfile=${fonts.sansBold}:textfile=${utcLabelFile}:fontsize=13:fontcolor=${palette.muted}:x=864:y=138`
-  );
+    `drawtext=fontfile=${fonts.sansBold}:textfile=${utcLabelFile}:fontsize=13:fontcolor=${palette.muted}:x=864:y=138`,
+  ];
 
   for (let i = 0; i < slots.length; i++) {
     const s = slots[i];
-    backdropFilters.push(
+    worldClockCardFilters.push(
       `drawbox=x=${s.x}:y=${s.y}:w=${s.w}:h=${s.h}:color=${palette.card}@0.80:t=fill`,
       `drawbox=x=${s.x}:y=${s.y}:w=${s.w}:h=${s.h}:color=${palette.border}:t=2`,
       `drawbox=x=${s.x}:y=${s.y}:w=${s.w}:h=3:color=${palette.accent}@0.65:t=fill`,
@@ -2131,32 +2258,13 @@ export async function createWorldClockWorkspace(
     );
   }
 
-  backdropFilters.push(
+  worldClockCardFilters.push(
     `drawbox=x=56:y=590:w=1168:h=48:color=${palette.card}@0.84:t=fill`,
     `drawbox=x=56:y=590:w=1168:h=48:color=${palette.border}:t=2`,
     `drawbox=x=56:y=652:w=1168:h=1:color=${palette.border}:t=fill`
   );
 
-  const backdropVfPath = path.join(workDir, "backdrop.vf");
-  const backdropPngPath = path.join(workDir, "backdrop.png");
-  writeFileSync(backdropVfPath, backdropFilters.join(",\n"), "utf8");
-
-  await runFfmpegOneShot(
-    [
-      "-hide_banner",
-      "-loglevel",
-      "error",
-      ...bgInputArgs,
-      "-filter_script:v",
-      backdropVfPath,
-      "-frames:v",
-      "1",
-      "-y",
-      backdropPngPath,
-    ],
-    false,
-    signal
-  );
+  const { backdropPngPath, hudOverlayPngPath } = await renderBackdropAndOptionalHud(worldClockCardFilters);
 
   const updateTick = (now: Date = new Date()): WorldClockTickMeta => {
     const formatted = formatWorldClockLines(config, now);
@@ -2199,13 +2307,17 @@ export async function createWorldClockWorkspace(
     );
   }
 
-  const { liveFilterScriptPath, complexFilterScriptPath } = writeBothScripts(liveFilters);
+  const { liveFilterScriptPath, complexFilterScriptPath, liveVideoComplexFilterScriptPath } =
+    writeBothScripts(liveFilters);
 
   return {
     workDir,
     backdropPngPath,
+    hudOverlayPngPath,
+    liveVideoUrl,
     liveFilterScriptPath,
     complexFilterScriptPath,
+    liveVideoComplexFilterScriptPath,
     updateTick,
     updateConfig: (nextConfig) => {
       config = nextConfig;

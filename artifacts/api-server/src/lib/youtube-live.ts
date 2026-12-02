@@ -30,6 +30,7 @@ import {
   normalizeWorldClockConfig,
   parseWorldClockConfigJson,
   prepareWorldClockAudioSource,
+  resolveLiveBackdropVideoUrl,
   shouldUseAudioPcmRelay,
   validatePublicHttpUrl,
   WORLD_CLOCK_AMBIENT_PRESETS,
@@ -856,6 +857,8 @@ interface ActiveFeederState {
   trackProc: ChildProcess | null;
   worldClockConfig: WorldClockConfig | null;
   workspace: WorldClockWorkspace | null;
+  activeLiveVideoUrl: string | null;
+  restartRequested: boolean;
   audioRelay: LiveAudioRelayHandle | null;
   currentQuizCardIndex: number;
   currentQuizPhase: "think" | "reveal" | "idle";
@@ -991,7 +994,7 @@ async function runSingleFfmpegFeederProcess(
 
     proc.on("error", (err) => finish(err));
     proc.on("close", (code) => {
-      if (state.abortController.signal.aborted || code === 0) {
+      if (state.abortController.signal.aborted || state.restartRequested || code === 0) {
         finish();
       } else {
         const sanitized = sanitizeRtmpSecrets(errTail, state.streamKey).slice(-400);
@@ -1636,6 +1639,8 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
     trackProc: null,
     worldClockConfig,
     workspace: null,
+    activeLiveVideoUrl: null,
+    restartRequested: false,
     audioRelay: null,
     currentQuizCardIndex: 0,
     currentQuizPhase: worldClockConfig?.screenMode === "quiz" ? "think" : "idle",
@@ -1848,10 +1853,35 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
                 }
               }, 1000);
 
+              let activeLiveVideoUrl: string | null = null;
+              if (ws.liveVideoUrl) {
+                const liveProbe = await probeInputMediaCodecs(ws.liveVideoUrl, {
+                  signal: state.abortController.signal,
+                });
+                if (liveProbe.ok) {
+                  activeLiveVideoUrl = ws.liveVideoUrl;
+                  logger.info(
+                    { broadcastId, liveVideoUrl: activeLiveVideoUrl, codec: liveProbe.videoCodec },
+                    "Live video backdrop stream verified — compositing moving feed into RTMP output"
+                  );
+                } else {
+                  logger.warn(
+                    { broadcastId, liveVideoUrl: ws.liveVideoUrl },
+                    "Live video backdrop stream offline or unreachable — falling back to static sanctuary backdrop"
+                  );
+                }
+              }
+              state.activeLiveVideoUrl = activeLiveVideoUrl;
+
               const args = buildWorldClockFfmpegArgs({
                 backdropPngPath: ws.backdropPngPath,
                 liveFilterScriptPath: ws.liveFilterScriptPath,
                 complexFilterScriptPath: ws.complexFilterScriptPath,
+                liveVideoUrl: activeLiveVideoUrl,
+                hudOverlayPngPath: activeLiveVideoUrl ? ws.hudOverlayPngPath : null,
+                liveVideoComplexFilterScriptPath: activeLiveVideoUrl
+                  ? ws.liveVideoComplexFilterScriptPath
+                  : null,
                 rtmpDestination,
                 audio: preparedAudio,
               });
@@ -1859,15 +1889,19 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
               consecutiveFailures = 0;
             } catch (wcErr) {
               if (state.abortController.signal.aborted) throw wcErr;
-              const madeProgress = Boolean(state.timeText && state.timeText !== beforeTimeText);
-              if (!madeProgress || consecutiveFailures >= 4) {
-                throw wcErr;
+              if (state.restartRequested) {
+                consecutiveFailures = 0;
+              } else {
+                const madeProgress = Boolean(state.timeText && state.timeText !== beforeTimeText);
+                if (!madeProgress || consecutiveFailures >= 4) {
+                  throw wcErr;
+                }
+                consecutiveFailures += 1;
+                logger.warn(
+                  { broadcastId, consecutiveFailures, err: wcErr },
+                  "24/7 World Clock stream interrupted after playback — restarting audio pipeline"
+                );
               }
-              consecutiveFailures += 1;
-              logger.warn(
-                { broadcastId, consecutiveFailures, err: wcErr },
-                "24/7 World Clock stream interrupted after playback — restarting audio pipeline"
-              );
             } finally {
               if (tickTimer) clearInterval(tickTimer);
               if (relay) await relay.stop().catch(() => {});
@@ -1883,7 +1917,9 @@ export async function startLiveFeeder(broadcastId: number): Promise<MaskedLiveBr
             }
 
             if (state.abortController.signal.aborted) break;
-            await new Promise((r) => setTimeout(r, 1500));
+            const wasRestart = state.restartRequested;
+            state.restartRequested = false;
+            await new Promise((r) => setTimeout(r, wasRestart ? 400 : 1500));
           }
         } finally {
           if (chatPollTimer) clearTimeout(chatPollTimer);
@@ -3008,8 +3044,7 @@ export async function getBroadcastLiveMonitor(
                 ...wcCfg,
                 sceneVisual: cmdRes.switchedSceneVisual,
               };
-              activeFeeder.worldClockConfig = nextCfg;
-              activeFeeder.workspace?.updateConfig(nextCfg);
+              applyLiveWorldClockConfigUpdate(broadcastId, nextCfg);
               if (wcCfg.enableChimes) {
                 activeFeeder.audioRelay?.triggerChime("soft_bell");
               }
@@ -3132,6 +3167,34 @@ export function resetBroadcastQuizLeaderboard(broadcastId: number): QuizLeaderbo
   return snap;
 }
 
+function applyLiveWorldClockConfigUpdate(broadcastId: number, nextCfg: WorldClockConfig): void {
+  if (!activeFeeder || activeFeeder.broadcastId !== broadcastId) return;
+  activeFeeder.worldClockConfig = nextCfg;
+  const nextVideoUrl = resolveLiveBackdropVideoUrl(nextCfg);
+  const currentVideoUrl = activeFeeder.activeLiveVideoUrl ?? null;
+  if (nextVideoUrl !== currentVideoUrl && activeFeeder.proc) {
+    activeFeeder.restartRequested = true;
+    const procRef = activeFeeder.proc;
+    try {
+      procRef.kill("SIGTERM");
+    } catch {
+      /* noop */
+    }
+    const timer = setTimeout(() => {
+      if (activeFeeder?.proc === procRef && activeFeeder.restartRequested) {
+        try {
+          procRef.kill("SIGKILL");
+        } catch {
+          /* noop */
+        }
+      }
+    }, 2500);
+    timer.unref?.();
+    return;
+  }
+  activeFeeder.workspace?.updateConfig(nextCfg);
+}
+
 export type BroadcastDirectorAction =
   | { type: "set_scene"; sceneVisual: WorldClockSceneVisual }
   | { type: "set_sacred_city"; cityId: SacredCityId }
@@ -3166,8 +3229,7 @@ export async function executeBroadcastDirectorAction(
     persistConfig = true;
     setLiveSceneOverride(broadcastId, action.sceneVisual);
     if (activeFeeder?.broadcastId === broadcastId) {
-      activeFeeder.worldClockConfig = cfg;
-      activeFeeder.workspace?.updateConfig(cfg);
+      applyLiveWorldClockConfigUpdate(broadcastId, cfg);
       activeFeeder.audioRelay?.triggerChime("soft_bell");
     }
   } else if (action.type === "set_sacred_city") {
@@ -3183,8 +3245,7 @@ export async function executeBroadcastDirectorAction(
     };
     persistConfig = true;
     if (activeFeeder?.broadcastId === broadcastId) {
-      activeFeeder.worldClockConfig = cfg;
-      activeFeeder.workspace?.updateConfig(cfg);
+      applyLiveWorldClockConfigUpdate(broadcastId, cfg);
     }
   } else if (action.type === "jump_surah") {
     const surah = getQuranSurah(action.surahNumber);
@@ -3272,8 +3333,7 @@ export async function executeBroadcastDirectorAction(
       cfg = { ...cfg, sceneVisual: res.switchedSceneVisual };
       persistConfig = true;
       if (activeFeeder?.broadcastId === broadcastId) {
-        activeFeeder.worldClockConfig = cfg;
-        activeFeeder.workspace?.updateConfig(cfg);
+        applyLiveWorldClockConfigUpdate(broadcastId, cfg);
       }
     }
     if (res.requestedSurahNumber && activeFeeder?.broadcastId === broadcastId && activeFeeder.audioRelay && cfg.audioMode === "quran_all") {

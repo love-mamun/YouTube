@@ -28,6 +28,7 @@ import {
   isValidIanaTimeZone,
   normalizePomodoroConfig,
   normalizeWorldClockConfig,
+  resolveLiveBackdropVideoUrl,
   resolveSceneBackdropFileName,
   shouldUseAudioPcmRelay,
   wrapStudyQuoteLines,
@@ -52,11 +53,13 @@ import {
 import { generateChimePcmBuffer, mixPcmStereo16Clamp } from "./live-audio-relay";
 import {
   QURAN_SURAHS,
+  SACRED_LIVE_VIDEO_FEEDS,
   buildSurahAudioUrls,
   computeSacredTimesSnapshot,
   formatHijriDate,
   getQuranSurah,
   parseSurahQuery,
+  resolveSacredLiveFeed,
 } from "./sacred-live";
 import {
   closeLivePoll,
@@ -1184,6 +1187,58 @@ test("quran_all builds 114 sequential tracks, new ambient filters validate, and 
   assert.ok(subChime.length > 44_100 * 4);
 });
 
+test("live Haramain video feeds resolve safely and FFmpeg args composite HLS video under HUD", () => {
+  assert.match(SACRED_LIVE_VIDEO_FEEDS.makkah_haram.hlsUrl, /^https:\/\/cdn-globecast\.akamaized\.net\/.+\.m3u8$/);
+  assert.match(SACRED_LIVE_VIDEO_FEEDS.madinah_nabawi.hlsUrl, /^https:\/\/cdn-globecast\.akamaized\.net\/.+\.m3u8$/);
 
+  assert.equal(resolveSacredLiveFeed("makkah_haram", "makkah", "makkah_madinah")?.id, "makkah_haram");
+  assert.equal(resolveSacredLiveFeed("auto", "madinah", "makkah_madinah")?.id, "madinah_nabawi");
+  assert.equal(resolveSacredLiveFeed("cosmos_earth", "makkah", "world_clock"), null);
 
+  const defaultMakkah = normalizeWorldClockConfig({ screenMode: "makkah_madinah" });
+  assert.equal(defaultMakkah.sacred.useLiveVideo, true);
+  assert.equal(resolveLiveBackdropVideoUrl(defaultMakkah), SACRED_LIVE_VIDEO_FEEDS.makkah_haram.hlsUrl);
 
+  const disabledMakkah = normalizeWorldClockConfig({
+    screenMode: "makkah_madinah",
+    sacred: { useLiveVideo: false },
+  });
+  assert.equal(resolveLiveBackdropVideoUrl(disabledMakkah), null);
+
+  const customImgOverride = normalizeWorldClockConfig({
+    screenMode: "makkah_madinah",
+    backgroundImageUrl: "https://example.com/custom.jpg",
+  });
+  assert.equal(resolveLiveBackdropVideoUrl(customImgOverride), null);
+
+  const customVideo = normalizeWorldClockConfig({
+    screenMode: "makkah_madinah",
+    sceneVisual: "custom_video",
+    backgroundVideoUrl: "https://example.com/loop.mp4",
+  });
+  assert.equal(resolveLiveBackdropVideoUrl(customVideo), "https://example.com/loop.mp4");
+
+  const liveArgs = buildWorldClockFfmpegArgs({
+    backdropPngPath: "/tmp/backdrop.png",
+    liveFilterScriptPath: "/tmp/live.vf",
+    complexFilterScriptPath: "/tmp/complex.vf",
+    liveVideoUrl: SACRED_LIVE_VIDEO_FEEDS.makkah_haram.hlsUrl,
+    hudOverlayPngPath: "/tmp/hud-overlay.png",
+    liveVideoComplexFilterScriptPath: "/tmp/live.video.complex.vf",
+    rtmpDestination: "rtmp://a.rtmp.youtube.com/live2/secret-key",
+    audio: {
+      kind: "pcm_relay",
+      url: "http://127.0.0.1:49999/pcm",
+      displayLabel: "Surah 001",
+      isInfinite: true,
+      httpProxy: null,
+      audioHeaders: null,
+    },
+  });
+  assert.ok(liveArgs.includes(SACRED_LIVE_VIDEO_FEEDS.makkah_haram.hlsUrl));
+  assert.ok(liveArgs.includes("/tmp/hud-overlay.png"));
+  assert.ok(liveArgs.includes("/tmp/live.video.complex.vf"));
+  assert.ok(liveArgs.includes("zerolatency"));
+  assert.equal(liveArgs.includes("-loop"), false);
+  assert.equal(liveArgs.includes("-reconnect"), false);
+});
